@@ -1,0 +1,26 @@
+{
+  "name": "{{PACKAGE_NAME}}",
+  "version": "0.1.0",
+  "description": "A Node.js addon written in Zig",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "napi": {
+    "name": "{{ADDON_NAME}}",
+    "targets": {{TARGETS}}
+  },
+  "scripts": {
+    "build": "napi-zig build",
+    "build:debug": "napi-zig build --debug",
+    "build:all": "napi-zig build --all",
+    "artifacts": "napi-zig artifacts",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@napi-zig/cli": "^0.1.0"
+  },
+  "license": "MIT"
+}

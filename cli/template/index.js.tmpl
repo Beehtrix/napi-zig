@@ -1,0 +1,34 @@
+// Loads the binary for the current platform: a local build if there is one
+// (`napi-zig build`), otherwise the prebuilt optional dependency.
+'use strict'
+
+const { existsSync } = require('node:fs')
+const { join } = require('node:path')
+
+const ADDON = '{{ADDON_NAME}}'
+const PACKAGE = '{{PACKAGE_NAME}}'
+
+function targetId() {
+  const { platform, arch } = process
+  if (platform !== 'linux') return `${platform}-${arch}`
+  const report = process.report && process.report.getReport()
+  const glibc = report && report.header && report.header.glibcVersionRuntime
+  return `linux-${arch}-${glibc ? 'gnu' : 'musl'}`
+}
+
+function load() {
+  const id = targetId()
+  const local = join(__dirname, `${ADDON}.${id}.node`)
+  if (existsSync(local)) return require(local)
+  try {
+    return require(`${PACKAGE}-${id}`)
+  } catch (err) {
+    throw new Error(
+      `${PACKAGE}: no native binary found for ${id}. ` +
+        `Run "napi-zig build", or check that the optional dependency ${PACKAGE}-${id} is installed.`,
+      { cause: err },
+    )
+  }
+}
+
+module.exports = load()

@@ -1,0 +1,28 @@
+# @napi-zig/cli
+
+Command line companion for [napi-zig](..): scaffold, build and package
+Node.js addons written in Zig. No dependencies; it drives `zig build`.
+
+```
+napi-zig new <name> [--napi-path <dir>]   scaffold a project
+napi-zig build [--target <id>]... [--all] build <name>.<target>.node + index.d.ts
+napi-zig artifacts                        create npm/<target>/ packages
+napi-zig targets                          list supported targets
+```
+
+`build` cross-compiles out of the box - Zig ships the libc headers and
+linkers for every target, so `napi-zig build --all` on one machine produces
+the binaries for Linux (glibc and musl), macOS and Windows.
+
+Project configuration lives in `package.json`:
+
+```json
+{
+  "napi": {
+    "name": "my-addon",
+    "targets": ["linux-x64-gnu", "linux-arm64-gnu", "darwin-arm64", "win32-x64"]
+  }
+}
+```
+
+The `zig` executable is taken from `PATH` (override with `NAPI_ZIG_ZIG`).

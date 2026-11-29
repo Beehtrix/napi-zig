@@ -1,0 +1,14 @@
+const std = @import("std");
+const napi = @import("napi");
+
+pub fn build(b: *std.Build) void {
+    const addon = napi.addAddon(b, .{
+        .name = "{{ADDON_NAME}}",
+        .root_source_file = b.path("src/lib.zig"),
+        .target = b.standardTargetOptions(.{}),
+        .optimize = b.standardOptimizeOption(.{}),
+        .napi = b.dependency("napi", .{}),
+    });
+    // Installs {{ADDON_NAME}}.node and index.d.ts into the prefix (zig-out/).
+    addon.install(b);
+}

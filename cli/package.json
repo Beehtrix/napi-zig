@@ -1,0 +1,21 @@
+{
+  "name": "@napi-zig/cli",
+  "version": "0.1.0",
+  "description": "Command line tool for napi-zig: scaffold, build and package Node.js addons written in Zig",
+  "type": "module",
+  "bin": {
+    "napi-zig": "bin/napi-zig.mjs"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "template"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "license": "MIT"
+}

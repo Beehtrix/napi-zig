@@ -1,0 +1,77 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomInt } from 'node:crypto'
+import { crc32 } from 'node:zlib'
+import { dirname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const templateDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'template')
+
+const DEFAULT_TARGETS = ['linux-x64-gnu', 'linux-arm64-gnu', 'linux-x64-musl', 'darwin-x64', 'darwin-arm64', 'win32-x64']
+
+/** A valid Zig identifier derived from the package name. */
+export function zigName(name) {
+  const ident = name.replace(/^@[^/]+\//, '').replace(/[^A-Za-z0-9_]/g, '_')
+  return /^[0-9]/.test(ident) ? `_${ident}` : ident
+}
+
+/**
+ * build.zig.zon fingerprints pair a random id (low 32 bits) with the CRC-32
+ * of the package name (high 32 bits).
+ */
+export function fingerprint(name) {
+  const id = BigInt(randomInt(1, 0xffffffff))
+  return '0x' + ((BigInt(crc32(name)) << 32n) | id).toString(16)
+}
+
+function walk(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)],
+  )
+}
+
+/** Scaffolds a new addon project in `<cwd>/<name>`. */
+export function newProject(options) {
+  const name = options.name
+  if (!name) throw new Error('usage: napi-zig new <name> [--napi-path <dir> | --napi-url <url>]')
+  if (!/^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(name)) {
+    throw new Error(`'${name}' is not a valid npm package name`)
+  }
+  const addonName = name.replace(/^@[^/]+\//, '')
+  const dir = resolve(options.cwd ?? '.', addonName)
+  if (existsSync(dir) && readdirSync(dir).length > 0) throw new Error(`${dir} already exists and is not empty`)
+
+  let dependency = '        // Add napi-zig with:  zig fetch --save=napi <url of a napi-zig release tarball or git repo>'
+  if (options.napiPath) {
+    const rel = relative(dir, resolve(options.cwd ?? '.', options.napiPath)).split('\\').join('/')
+    dependency = `        .napi = .{ .path = "${rel}" },`
+  }
+
+  const zig = zigName(name)
+  const values = {
+    PACKAGE_NAME: name,
+    ADDON_NAME: addonName,
+    ZIG_NAME: zig,
+    FINGERPRINT: fingerprint(zig),
+    NAPI_DEPENDENCY: dependency,
+    TARGETS: JSON.stringify(DEFAULT_TARGETS),
+  }
+
+  for (const file of walk(templateDir)) {
+    // Dotfiles are stored without the dot so npm does not drop them.
+    const rel = relative(templateDir, file).replace(/\.tmpl$/, '').replace(/(^|[\\/])_dot_/, '$1.')
+    const dest = join(dir, rel)
+    mkdirSync(dirname(dest), { recursive: true })
+    const text = readFileSync(file, 'utf8').replace(/\{\{([A-Z_]+)\}\}/g, (match, key) => values[key] ?? match)
+    writeFileSync(dest, text)
+  }
+
+  console.log(`napi-zig: created ${dir}`)
+  if (options.napiUrl) {
+    console.log(`\nNext steps:\n  cd ${addonName}\n  zig fetch --save=napi ${options.napiUrl}\n  npm run build && npm test`)
+  } else if (!options.napiPath) {
+    console.log(`\nNext steps:\n  cd ${addonName}\n  zig fetch --save=napi <napi-zig url>\n  npm run build && npm test`)
+  } else {
+    console.log(`\nNext steps:\n  cd ${addonName}\n  npm run build && npm test`)
+  }
+  return dir
+}

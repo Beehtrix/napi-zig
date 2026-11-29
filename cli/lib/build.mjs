@@ -1,0 +1,68 @@
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { loadProject } from './project.mjs'
+import { DEFAULT_GLIBC, findTarget, hostTargetId, zigTriple } from './targets.mjs'
+import { run, zigExe } from './exec.mjs'
+
+const OPTIMIZE_MODES = { debug: 'debug', safe: 'safe', fast: 'fast', small: 'small' }
+// Spellings used by Zig before 0.17.
+const LEGACY_MODES = { Debug: 'debug', ReleaseSafe: 'safe', ReleaseFast: 'fast', ReleaseSmall: 'small' }
+
+export function optimizeMode(name = 'fast') {
+  const mode = OPTIMIZE_MODES[name] ?? LEGACY_MODES[name]
+  if (!mode) throw new Error(`unknown optimize mode '${name}' (expected debug, safe, fast or small)`)
+  return mode
+}
+
+/**
+ * Runs `zig build` once per target and collects the results next to
+ * package.json as `<name>.<target>.node` (plus `index.d.ts`).
+ */
+export function build(options) {
+  const project = loadProject(resolve(options.cwd ?? '.'))
+  const outDir = resolve(project.dir, options.outDir ?? '.')
+  mkdirSync(outDir, { recursive: true })
+
+  let targetIds = options.targets?.length ? options.targets : [hostTargetId()]
+  if (options.all) {
+    if (!project.targets.length) throw new Error('--all needs a "napi.targets" list in package.json')
+    targetIds = project.targets
+  }
+
+  const optimize = optimizeMode(options.optimize)
+  const built = []
+  for (const id of targetIds) {
+    const target = findTarget(id)
+    // Each target gets its own prefix so parallel or repeated builds never
+    // pick up another target's output.
+    const prefix = mkdtempSync(join(project.dir, '.zig-cache-napi-'))
+    try {
+      const args = ['build', '--prefix', prefix, `-Doptimize=${optimize}`]
+      // A native build lets zig use the host CPU/libc defaults.
+      if (id !== hostTargetId() || options.portable) {
+        args.push(`-Dtarget=${zigTriple(target, options.glibc ?? DEFAULT_GLIBC)}`)
+      }
+      args.push(...(options.zigArgs ?? []))
+      console.log(`napi-zig: building ${project.addonName} for ${id}`)
+      run(zigExe(), args, { cwd: project.dir })
+
+      const source = join(prefix, `${project.addonName}.node`)
+      if (!existsSync(source)) {
+        throw new Error(
+          `zig build did not produce ${project.addonName}.node. ` +
+            `Does build.zig call addAddon with .name = "${project.addonName}" and addon.install(b)?`,
+        )
+      }
+      const dest = join(outDir, `${project.addonName}.${id}.node`)
+      copyFileSync(source, dest)
+      built.push(dest)
+
+      const dts = join(prefix, project.dts)
+      if (existsSync(dts)) copyFileSync(dts, join(outDir, project.dts))
+    } finally {
+      rmSync(prefix, { recursive: true, force: true })
+    }
+  }
+  for (const file of built) console.log(`napi-zig: wrote ${file}`)
+  return built
+}

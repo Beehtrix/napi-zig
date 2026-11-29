@@ -1,0 +1,23 @@
+'use strict'
+
+const { test } = require('node:test')
+const assert = require('node:assert/strict')
+const addon = require('..')
+
+test('sum', () => {
+  assert.equal(addon.sum(2, 3), 5)
+})
+
+test('greet', () => {
+  assert.equal(addon.greet('Zig'), 'Hello, Zig!')
+})
+
+test('Counter', () => {
+  const counter = new addon.Counter(41)
+  assert.equal(counter.inc(), 42)
+  assert.equal(counter.value, 42)
+})
+
+test('fib', async () => {
+  assert.equal(await addon.fib(20), 6765)
+})

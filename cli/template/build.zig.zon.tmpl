@@ -1,0 +1,10 @@
+.{
+    .name = .{{ZIG_NAME}},
+    .version = "0.1.0",
+    .fingerprint = {{FINGERPRINT}},
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+{{NAPI_DEPENDENCY}}
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

@@ -1,0 +1,39 @@
+const std = @import("std");
+const napi = @import("napi");
+
+/// Adds two numbers.
+pub fn sum(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+/// Returns a greeting. `alloc` is a per-call arena managed by napi-zig.
+pub fn greet(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "Hello, {s}!", .{name});
+}
+
+/// Structs with pub fns become JS classes.
+pub const Counter = struct {
+    value: i64,
+
+    pub fn init(start: ?i64) Counter {
+        return .{ .value = start orelse 0 };
+    }
+
+    pub fn inc(self: *Counter) i64 {
+        self.value += 1;
+        return self.value;
+    }
+};
+
+fn fibWork(n: u32) u64 {
+    return if (n < 2) n else fibWork(n - 1) + fibWork(n - 2);
+}
+
+/// Runs on a worker thread and resolves a Promise.
+pub fn fib(n: u32) napi.Async(u64) {
+    return .spawn(fibWork, .{n});
+}
+
+comptime {
+    napi.module(@This());
+}
