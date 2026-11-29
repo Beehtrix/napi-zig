@@ -22,17 +22,19 @@ pub fn heavy() napi.Async(u64)   class.zig    struct -> napi_define_class + napi
 | --- | --- | --- |
 | `src/c.zig` | Hand-written `extern` declarations of the Node-API C ABI (no `@cImport`, so no C toolchain/header is needed to compile an addon). | - |
 | `src/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, per-env instance data. | c |
-| `src/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref` for persistent references. | c, env |
+| `src/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref` for persistent references. `This` marker. | c, env |
+| `src/config.zig` | Build options (`typegen`, `napi_version`) and the root-overridable `allocator`. | - |
 | `src/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `isSupported(T)`. Pure comptime dispatch on `@typeInfo`. | c, env, value, types, class |
-| `src/types.zig` | Marker/wrapper types with custom conversions: `Buffer`, `ArrayBuffer`, `TypedArray(T)`, `BigInt`, `Callback(Args, Ret)`, `This`. | c, env, value |
-| `src/function.zig` | `wrap(fn)` turns any Zig function into a `napi_callback`: argument decoding, injected parameters (`Env`, `Allocator`, `This`), per-call arena, error union -> JS exception. | convert, async |
+| `src/types.zig` | Wrapper types with custom conversions: `Buffer`, `ArrayBuffer`, `TypedArray(T)`, `BigInt(T)`, `Function(Signature)`. | c, env, value, convert |
+| `src/function.zig` | `callback(fn, Self)` turns any Zig function or method into a `napi_callback`: argument decoding, injected parameters (`Env`, `Allocator`, `This`), per-call arena, error union -> JS exception. | convert, async |
 | `src/class.zig` | `Class(T)`: struct -> JS class. Constructor from `init`, methods from pub fns, accessors from fields, finalizer -> `deinit`. Type-tagged unwrap. | function, convert |
 | `src/async.zig` | `Async(T)`: a task run on the libuv thread pool, surfaced as a `Promise<T>`. | convert |
-| `src/tsfn.zig` | `ThreadsafeFunction(Args)`: call a JS callback from any thread. | convert |
+| `src/tsfn.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. | convert |
 | `src/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. | function, class, convert |
 | `src/naming.zig` | Comptime `snake_case` -> `camelCase` mapping shared by runtime binding and typegen. | - |
-| `src/typegen.zig` | Comptime `.d.ts` text generation from the same reflection (`declarations(Root)`). | naming, types (type identity only) |
-| `src/typegen_main.zig` | Host executable: writes `declarations(@import("addon"))` to a file, enriching it with parameter names and doc comments recovered from the addon source via `std.zig.Ast`. | typegen |
+| `src/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses (`module.declKind`, `class.memberKind`, `function.paramKind`). `render`: prints it as `.d.ts`. | naming, convert, class, function, module |
+| `src/typegen_source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast` (reflection does not expose them). | - |
+| `src/typegen_main.zig` | Host executable run by the build: `typegen <out.d.ts> [root.zig]`. | typegen |
 | `build.zig` | Exposes the `napi` module and the public build helper `addAddon`. | - |
 
 ### Key interfaces
@@ -46,20 +48,25 @@ pub fn isSupported(comptime T: type) bool
 // custom conversions: any struct/union/enum may opt in by declaring
 pub fn fromNapi(env: Env, v: c.napi_value, arena: Allocator) Error!@This()
 pub fn toNapi(self: @This(), env: Env) Error!c.napi_value
-pub const napi_ts_type: []const u8 = "...";   // what typegen prints
+pub const napi_ts = .{ .literal = "..." };     // what typegen prints; also .promise = T, .function = fn (...) R
+pub fn napiAbandon(self: @This()) void         // optional: release a resource if the call is aborted
 
 // function.zig
-pub fn wrap(comptime func: anytype) c.napi_callback
+pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback
+pub fn invoke(comptime func, comptime Self: ?type, env, info, arena) !Payload(func)
+pub fn paramKind(comptime P: type, index, Self) ParamKind   // .js | .env | .allocator | .this | .self
 
 // class.zig
-pub fn isClass(comptime T: type) bool          // struct with at least one pub fn
+pub fn isClass(comptime T: type) bool          // struct with fields (or init) and at least one pub fn
 pub fn Class(comptime T: type) type            // .define(env), .unwrap(env, v), .wrapNew(env, T)
 
 // module.zig
 pub fn module(comptime Root: type) void        // call inside `comptime { ... }`
 
 // typegen.zig
-pub fn declarations(comptime Root: type) []const u8
+pub fn describe(comptime Root: type) []const Decl
+pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo) !void
+pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 ```
 
 ## Design decisions
@@ -86,6 +93,19 @@ pub fn declarations(comptime Root: type) []const u8
    exported symbols, no `napi_*` references); it prints the `.d.ts`.
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads.
+8. **Type-safe unwrapping.** Class instances are tagged with
+   `napi_type_tag_object`; passing a foreign object where a class is expected
+   is a `TypeError`, never a bad pointer cast.
+
+## Lifetimes
+
+| Thing | Lives until |
+| --- | --- |
+| Per-call arena (`Allocator` parameter, decoded strings/slices) | the return value has been converted; for `Async(T)`, until the promise settles |
+| `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
+| Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
+| `ThreadsafeFunction` | every holder has called `release()` |
+| `napi.Ref` | `deinit(env)` |
 
 ## Type mapping
 
@@ -93,10 +113,11 @@ pub fn declarations(comptime Root: type) []const u8
 | --- | --- |
 | `i8..i32`, `u8..u32`, `f32`, `f64` | `number` |
 | `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer; BigInt accepted as input) |
-| `i128`, `u128`, `napi.BigInt` | `bigint` |
+| `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool` / `void` | `boolean` / `undefined` (`void`) |
 | `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
-| `[]const T`, `[N]T` | `T[]` |
+| `[]const T` | `T[]` |
+| `[N]T` | `[T, T, ...]` (length checked) |
 | tuple `struct { A, B }` | `[A, B]` |
 | `?T` | `T \| null` (also accepts `undefined`) |
 | plain `struct` | object / `interface` (fields with defaults are optional) |
@@ -104,11 +125,17 @@ pub fn declarations(comptime Root: type) []const u8
 | `enum` | string union `'a' \| 'b'` |
 | `union(enum)` | `{ type: 'a', value: A } \| ...` |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
-| `napi.Callback(Args, Ret)` | `(...args) => Ret` |
-| `napi.ThreadsafeFunction(Args)` | `(...args) => void` |
+| `napi.Function(fn (A, B) R)` | `(arg0: A, arg1: B) => R` |
+| `napi.ThreadsafeFunction(fn (A, B) void)` | `(arg0: A, arg1: B) => void` |
 | `napi.Async(T)` | `Promise<T>` |
 | `napi.Value` | `unknown` |
-| `E!T` | `T`, throws |
+| `E!T` | `T`, throws (`err.code` is the Zig error name) |
+
+Injected parameters (`napi.Env`, `std.mem.Allocator`, `napi.This`, and a
+method's `self`) do not consume JS arguments and do not appear in the `.d.ts`.
+
+Names: `snake_case` functions, methods and fields are exposed as `camelCase`;
+type names and `ALL_CAPS` constants are kept.
 
 ## Repository layout
 
