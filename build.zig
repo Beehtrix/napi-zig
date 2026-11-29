@@ -1,0 +1,230 @@
+//! napi-zig build script.
+//!
+//! As a dependency, this file is also the public build API: import it from
+//! your `build.zig` and call `addAddon` to build a `.node` file plus its
+//! TypeScript declarations.
+//!
+//!     const napi = @import("napi");
+//!
+//!     pub fn build(b: *std.Build) void {
+//!         const addon = napi.addAddon(b, .{
+//!             .name = "my-addon",
+//!             .root_source_file = b.path("src/lib.zig"),
+//!             .target = b.standardTargetOptions(.{}),
+//!             .optimize = b.standardOptimizeOption(.{}),
+//!             .napi = b.dependency("napi", .{}),
+//!         });
+//!         addon.install(b);
+//!     }
+
+const std = @import("std");
+
+pub const default_napi_version = 8;
+
+pub const AddonOptions = struct {
+    /// Output is `<name>.node`.
+    name: []const u8,
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    /// The napi-zig package: `b.dependency("napi", .{})`.
+    napi: *std.Build.Dependency,
+    /// Extra modules importable from the addon. For `.d.ts` generation they
+    /// are also compiled for the host, so they must not pin a target.
+    imports: []const std.Build.Module.Import = &.{},
+    /// File name of the generated TypeScript declarations; null disables
+    /// generation (required if the addon cannot be compiled for the host).
+    dts: ?[]const u8 = "index.d.ts",
+    /// Node-API version the addon declares to Node.js.
+    napi_version: i32 = default_napi_version,
+    /// Defaults to true everywhere except Windows. Threads created by an
+    /// addon must be libc threads to coexist with Node.js.
+    link_libc: ?bool = null,
+    strip: ?bool = null,
+};
+
+pub const Addon = struct {
+    name: []const u8,
+    /// The shared library compile step.
+    lib: *std.Build.Step.Compile,
+    /// The addon's root module, e.g. to add more imports.
+    module: *std.Build.Module,
+    /// The `napi` module the addon imports.
+    napi_module: *std.Build.Module,
+    /// `<name>.node`
+    node_file: std.Build.LazyPath,
+    node_file_name: []const u8,
+    /// Generated declarations, if enabled.
+    dts_file: ?std.Build.LazyPath,
+    dts_file_name: ?[]const u8,
+
+    /// Installs `<name>.node` (and the `.d.ts`) into the root of the install
+    /// prefix (`zig-out/`) as part of the default install step.
+    pub fn install(addon: *const Addon, b: *std.Build) void {
+        addon.installTo(b, b.getInstallStep(), .prefix);
+    }
+
+    /// Installs the outputs into `dir` when `step` runs.
+    pub fn installTo(addon: *const Addon, b: *std.Build, step: *std.Build.Step, dir: std.Build.InstallDir) void {
+        step.dependOn(&b.addInstallFileWithDir(addon.node_file, dir, addon.node_file_name).step);
+        if (addon.dts_file) |dts| {
+            step.dependOn(&b.addInstallFileWithDir(dts, dir, addon.dts_file_name.?).step);
+        }
+    }
+};
+
+/// Builds a Node.js addon from a Zig root file.
+pub fn addAddon(b: *std.Build, options: AddonOptions) *Addon {
+    return addAddonFrom(b, options.napi.builder, options);
+}
+
+fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) *Addon {
+    const os = options.target.result.os.tag;
+
+    const napi_module = createNapiModule(b, napi_builder, .{ .typegen = false, .napi_version = options.napi_version });
+    const module = b.createModule(.{
+        .root_source_file = options.root_source_file,
+        .target = options.target,
+        .optimize = options.optimize,
+        .link_libc = options.link_libc orelse (os != .windows),
+        .strip = options.strip,
+        .imports = options.imports,
+    });
+    module.addImport("napi", napi_module);
+
+    const lib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = options.name,
+        .root_module = module,
+    });
+    // `napi_*` symbols live in the host process (node) and are bound when
+    // the addon is loaded: ELF allows them to stay undefined, Mach-O needs
+    // `-undefined dynamic_lookup`, and Windows needs an import library.
+    lib.linker_allow_shlib_undefined = true;
+    if (os == .windows) {
+        module.addObjectFile(nodeImportLibrary(b, napi_builder, options.target));
+    }
+
+    const node_file_name = b.fmt("{s}.node", .{options.name});
+    const addon = b.allocator.create(Addon) catch @panic("OOM");
+    addon.* = .{
+        .name = options.name,
+        .lib = lib,
+        .module = module,
+        .napi_module = napi_module,
+        // Node.js picks the loader by extension, so give the library its
+        // `.node` name already inside the cache.
+        .node_file = b.addWriteFiles().addCopyFile(lib.getEmittedBin(), node_file_name),
+        .node_file_name = node_file_name,
+        .dts_file = null,
+        .dts_file_name = options.dts,
+    };
+
+    if (options.dts) |dts_name| {
+        // The same root file, compiled for the host with `napi` in typegen
+        // mode: reflection only, nothing is exported or linked against node.
+        const host = b.graph.host;
+        const typegen_napi = createNapiModule(b, napi_builder, .{ .typegen = true, .napi_version = options.napi_version });
+        const host_addon = b.createModule(.{
+            .root_source_file = options.root_source_file,
+            .imports = options.imports,
+        });
+        host_addon.addImport("napi", typegen_napi);
+        const typegen_exe = b.addExecutable(.{
+            .name = b.fmt("{s}-typegen", .{options.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = napi_builder.path("src/typegen_main.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .imports = &.{
+                    .{ .name = "napi", .module = typegen_napi },
+                    .{ .name = "addon", .module = host_addon },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(typegen_exe);
+        addon.dts_file = run.addOutputFileArg(dts_name);
+        run.addFileArg(options.root_source_file);
+    }
+
+    return addon;
+}
+
+const NapiModuleOptions = struct { typegen: bool, napi_version: i32 };
+
+fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiModuleOptions) *std.Build.Module {
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "typegen", options.typegen);
+    build_options.addOption(i32, "napi_version", options.napi_version);
+    const module = b.createModule(.{ .root_source_file = napi_builder.path("src/napi.zig") });
+    module.addOptions("napi_build_options", build_options);
+    return module;
+}
+
+/// Generates the import library that binds `napi_*` to `node.exe`, from the
+/// vendored module definition file.
+fn nodeImportLibrary(b: *std.Build, napi_builder: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
+    const machine = switch (target.result.cpu.arch) {
+        .x86_64 => "i386:x86-64",
+        .x86 => "i386",
+        .aarch64 => "arm64",
+        .arm, .thumb => "arm",
+        else => @panic("napi-zig: unsupported Windows architecture"),
+    };
+    const dlltool = b.addSystemCommand(&.{ b.graph.zig_exe, "dlltool", "-m", machine, "-D", "node.exe", "-d" });
+    dlltool.addFileArg(napi_builder.path("vendor/node-api-headers/def/node.def"));
+    dlltool.addArg("-l");
+    return dlltool.addOutputFileArg("node.lib");
+}
+
+// ---------------------------------------------------------------------------
+// The napi-zig repository's own build
+// ---------------------------------------------------------------------------
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // Exposed for consumers that only want the bindings without `addAddon`.
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "typegen", false);
+    build_options.addOption(i32, "napi_version", default_napi_version);
+    const napi_module = b.addModule("napi", .{
+        .root_source_file = b.path("src/napi.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    napi_module.addOptions("napi_build_options", build_options);
+
+    // Unit tests (pure Zig: naming, typegen, cloning; no node required).
+    const unit_tests = b.addTest(.{ .root_module = napi_module });
+    const run_unit_tests = b.addRunArtifact(unit_tests);
+    const unit_step = b.step("test-unit", "Run the Zig unit tests");
+    unit_step.dependOn(&run_unit_tests.step);
+
+    // The example addon, built in-tree.
+    const example = addAddonFrom(b, b, .{
+        .name = "basic",
+        .root_source_file = b.path("examples/basic/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+    });
+    const example_dir: std.Build.InstallDir = .{ .custom = "example" };
+    const example_step = b.step("example", "Build the example addon into zig-out/example");
+    example.installTo(b, example_step, example_dir);
+    b.getInstallStep().dependOn(example_step);
+
+    // End-to-end tests: load the example addon in Node.js.
+    const node_tests = b.addSystemCommand(&.{"node"});
+    node_tests.addFileArg(b.path("examples/basic/test/run.mjs"));
+    node_tests.addFileArg(example.node_file);
+    node_tests.addFileArg(example.dts_file.?);
+    node_tests.has_side_effects = true;
+    const node_step = b.step("test-node", "Run the Node.js end-to-end tests against the example addon");
+    node_step.dependOn(&node_tests.step);
+
+    const test_step = b.step("test", "Run all tests");
+    test_step.dependOn(unit_step);
+    test_step.dependOn(node_step);
+}
