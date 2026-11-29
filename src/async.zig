@@ -127,7 +127,7 @@ pub fn Async(comptime T: type) type {
                 const vtable: Task.VTable = .{ .execute = &execute, .settle = &settle, .destroy = &destroy };
 
                 fn execute(task: *Task) void {
-                    const job: *J = @fieldParentPtr("task", task);
+                    const job: *J = @alignCast(@fieldParentPtr("task", task));
                     job.result = if (wants_allocator)
                         @call(.auto, func, .{task.arena.?.allocator()} ++ job.args)
                     else
@@ -135,7 +135,7 @@ pub fn Async(comptime T: type) type {
                 }
 
                 fn settle(task: *Task, env: Env) Error!Task.Settlement {
-                    const job: *J = @fieldParentPtr("task", task);
+                    const job: *J = @alignCast(@fieldParentPtr("task", task));
                     if (job.result) |value| {
                         return .{ .resolved = try convert.toJs(env, value) };
                     } else |err| {
@@ -144,7 +144,7 @@ pub fn Async(comptime T: type) type {
                 }
 
                 fn destroy(task: *Task) void {
-                    const job: *J = @fieldParentPtr("task", task);
+                    const job: *J = @alignCast(@fieldParentPtr("task", task));
                     config.allocator.destroy(job);
                 }
             };

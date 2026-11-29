@@ -56,6 +56,12 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             return .{ .raw = result };
         }
 
+        /// Called by the binding layer when a later argument fails to
+        /// convert, so the exported function never sees this handle.
+        pub fn napiAbandon(self: Self) void {
+            self.release();
+        }
+
         /// Queues a call to the JS function; returns immediately.
         pub fn call(self: Self, args: Args) CallError!void {
             return self.enqueue(args, .nonblocking);
@@ -168,4 +174,33 @@ pub fn clone(comptime T: type, arena: Allocator, value: T) Allocator.Error!T {
         },
         else => return value,
     }
+}
+
+test clone {
+    const Message = struct {
+        id: u32,
+        text: []const u8,
+        tags: []const []const u8,
+        extra: ?[:0]const u8,
+        kind: union(enum) { ok, failed: []const u8 },
+    };
+    var arena: ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var text = "hello".*;
+    const tags = [_][]const u8{ "a", "b" };
+    const original: struct { Message, f64 } = .{
+        .{ .id = 7, .text = &text, .tags = &tags, .extra = "x", .kind = .{ .failed = &text } },
+        1.5,
+    };
+    const copy = try clone(@TypeOf(original), arena.allocator(), original);
+    text[0] = 'J';
+
+    try std.testing.expectEqual(7, copy[0].id);
+    try std.testing.expectEqualStrings("hello", copy[0].text);
+    try std.testing.expectEqualStrings("b", copy[0].tags[1]);
+    try std.testing.expect(copy[0].tags.ptr != original[0].tags.ptr);
+    try std.testing.expectEqualStrings("x", copy[0].extra.?);
+    try std.testing.expectEqualStrings("hello", copy[0].kind.failed);
+    try std.testing.expectEqual(1.5, copy[1]);
 }

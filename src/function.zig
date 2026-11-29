@@ -82,7 +82,12 @@ pub fn invoke(
                 args[i] = if (P == Self.?) ptr.* else ptr;
             },
             .js => {
-                args[i] = try convert.fromJs(P, env, argv[js_index], arena);
+                args[i] = convert.fromJs(P, env, argv[js_index], arena) catch |err| {
+                    // The function will not run: give back what earlier
+                    // arguments acquired (e.g. thread-safe functions).
+                    inline for (0..i) |done| abandon(args[done]);
+                    return err;
+                };
                 js_index += 1;
             },
         }
@@ -90,6 +95,12 @@ pub fn invoke(
 
     const result = @call(.auto, func, args);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
+}
+
+/// Releases a converted argument that owns a resource, when the call is
+/// aborted before the user function could take ownership of it.
+fn abandon(arg: anytype) void {
+    if (comptime convert.hasHook(@TypeOf(arg), "napiAbandon")) arg.napiAbandon();
 }
 
 /// Wraps a free function (or, with `Self`, a method) as a `napi_callback`.

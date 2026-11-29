@@ -26,7 +26,7 @@ pub const AddonOptions = struct {
     name: []const u8,
     root_source_file: std.Build.LazyPath,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.builtin.Optimize,
     /// The napi-zig package: `b.dependency("napi", .{})`.
     napi: *std.Build.Dependency,
     /// Extra modules importable from the addon. For `.d.ts` generation they
@@ -40,6 +40,7 @@ pub const AddonOptions = struct {
     /// Defaults to true everywhere except Windows. Threads created by an
     /// addon must be libc threads to coexist with Node.js.
     link_libc: ?bool = null,
+    /// Defaults to stripping debug info in fast and small release modes.
     strip: ?bool = null,
 };
 
@@ -87,7 +88,7 @@ fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) 
         .target = options.target,
         .optimize = options.optimize,
         .link_libc = options.link_libc orelse (os != .windows),
-        .strip = options.strip,
+        .strip = options.strip orelse (options.optimize == .fast or options.optimize == .small),
         .imports = options.imports,
     });
     module.addImport("napi", napi_module);
@@ -135,7 +136,7 @@ fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) 
             .root_module = b.createModule(.{
                 .root_source_file = napi_builder.path("src/typegen_main.zig"),
                 .target = host,
-                .optimize = .Debug,
+                .optimize = .debug,
                 .imports = &.{
                     .{ .name = "napi", .module = typegen_napi },
                     .{ .name = "addon", .module = host_addon },

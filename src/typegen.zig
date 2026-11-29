@@ -196,6 +196,14 @@ fn arrayOf(comptime element: []const u8) []const u8 {
     return element ++ "[]";
 }
 
+/// `[N]T` is a tuple type while that stays readable, `T[]` beyond.
+fn fixedArray(comptime element: []const u8, comptime len: usize) []const u8 {
+    if (len == 0 or len > 8) return arrayOf(element);
+    var out: []const u8 = "[";
+    for (0..len) |i| out = out ++ (if (i == 0) "" else ", ") ++ element;
+    return out ++ "]";
+}
+
 /// The TypeScript spelling of a Zig type as seen from JS.
 pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
     if (convert.hasHook(T, "napi_ts")) {
@@ -216,11 +224,11 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         .float, .comptime_int, .comptime_float => "number",
         .optional => |o| tsType(Root, o.child) ++ " | null",
         .error_union => |eu| tsType(Root, eu.payload),
-        .array => |a| if (a.child == u8) "number[]" else arrayOf(tsType(Root, a.child)),
+        .array => |a| fixedArray(tsType(Root, a.child), a.len),
         .pointer => |p| switch (p.size) {
             .slice => if (p.child == u8) "string" else arrayOf(tsType(Root, p.child)),
             .one => switch (@typeInfo(p.child)) {
-                .array => |a| if (a.child == u8) "string" else arrayOf(tsType(Root, a.child)),
+                .array => |a| if (a.child == u8) "string" else fixedArray(tsType(Root, a.child), a.len),
                 .@"struct" => tsType(Root, p.child),
                 else => "unknown",
             },
@@ -444,6 +452,9 @@ test "declarations" {
         pub fn each(items: []const i32, f: napi.Function(fn (i32, []const u8) bool)) void {
             _ = .{ items, f };
         }
+        pub fn cross(a: [3]f64, b: [3]f64) [3]f64 {
+            return .{ a[0] * b[0], a[1] * b[1], a[2] * b[2] };
+        }
         pub fn pair(buf: napi.Buffer, big: u128) struct { u32, ?[]const u8 } {
             _ = .{ buf, big };
             return .{ 0, null };
@@ -485,6 +496,7 @@ test "declarations" {
         \\export declare function distance(arg0: Point, arg1: Point): number
         \\export declare function heavy(arg0: number): Promise<number>
         \\export declare function each(arg0: number[], arg1: (arg0: number, arg1: string) => boolean): void
+        \\export declare function cross(arg0: [number, number, number], arg1: [number, number, number]): [number, number, number]
         \\export declare function pair(arg0: Buffer, arg1: bigint): [number, string | null]
         \\export declare function shape(arg0: Shape): Shape
         \\export declare function snakeCaseName(arg0: unknown): void
