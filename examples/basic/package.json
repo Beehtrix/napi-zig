@@ -8,5 +8,9 @@
   "scripts": {
     "build": "zig build",
     "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
   }
 }

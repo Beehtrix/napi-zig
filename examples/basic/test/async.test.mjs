@@ -73,6 +73,12 @@ describe('ThreadsafeFunction', () => {
     assert.deepEqual(totals, [6, 11, 21])
   })
 
+  test('is released when a later argument is invalid', () => {
+    // If the function leaked here it would keep the event loop (and so
+    // this test process) alive forever.
+    assert.throws(() => addon.countdownFrom(() => {}, 'three'), TypeError)
+  })
+
   test('requires a function', () => {
     assert.throws(() => addon.countdown(1, null), { name: 'TypeError', message: /expected a function/ })
   })

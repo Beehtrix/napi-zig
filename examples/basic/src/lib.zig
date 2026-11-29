@@ -357,6 +357,11 @@ pub fn countdown(from: u32, progress: Progress) !void {
     thread.detach();
 }
 
+/// Like `countdown`, with the callback first.
+pub fn countdownFrom(progress: Progress, from: u32) !void {
+    return countdown(from, progress);
+}
+
 comptime {
     napi.module(@This());
 }
