@@ -1,0 +1,12 @@
+{
+  "name": "napi-zig-example-basic",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Showcase addon for napi-zig",
+  "main": "zig-out/basic.node",
+  "types": "zig-out/index.d.ts",
+  "scripts": {
+    "build": "zig build",
+    "test": "node test/run.mjs"
+  }
+}

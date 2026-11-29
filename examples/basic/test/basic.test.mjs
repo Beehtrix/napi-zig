@@ -1,0 +1,197 @@
+import { test, describe } from 'node:test'
+import assert from 'node:assert/strict'
+import { addon } from './load.mjs'
+
+describe('constants', () => {
+  test('are exported with their Zig names', () => {
+    assert.equal(addon.VERSION, '0.1.0')
+    assert.equal(addon.MAX_ITEMS, 1024)
+  })
+})
+
+describe('numbers and booleans', () => {
+  test('i32', () => {
+    assert.equal(addon.sum(2, 3), 5)
+    assert.equal(addon.sum(-2147483648, 2147483647), -1)
+  })
+
+  test('integer parameters reject non-integers and out-of-range values', () => {
+    assert.throws(() => addon.sum('1', 2), { name: 'TypeError', message: /expected number, got string/ })
+    assert.throws(() => addon.sum(1.5, 2), { name: 'TypeError', message: /expected an integer/ })
+    assert.throws(() => addon.sum(2 ** 31, 0), { name: 'RangeError', message: /does not fit in i32/ })
+    assert.throws(() => addon.sum(NaN, 0), TypeError)
+    assert.throws(() => addon.sum(1), TypeError)
+  })
+
+  test('f64 slices', () => {
+    assert.equal(addon.average([1, 2, 3, 4]), 2.5)
+    assert.equal(addon.average([]), 0)
+    assert.throws(() => addon.average('nope'), { name: 'TypeError', message: /expected an array/ })
+    assert.throws(() => addon.average([1, 'x']), TypeError)
+  })
+
+  test('bool', () => {
+    assert.equal(addon.negate(true), false)
+    assert.throws(() => addon.negate(1), { name: 'TypeError', message: /expected boolean, got number/ })
+  })
+
+  test('u64 as number, accepting bigint input', () => {
+    assert.equal(addon.addU64(2 ** 40, 1), 2 ** 40 + 1)
+    assert.equal(addon.addU64(5n, 6), 11)
+    assert.throws(() => addon.addU64(-1, 1), RangeError)
+    assert.throws(() => addon.addU64(Number.MAX_SAFE_INTEGER, 1), { name: 'RangeError', message: /not a safe integer/ })
+  })
+
+  test('u128 and BigInt wrappers map to bigint', () => {
+    assert.equal(addon.factorial(5), 120n)
+    assert.equal(addon.factorial(30), 265252859812191058636308480000000n)
+    assert.equal(addon.bigTimesTwo(-(2n ** 40n)), -(2n ** 41n))
+    assert.throws(() => addon.bigTimesTwo(2n ** 70n), RangeError)
+    assert.throws(() => addon.bigTimesTwo(1), TypeError)
+  })
+})
+
+describe('strings', () => {
+  test('allocator-backed results', () => {
+    assert.equal(addon.greet('Zig'), 'Hello, Zig!')
+    assert.equal(addon.greet('thế giới 🌏'), 'Hello, thế giới 🌏!')
+  })
+
+  test('utf-8 byte length', () => {
+    assert.equal(addon.byteLength('héllo'), 6)
+    assert.equal(addon.byteLength(''), 0)
+    assert.equal(addon.byteLength('x'.repeat(100_000)), 100_000)
+  })
+
+  test('slices of strings', () => {
+    assert.deepEqual(addon.splitWords('a bb  ccc'), ['a', 'bb', 'ccc'])
+    assert.deepEqual(addon.splitWords(''), [])
+  })
+})
+
+describe('optionals', () => {
+  test('null, undefined and missing arguments are null', () => {
+    assert.equal(addon.orDefault(1, 2), 1)
+    assert.equal(addon.orDefault(null, 2), 2)
+    assert.equal(addon.orDefault(undefined, 2), 2)
+    assert.equal(addon.orDefault(), -1)
+  })
+
+  test('null results', () => {
+    assert.equal(addon.findIndex([5, 6, 7], 7), 2)
+    assert.equal(addon.findIndex([5, 6, 7], 8), null)
+  })
+})
+
+describe('structs, enums, unions, tuples', () => {
+  test('structs are objects', () => {
+    assert.deepEqual(addon.midpoint({ x: 0, y: 0 }, { x: 2, y: 4 }), { x: 1, y: 2, label: null })
+    assert.deepEqual(addon.midpoint({ x: 0, y: 0, label: 'a' }, { x: 2, y: 4 }), { x: 1, y: 2, label: 'a' })
+    assert.throws(() => addon.midpoint({ x: 0 }, { x: 1, y: 1 }), { name: 'TypeError', message: /missing property 'y' \(Point\)/ })
+    assert.throws(() => addon.midpoint(1, 2), { name: 'TypeError', message: /expected an object \(Point\)/ })
+  })
+
+  test('nested structs use camelCase keys and field defaults', () => {
+    const rect = { topLeft: { x: 0, y: 0 }, bottomRight: { x: 3, y: 2 } }
+    assert.equal(addon.rectArea(rect), 6)
+    assert.deepEqual(addon.describeRect(rect), {
+      topLeft: { x: 0, y: 0, label: null },
+      bottomRight: { x: 3, y: 2, label: null },
+      fillColor: 'red',
+    })
+    assert.equal(addon.describeRect({ ...rect, fillColor: 'blue' }).fillColor, 'blue')
+  })
+
+  test('enums are strings', () => {
+    assert.equal(addon.nextColor('red'), 'green')
+    assert.equal(addon.nextColor('blue'), 'red')
+    assert.throws(() => addon.nextColor('pink'), { name: 'TypeError', message: /invalid value 'pink' for enum Color/ })
+  })
+
+  test('tagged unions are { type, value }', () => {
+    assert.equal(addon.shapeArea({ type: 'square', value: 3 }), 9)
+    assert.equal(addon.shapeArea({ type: 'empty' }), 0)
+    assert.deepEqual(addon.unitSquare(), { type: 'square', value: 1 })
+    assert.throws(() => addon.shapeArea({ type: 'hexagon' }), TypeError)
+  })
+
+  test('tuples and fixed-size arrays', () => {
+    assert.deepEqual(addon.minMax([3, -1, 2]), [-1, 3])
+    assert.equal(addon.dot([1, 2, 3], [4, 5, 6]), 32)
+    assert.throws(() => addon.dot([1, 2], [4, 5, 6]), { name: 'TypeError', message: /length 3, got length 2/ })
+  })
+})
+
+describe('binary data', () => {
+  test('Buffer in, Buffer out', () => {
+    const out = addon.xorBuffer(Buffer.from([1, 2, 3]), 0xff)
+    assert.ok(Buffer.isBuffer(out))
+    assert.deepEqual([...out], [254, 253, 252])
+    assert.deepEqual([...addon.xorBuffer(new Uint8Array([0]), 7)], [7])
+    assert.throws(() => addon.xorBuffer('abc', 1), TypeError)
+  })
+
+  test('buffers are zero-copy views', () => {
+    const buf = Buffer.alloc(4)
+    addon.fillBuffer(buf, 9)
+    assert.deepEqual([...buf], [9, 9, 9, 9])
+    addon.fillBuffer(Buffer.alloc(0), 1)
+  })
+
+  test('typed arrays', () => {
+    assert.equal(addon.sumFloat64(new Float64Array([1.5, 2.5])), 4)
+    assert.throws(() => addon.sumFloat64(new Float32Array(1)), { name: 'TypeError', message: /expected a Float64Array/ })
+    const r = addon.range(4)
+    assert.ok(r instanceof Uint32Array)
+    assert.deepEqual([...r], [0, 1, 2, 3])
+    assert.equal(addon.range(0).length, 0)
+  })
+
+  test('ArrayBuffer', () => {
+    assert.equal(addon.arrayBufferLength(new ArrayBuffer(16)), 16)
+    assert.throws(() => addon.arrayBufferLength(Buffer.alloc(1)), TypeError)
+  })
+})
+
+describe('errors', () => {
+  test('Zig errors become JS errors with a code', () => {
+    assert.equal(addon.divide(6, 3), 2)
+    assert.throws(() => addon.divide(1, 0), (err) => {
+      assert.ok(err instanceof Error)
+      assert.equal(err.message, 'DivisionByZero')
+      assert.equal(err.code, 'DivisionByZero')
+      return true
+    })
+    assert.throws(() => addon.greet(''), { code: 'EmptyName' })
+  })
+
+  test('env.throw gives custom messages and error classes', () => {
+    assert.equal(addon.checkedSqrt(9), 3)
+    assert.throws(() => addon.checkedSqrt(-4), { name: 'RangeError', message: 'cannot take the square root of -4' })
+  })
+})
+
+describe('raw values and callbacks', () => {
+  test('napi.Value passes anything through', () => {
+    assert.equal(addon.typeName(1), 'number')
+    assert.equal(addon.typeName(null), 'null')
+    assert.equal(addon.typeName(() => {}), 'function')
+    const marker = Symbol('m')
+    assert.deepEqual(addon.makeObject('key', marker), { key: marker, answer: 42 })
+  })
+
+  test('typed JS callbacks', () => {
+    assert.deepEqual(addon.mapInts([1, 2, 3], (v, i) => v * 10 + i), [10, 21, 32])
+    assert.equal(addon.callWithGreeting((s) => s.toUpperCase()), 'HELLO FROM ZIG')
+    assert.throws(() => addon.mapInts([1], 'nope'), { name: 'TypeError', message: /expected a function/ })
+  })
+
+  test('exceptions thrown by callbacks propagate unchanged', () => {
+    const boom = new Error('boom')
+    assert.throws(() => addon.mapInts([1], () => { throw boom }), (err) => err === boom)
+  })
+
+  test('callback results are type-checked', () => {
+    assert.throws(() => addon.mapInts([1], () => 'x'), TypeError)
+  })
+})
