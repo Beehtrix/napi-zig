@@ -329,6 +329,34 @@ pub fn build(b: *std.Build) void {
     const wasm_test_step = b.step("test-wasm", "Run the WebAssembly fixture under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&wasm_tests.step);
 
+    // Benchmarks: napi-zig vs hand-written C against Node-API vs plain JS
+    // (and napi-rs, if `cargo build --release` was run in bench/rs).
+    const bench_zig = addAddonFrom(b, b, .{
+        .name = "bench_zig",
+        .root_source_file = b.path("bench/zig/lib.zig"),
+        .target = target,
+        .optimize = .fast,
+        .napi = undefined,
+        .dts = null,
+    });
+    const bench_c_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true });
+    bench_c_module.addCSourceFile(.{ .file = b.path("bench/c/addon.c"), .flags = &.{"-DNAPI_VERSION=8"} });
+    bench_c_module.addIncludePath(b.path("vendor/node-api-headers/include"));
+    const bench_c = b.addLibrary(.{ .linkage = .dynamic, .name = "bench_c", .root_module = bench_c_module });
+    bench_c.linker_allow_shlib_undefined = true;
+    if (target.result.os.tag == .windows) bench_c_module.addObjectFile(nodeImportLibrary(b, b, target));
+    const bench_run = b.addSystemCommand(&.{"node"});
+    bench_run.addFileArg(b.path("bench/run.mjs"));
+    bench_run.addArg("--zig");
+    bench_run.addFileArg(bench_zig.node_file);
+    bench_run.addArg("--c");
+    bench_run.addFileArg(b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node"));
+    bench_run.addArg("--rs-dir");
+    bench_run.addDirectoryArg(b.path("bench/rs"));
+    bench_run.has_side_effects = true;
+    const bench_step = b.step("bench", "Run the benchmarks (build bench/rs with cargo first to include napi-rs)");
+    bench_step.dependOn(&bench_run.step);
+
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(unit_step);
     test_step.dependOn(node_step);

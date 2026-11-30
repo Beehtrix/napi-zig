@@ -303,11 +303,9 @@ pub fn Class(comptime T: type) type {
         /// `TypeError` if the object is not an instance of this class (or of
         /// a class derived from it).
         pub fn unwrap(env: Env, value: c.napi_value) Error!*T {
+            // A non-object makes the check fail, which also means "not ours".
             var tagged = false;
-            if (try env.typeOf(value) == .object) {
-                try env.check(c.napi_check_object_type_tag(env.raw, value, &box_tag, &tagged));
-            }
-            if (tagged) {
+            if (c.napi_check_object_type_tag(env.raw, value, &box_tag, &tagged) == .ok and tagged) {
                 var raw: ?*anyopaque = null;
                 try env.check(c.napi_unwrap(env.raw, value, &raw));
                 const header: *Header = @ptrCast(@alignCast(raw.?));
@@ -316,6 +314,27 @@ pub fn Class(comptime T: type) type {
                 while (current) |class_info| : (current = class_info.parent) {
                     if (class_info == &info) return @ptrFromInt(address);
                     address += class_info.parent_offset;
+                }
+            }
+            return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
+        }
+
+        /// `unwrap` for the receiver of a method or accessor defined by
+        /// `napi_define_class`. V8 only lets those run on objects created
+        /// by the class's own constructor (anything else is an "Illegal
+        /// invocation" before native code is reached), so the type tag
+        /// does not need to be checked again.
+        pub fn unwrapThis(env: Env, this: c.napi_value) Error!*T {
+            var raw: ?*anyopaque = null;
+            if (c.napi_unwrap(env.raw, this, &raw) == .ok) {
+                if (raw) |pointer| {
+                    const header: *Header = @ptrCast(@alignCast(pointer));
+                    var current: ?*const ClassInfo = header.info;
+                    var address = @intFromPtr(header) +% @as(usize, @bitCast(header.info.value_delta));
+                    while (current) |class_info| : (current = class_info.parent) {
+                        if (class_info == &info) return @ptrFromInt(address);
+                        address += class_info.parent_offset;
+                    }
                 }
             }
             return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
@@ -479,7 +498,7 @@ fn FieldAccessor(comptime O: type, comptime field: []const u8) type {
             const env: Env = .{ .raw = raw_env };
             var this: c.napi_value = null;
             if (c.napi_get_cb_info(raw_env, cb_info, null, null, &this, null) != .ok) return null;
-            const self = Class(O).unwrap(env, this) catch return null;
+            const self = Class(O).unwrapThis(env, this) catch return null;
             return convert.toJs(env, @field(self, field)) catch |err| {
                 env.throwZigError(err);
                 return null;
@@ -492,7 +511,7 @@ fn FieldAccessor(comptime O: type, comptime field: []const u8) type {
             var argv: [1]c.napi_value = undefined;
             var argc: usize = 1;
             if (c.napi_get_cb_info(raw_env, cb_info, &argc, &argv, &this, null) != .ok) return null;
-            const self = Class(O).unwrap(env, this) catch return null;
+            const self = Class(O).unwrapThis(env, this) catch return null;
             // Only pointer-free field types get a setter, so no
             // allocation can happen here.
             @field(self, field) = convert.fromJs(@FieldType(O, field), env, argv[0], config.allocator) catch return null;

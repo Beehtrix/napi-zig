@@ -83,4 +83,5 @@ test {
     _ = @import("naming.zig");
     _ = @import("typegen.zig");
     _ = @import("tsfn.zig");
+    _ = @import("function.zig");
 }

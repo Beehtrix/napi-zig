@@ -80,6 +80,17 @@ describe('inheritance', () => {
     assert.throws(() => addon.legCount(new Temperature(1)), { name: 'TypeError', message: /expected an instance of Animal/ })
   })
 
+  test('derived methods reject base instances as this', () => {
+    const animal = new Animal('Cat', 4)
+    assert.throws(() => Dog.prototype.learn.call(animal), TypeError)
+    assert.throws(() => Dog.prototype.describe.call(animal), TypeError)
+    assert.throws(() => Object.getOwnPropertyDescriptor(Dog.prototype, 'tricks').get.call(animal), TypeError)
+    // Known limitation: V8 ties each native method to its own class, so the
+    // base's function objects cannot be borrowed for a derived instance.
+    // (Derived instances get their own copies of inherited methods.)
+    assert.throws(() => Animal.prototype.describe.call(new Dog('Rex')), TypeError)
+  })
+
   test('JS subclasses of native classes', () => {
     class Puppy extends Dog {
       learn() {

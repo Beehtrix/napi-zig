@@ -60,6 +60,15 @@ describe('classes', () => {
     assert.throws(() => addon.sumCounters(a, new Vec2()), { name: 'TypeError', message: /expected an instance of Counter/ })
   })
 
+  test('accessors reject a foreign this', () => {
+    const { get, set } = Object.getOwnPropertyDescriptor(Counter.prototype, 'value')
+    for (const receiver of [{}, new Vec2(), Object.create(Counter.prototype), 1, null]) {
+      assert.throws(() => get.call(receiver), TypeError)
+      assert.throws(() => set.call(receiver, 1), TypeError)
+    }
+    assert.throws(() => Reflect.construct(Object, [], Counter).inc(), TypeError)
+  })
+
   test('methods reject a foreign this', () => {
     const inc = Counter.prototype.inc
     assert.throws(() => inc.call({}), TypeError)

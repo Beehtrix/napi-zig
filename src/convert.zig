@@ -193,6 +193,15 @@ fn typeName(t: c.napi_valuetype) []const u8 {
     };
 }
 
+/// The slow path of a failed conversion: Node-API has already refused the
+/// value, now find out what it was to say so. (Checking the type up front
+/// instead would cost an extra call on every successful conversion.)
+fn mismatch(env: Env, value: c.napi_value, comptime wanted: []const u8) error{PendingException} {
+    @branchHint(.cold);
+    const actual = env.typeOf(value) catch return error.PendingException;
+    return env.throw(.type_error, "expected " ++ wanted ++ ", got {s}", .{typeName(actual)});
+}
+
 fn expect(env: Env, value: c.napi_value, comptime wanted: c.napi_valuetype) Error!void {
     const actual = try env.typeOf(value);
     if (actual != wanted) {
@@ -212,16 +221,14 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
     switch (@typeInfo(T)) {
         .void => return {},
         .bool => {
-            try expect(env, value, .boolean);
             var result = false;
-            try env.check(c.napi_get_value_bool(env.raw, value, &result));
+            if (c.napi_get_value_bool(env.raw, value, &result) != .ok) return mismatch(env, value, "boolean");
             return result;
         },
         .int => return intFromJs(T, env, value),
         .float => {
-            try expect(env, value, .number);
             var result: f64 = 0;
-            try env.check(c.napi_get_value_double(env.raw, value, &result));
+            if (c.napi_get_value_double(env.raw, value, &result) != .ok) return mismatch(env, value, "number");
             return @floatCast(result);
         },
         .optional => |o| {
@@ -267,10 +274,9 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             return out;
         },
         .@"enum" => |e| {
-            try expect(env, value, .string);
             var buf: [256]u8 = undefined;
             var len: usize = 0;
-            try env.check(c.napi_get_value_string_utf8(env.raw, value, &buf, buf.len, &len));
+            if (c.napi_get_value_string_utf8(env.raw, value, &buf, buf.len, &len) != .ok) return mismatch(env, value, "string");
             const str = buf[0..len];
             inline for (e.field_names) |name| {
                 if (std.mem.eql(u8, str, name)) return @field(T, name);
@@ -326,13 +332,23 @@ pub fn objectFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allo
         const js_name = comptime naming.jsName(name);
         var prop: c.napi_value = null;
         try env.check(c.napi_get_named_property(env.raw, value, js_name.ptr, &prop));
-        const missing = (try env.typeOf(prop)) == .undefined;
-        if (missing and comptime attrs.defaultValue(F) != null) {
-            @field(out, name) = comptime attrs.defaultValue(F).?;
-        } else if (missing and @typeInfo(F) != .optional) {
-            return env.throw(.type_error, "missing property '" ++ js_name ++ "' (" ++ shortName(T) ++ ")", .{});
-        } else {
+        if (comptime attrs.defaultValue(F) != null) {
+            @field(out, name) = if ((try env.typeOf(prop)) == .undefined)
+                comptime attrs.defaultValue(F).?
+            else
+                try fromJs(F, env, prop, arena);
+        } else if (@typeInfo(F) == .optional) {
             @field(out, name) = try fromJs(F, env, prop, arena);
+        } else {
+            // Required field: convert directly, and only on failure check
+            // whether the property was missing altogether.
+            @field(out, name) = fromJs(F, env, prop, arena) catch |err| {
+                if (err == error.PendingException and (env.typeOf(prop) catch .object) == .undefined) {
+                    _ = env.takeException();
+                    return env.throw(.type_error, "missing property '" ++ js_name ++ "' (" ++ shortName(T) ++ ")", .{});
+                }
+                return err;
+            };
         }
     }
     return out;
@@ -346,6 +362,11 @@ fn isArray(env: Env, value: c.napi_value) Error!bool {
 
 fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
     const info = @typeInfo(T).int;
+    if (info.bits <= 64) {
+        // Fast path: one call for the common case of a JS number.
+        var double: f64 = 0;
+        if (c.napi_get_value_double(env.raw, value, &double) == .ok) return intFromDouble(T, env, double);
+    }
     const t = try env.typeOf(value);
     if (info.bits > 64) {
         if (info.bits > 128) @compileError("napi: integers wider than 128 bits are not supported");
@@ -381,9 +402,10 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
         }
         return env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
     }
-    if (t != .number) return env.throw(.type_error, "expected number, got {s}", .{typeName(t)});
-    var double: f64 = 0;
-    try env.check(c.napi_get_value_double(env.raw, value, &double));
+    return env.throw(.type_error, "expected number, got {s}", .{typeName(t)});
+}
+
+fn intFromDouble(comptime T: type, env: Env, double: f64) Error!T {
     if (!(double == @trunc(double)) or @abs(double) > max_safe_integer) {
         return env.throw(.type_error, "expected an integer, got {d}", .{double});
     }
@@ -396,17 +418,24 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
 }
 
 fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator) Error!T {
-    try expect(env, value, .string);
+    const p = @typeInfo(T).pointer;
+    if (comptime p.sentinel()) |sentinel| {
+        if (sentinel != 0) @compileError("napi: only 0-terminated strings are supported, got '" ++ @typeName(T) ++ "'");
+    }
+    // Short strings take a single call through a stack buffer; Node-API
+    // reports a full buffer when the string may have been truncated.
+    var stack: [256]u8 = undefined;
     var len: usize = 0;
+    if (c.napi_get_value_string_utf8(env.raw, value, &stack, stack.len, &len) != .ok) return mismatch(env, value, "string");
+    if (len < stack.len - 1) {
+        const copy = try arena.allocSentinel(u8, len, 0);
+        @memcpy(copy, stack[0..len]);
+        return copy;
+    }
     try env.check(c.napi_get_value_string_utf8(env.raw, value, null, 0, &len));
     const buf = try arena.allocSentinel(u8, len, 0);
     try env.check(c.napi_get_value_string_utf8(env.raw, value, buf.ptr, len + 1, null));
-    const p = @typeInfo(T).pointer;
-    if (comptime p.sentinel()) |s| {
-        if (s != 0) @compileError("napi: only 0-terminated strings are supported, got '" ++ @typeName(T) ++ "'");
-        return buf;
-    }
-    return buf[0..len];
+    return buf;
 }
 
 // ---------------------------------------------------------------------------

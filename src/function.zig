@@ -12,6 +12,89 @@ const Env = @import("env.zig").Env;
 const Value = @import("value.zig").Value;
 const This = @import("value.zig").This;
 
+/// The allocator handed to a synchronous call: a small buffer on the native
+/// stack, falling back to an arena. Most calls (a short string in, a short
+/// string out) never touch the heap.
+pub const CallAllocator = struct {
+    buffer: [stack_size]u8 align(16) = undefined,
+    used: usize = 0,
+    arena: ArenaAllocator,
+
+    pub const stack_size = 1024;
+
+    pub fn init() CallAllocator {
+        return .{ .arena = .init(config.allocator) };
+    }
+
+    pub fn deinit(self: *CallAllocator) void {
+        self.arena.deinit();
+    }
+
+    pub fn allocator(self: *CallAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn owns(self: *CallAllocator, memory: []u8) bool {
+        const start = @intFromPtr(&self.buffer);
+        const address = @intFromPtr(memory.ptr);
+        return address >= start and address < start + stack_size;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CallAllocator = @ptrCast(@alignCast(ctx));
+        const start = alignment.forward(@intFromPtr(&self.buffer) + self.used) - @intFromPtr(&self.buffer);
+        if (start <= stack_size and len <= stack_size - start) {
+            self.used = start + len;
+            return self.buffer[start..].ptr;
+        }
+        return self.arena.allocator().rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CallAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.owns(memory)) return self.arena.allocator().rawResize(memory, alignment, new_len, ret_addr);
+        // Only the most recent stack allocation can change size in place.
+        const start = @intFromPtr(memory.ptr) - @intFromPtr(&self.buffer);
+        if (start + memory.len != self.used) return new_len <= memory.len;
+        if (new_len > stack_size - start) return false;
+        self.used = start + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CallAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.owns(memory)) return self.arena.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+        return if (resize(ctx, memory, alignment, new_len, ret_addr)) memory.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CallAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.owns(memory)) return self.arena.allocator().rawFree(memory, alignment, ret_addr);
+        const start = @intFromPtr(memory.ptr) - @intFromPtr(&self.buffer);
+        if (start + memory.len == self.used) self.used = start;
+    }
+};
+
+test CallAllocator {
+    var call: CallAllocator = .init();
+    defer call.deinit();
+    const a = call.allocator();
+
+    const small = try a.alloc(u8, 100);
+    try std.testing.expect(call.owns(small));
+    var list: std.ArrayList(u64) = .empty;
+    for (0..2000) |i| try list.append(a, i); // grows past the stack buffer
+    try std.testing.expect(!call.owns(std.mem.sliceAsBytes(list.items)));
+    for (list.items, 0..) |item, i| try std.testing.expectEqual(i, item);
+    @memset(small, 0xaa);
+    const big = try a.alloc(u8, 4096);
+    try std.testing.expect(!call.owns(big));
+    a.free(big);
+    const text = try std.fmt.allocPrint(a, "{s}-{d}", .{ "call", 42 });
+    try std.testing.expectEqualStrings("call-42", text);
+    try std.testing.expectEqual(@as(u8, 0xaa), small[99]);
+}
+
 /// What a parameter receives. Everything except `.js` is injected by the
 /// framework and does not consume a JS argument.
 pub const ParamKind = enum { js, env, allocator, this, self };
@@ -101,7 +184,7 @@ pub fn invoke(
             .allocator => args[i] = arena,
             .this => args[i] = .{ .value = .{ .env = env, .raw = this } },
             .self => {
-                const ptr = try class.Class(Self.?).unwrap(env, this);
+                const ptr = try class.Class(Self.?).unwrapThis(env, this);
                 args[i] = if (P == Self.?) ptr.* else ptr;
             },
             .js => {
@@ -153,9 +236,9 @@ pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
                 };
                 return task.start(env, arena);
             }
-            var arena: ArenaAllocator = .init(config.allocator);
-            defer arena.deinit();
-            const result = try invoke(func, Self, env, info, arena.allocator());
+            var call: CallAllocator = .init();
+            defer call.deinit();
+            const result = try invoke(func, Self, env, info, call.allocator());
             return convert.toJs(env, result);
         }
     }.cb;
