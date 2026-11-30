@@ -35,6 +35,16 @@ function compiles(bytes) {
   return WebAssembly.Module.imports(new WebAssembly.Module(bytes))
 }
 
+/** Whether this engine validates modules with more than one memory. */
+const multiMemory = (() => {
+  try {
+    compiles(moduleOf(imports(memory('a', 'm', { min: 1 }), memory('b', 'm', { min: 1 }))))
+    return true
+  } catch {
+    return false
+  }
+})()
+
 describe('wasmMemoryImport', () => {
   test('minimum and maximum', () => {
     const bytes = moduleOf(imports(memory('env', 'memory', { min: 17, max: 100 })))
@@ -76,9 +86,17 @@ describe('wasmMemoryImport', () => {
     const global = [...name('env'), ...name('g'), 0x03, 0x7f, 0x00]
     const otherMemory = memory('js', 'memory', { min: 9, max: 9 })
     const custom = section(0, [...name('producers'), 0x00])
-    const bytes = moduleOf(custom, types, custom, imports(func, table, global, otherMemory, memory('env', 'memory', { min: 3, max: 4, shared: true })), custom)
-    assert.equal(compiles(bytes).length, 5)
-    assert.deepEqual(wasmMemoryImport(bytes), { initial: 3, maximum: 4, shared: true, memory64: false, pageSize: 65536 })
+    const envMemory = memory('env', 'memory', { min: 3, max: 4, shared: true })
+    const expected = { initial: 3, maximum: 4, shared: true, memory64: false, pageSize: 65536 }
+    // Every engine accepts one memory import after the others.
+    const single = moduleOf(custom, types, custom, imports(func, table, global, envMemory), custom)
+    assert.equal(compiles(single).length, 4)
+    assert.deepEqual(wasmMemoryImport(single), expected)
+    // A second memory before it needs multi-memory (not in Node 20's V8);
+    // the parser must skip it either way, the engine checks it where it can.
+    const bytes = moduleOf(custom, types, custom, imports(func, table, global, otherMemory, envMemory), custom)
+    if (multiMemory) assert.equal(compiles(bytes).length, 5)
+    assert.deepEqual(wasmMemoryImport(bytes), expected)
   })
 
   test('no env.memory import: null', () => {
