@@ -531,6 +531,155 @@ pub fn pipeStats() PipeStats {
     };
 }
 
+// --- a concurrent duplex that waits without a thread ------------------------------
+
+var channel_waiting_reads = std.atomic.Value(u32).init(0);
+var channel_waiting_writes = std.atomic.Value(u32).init(0);
+var channel_aborts = std.atomic.Value(u32).init(0);
+
+/// `Pipe` again, but no step ever blocks a pool thread: `next` on an empty
+/// channel and `write` to a full one return `.pending`, and whatever
+/// changes the channel calls `waker.wake()` - from the other step's
+/// thread, or from the JS thread in `close` - so the engine runs the
+/// waiting step again. Any number of channels can wait at once, whatever
+/// the size of the pool. Same messages as `Pipe`: "end" ends the readable
+/// side, "boom" fails it and "refused" fails the writing side.
+const Channel = struct {
+    pub const napi_duplex = .concurrent;
+
+    capacity: u32,
+    mutex: std.Io.Mutex = .init,
+    messages: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    closed: bool = false,
+    aborted: bool = false,
+    /// The stream's waker (the same one for both sides); null until a step
+    /// has run.
+    waker: ?napi.Waker = null,
+    /// What `channelStats` counts: a step that returned `.pending` and has
+    /// not got what it waits for yet.
+    reader_waiting: bool = false,
+    writer_waiting: bool = false,
+
+    fn held(self: *const Channel) usize {
+        return self.messages.items.len - self.head;
+    }
+
+    fn waiting(flag: *bool, counter: *std.atomic.Value(u32), now: bool) void {
+        if (flag.* == now) return;
+        flag.* = now;
+        _ = if (now) counter.fetchAdd(1, .monotonic) else counter.fetchSub(1, .monotonic);
+    }
+
+    pub fn write(self: *Channel, waker: napi.Waker, message: []const u8) !napi.Poll(void) {
+        if (std.mem.eql(u8, message, "refused")) return error.Refused;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.aborted) return error.Aborted;
+        self.waker = waker;
+        if (self.held() >= self.capacity) {
+            // Woken by `next` when it makes room.
+            waiting(&self.writer_waiting, &channel_waiting_writes, true);
+            return .pending;
+        }
+        waiting(&self.writer_waiting, &channel_waiting_writes, false);
+        const owned = try napi.allocator.dupe(u8, message);
+        errdefer napi.allocator.free(owned);
+        try self.messages.append(napi.allocator, owned);
+        // A read may be waiting for this.
+        waker.wake();
+        return .{ .ready = {} };
+    }
+
+    /// The next message, or `.pending` while there is none. Null - the end
+    /// of the readable side - as for `Pipe`.
+    pub fn next(self: *Channel, alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll(?[]const u8) {
+        const message = taken: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.aborted) return error.Aborted;
+            self.waker = waker;
+            if (self.held() == 0) {
+                if (self.closed) {
+                    waiting(&self.reader_waiting, &channel_waiting_reads, false);
+                    return .{ .ready = null };
+                }
+                // Woken by `write` or `close`.
+                waiting(&self.reader_waiting, &channel_waiting_reads, true);
+                return .pending;
+            }
+            waiting(&self.reader_waiting, &channel_waiting_reads, false);
+            const message = self.messages.items[self.head];
+            self.head += 1;
+            if (self.head == self.messages.items.len) {
+                self.messages.clearRetainingCapacity();
+                self.head = 0;
+            }
+            // A write may be waiting for the room.
+            waker.wake();
+            break :taken message;
+        };
+        defer napi.allocator.free(message);
+        if (std.mem.eql(u8, message, "boom")) return error.Boom;
+        if (std.mem.eql(u8, message, "end")) return .{ .ready = null };
+        return .{ .ready = try alloc.dupe(u8, message) };
+    }
+
+    /// On the pool, like a write: a read waiting on an empty channel ends.
+    pub fn close(self: *Channel) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.closed = true;
+        if (self.waker) |waker| waker.wake();
+    }
+
+    /// On the JS thread at teardown. Nothing blocks, so there is nothing
+    /// to wake: the engine ends steps that are parked by itself.
+    pub fn abort(self: *Channel) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.aborted = true;
+        waiting(&self.reader_waiting, &channel_waiting_reads, false);
+        waiting(&self.writer_waiting, &channel_waiting_writes, false);
+        _ = channel_aborts.fetchAdd(1, .monotonic);
+    }
+
+    pub fn deinit(self: *Channel) void {
+        waiting(&self.reader_waiting, &channel_waiting_reads, false);
+        waiting(&self.writer_waiting, &channel_waiting_writes, false);
+        for (self.messages.items[self.head..]) |message| napi.allocator.free(message);
+        self.messages.deinit(napi.allocator);
+        _ = live_sinks.fetchSub(1, .monotonic);
+    }
+};
+
+/// `{ readable, writable }` over a channel holding up to `capacity`
+/// messages (default 4), like `pipe`, but whose steps wait without holding
+/// a pool thread.
+pub fn channel(capacity: ?u32, readable_high_water_mark: ?u32) napi.Duplex(Channel) {
+    _ = live_sinks.fetchAdd(1, .monotonic);
+    var duplex: napi.Duplex(Channel) = .{ .state = .{ .capacity = @max(capacity orelse 4, 1) } };
+    if (readable_high_water_mark) |hwm| duplex.readable_high_water_mark = hwm;
+    return duplex;
+}
+
+pub const ChannelStats = struct {
+    /// Channels whose read returned `.pending` and still waits.
+    waiting_reads: u32,
+    /// Channels whose write returned `.pending` and still waits.
+    waiting_writes: u32,
+    /// `abort` calls so far.
+    aborts: u32,
+};
+
+pub fn channelStats() ChannelStats {
+    return .{
+        .waiting_reads = channel_waiting_reads.load(.monotonic),
+        .waiting_writes = channel_waiting_writes.load(.monotonic),
+        .aborts = channel_aborts.load(.monotonic),
+    };
+}
+
 comptime {
     napi.module(@This());
 }

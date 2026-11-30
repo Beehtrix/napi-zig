@@ -137,6 +137,9 @@ for (const name of engines) {
         assert.ok(result.pooled_threads >= 1 && result.pooled_threads <= 2, `pooled jobs ran on ${result.pooled_threads} threads`)
         assert.equal(result.stream, 'STREAMS IN A BROWSER')
         assert.deepEqual(result.loopback, ['ping', 'pong', true], 'a concurrent duplex')
+        assert.equal(result.mailboxes_parked, 6, 'six reads parked on a pool of two threads')
+        assert.equal(result.fib_while_parked, 6765, 'the pool is free while they wait')
+        assert.deepEqual(result.mailboxes, ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'])
       })
     } finally {
       await browser?.close()

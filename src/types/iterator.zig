@@ -61,6 +61,10 @@ pub fn Iterator(comptime Iter: type) type {
             .upper = std.hash.Wyhash.hash(2, @typeName(Iter)),
         };
 
+        /// What JS calls the function. emnapi (WebAssembly) only accepts
+        /// identifiers as function names, so it stays anonymous there.
+        const self_fn_name: [:0]const u8 = if (@import("builtin").cpu.arch.isWasm()) "" else "[Symbol.iterator]";
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const box = try config.allocator.create(Box);
             box.* = .{ .state = self.state };
@@ -71,7 +75,7 @@ pub fn Iterator(comptime Iter: type) type {
             var next_fn: c.napi_value = null;
             var self_fn: c.napi_value = null;
             try env.check(c.napi_create_function(env.raw, "next", 4, &next, null, &next_fn));
-            try env.check(c.napi_create_function(env.raw, "[Symbol.iterator]", 17, &returnThis, null, &self_fn));
+            try env.check(c.napi_create_function(env.raw, self_fn_name.ptr, self_fn_name.len, &returnThis, null, &self_fn));
             try env.check(c.napi_set_named_property(env.raw, object, "next", next_fn));
 
             var symbol_ctor: c.napi_value = null;

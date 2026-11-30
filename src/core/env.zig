@@ -25,9 +25,11 @@ pub const Env = struct {
                 return env.throw(.@"error", "the Node-API function '{s}' is not available in this host", .{name});
             }
             var msg: [*:0]const u8 = "Node-API call failed";
-            // emnapi implements this one in C, which a pure Zig build does
-            // not link; fall back to the generic message there.
-            if (!comptime @import("builtin").cpu.arch.isWasm()) {
+            if (comptime @import("builtin").cpu.arch.isWasm()) {
+                // emnapi implements napi_get_last_error_info in C, which a
+                // pure Zig build does not link: name the status instead.
+                msg = statusMessage(status);
+            } else {
                 var info: ?*const c.napi_extended_error_info = null;
                 _ = c.napi_get_last_error_info(env.raw, &info);
                 if (info) |i| msg = i.error_message orelse msg;
@@ -48,6 +50,14 @@ pub const Env = struct {
             };
         }
         return error.PendingException;
+    }
+
+    /// "Node-API call failed (napi_<status>)".
+    fn statusMessage(status: c.napi_status) [*:0]const u8 {
+        switch (status) {
+            inline else => |tag| return "Node-API call failed (napi_" ++ @tagName(tag) ++ ")",
+            _ => return "Node-API call failed",
+        }
     }
 
     pub fn isExceptionPending(env: Env) bool {
@@ -197,6 +207,13 @@ pub const InstanceData = struct {
     /// Native instance address -> weak reference to its JS object, so that a
     /// `*T` returned from Zig maps back to the object that owns it.
     instances: std.AutoHashMapUnmanaged(usize, c.napi_ref) = .empty,
+    /// How stream steps parked on a `napi.Waker` are woken: one
+    /// thread-safe function for the env, created on first use and never
+    /// released (it closes with the env). See `async/waker.zig`.
+    wake_tsfn: c.napi_threadsafe_function = null,
+    /// Stream steps parked on a waker; while there are any, `wake_tsfn`
+    /// keeps the event loop alive.
+    parked_steps: u32 = 0,
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };

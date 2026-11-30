@@ -1,9 +1,13 @@
 # Electron / renamed hosts
 
-A normal Windows addon imports the Node-API functions from an executable
-named `node.exe`. Inside Electron the host is `electron.exe`, so that import
-cannot be satisfied. node-gyp works around this with a delay-load hook;
-napi-zig instead offers **dynamic host binding**:
+A traditionally linked Windows addon imports the Node-API functions from
+an executable named `node.exe`. Inside Electron the host is `electron.exe`,
+so that import cannot be satisfied. node-gyp works around this with a
+delay-load hook, and so does napi-zig from 1.4: its default **import
+binding** imports nothing from the host on Windows, and resolves each
+function on first use from the executable that loaded it - `electron.exe`
+here (CI checks this in a real Electron from 1.5). The other option, used
+by this example's own `build.zig`, is **dynamic host binding**:
 
 ```zig
 const addon = napi.addAddon(b, .{
@@ -32,8 +36,10 @@ name, which is the situation Electron creates.
 
 `app/` is a small Electron program that loads the addon in the **main
 process**, in a **renderer** (with Node integration) and in a **utility
-process**, and reports what each one saw. CI runs it on Linux, macOS and
-Windows:
+process**, and reports what each one saw. `zig build test-electron` runs it
+for every build of this example the repository makes - dynamic, import
+(delay-loaded on Windows) and, off Windows, the delay-loaded testing build -
+and CI runs it on Linux, macOS and Windows:
 
 ```sh
 npm install --no-save electron        # at the repository root

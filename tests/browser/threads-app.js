@@ -85,6 +85,18 @@ async function main() {
   await closing
   echoed.push((await reader.read()).done)
   report.loopback = echoed
+
+  // Six duplexes whose reads wait without a thread, on a pool of two.
+  const boxes = Array.from({ length: 6 }, () => addon.mailbox())
+  const reads = boxes.map((box) => box.readable.getReader().read())
+  for (let i = 0; i < 5000 && addon.mailboxesWaiting() < boxes.length; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  report.mailboxes_parked = addon.mailboxesWaiting()
+  report.fib_while_parked = await addon.fibAsync(20)
+  await Promise.all(boxes.map((box, i) => {
+    const writer = box.writable.getWriter()
+    return writer.write(`m${i}`).then(() => writer.close())
+  }))
+  report.mailboxes = (await Promise.all(reads)).map((r) => r.value)
   return report
 }
 

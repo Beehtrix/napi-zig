@@ -21,10 +21,34 @@ function newWasi() {
   return wasi
 }
 
+// emnapi keeps the event loop alive while work is pending (a task, a
+// referenced thread-safe function) by holding a referenced MessagePort.
+// Deno does not count those, so it would leave the loop - and exit, or
+// fail a test - with a promise still waiting on a wasm thread. There a
+// referenced timer does the job instead.
+function context() {
+  const ctx = getDefaultContext()
+  if (globalThis.Deno && ctx.refCounter && !ctx.refCounter.napiZigTimer) {
+    let count = 0
+    let timer = null
+    ctx.refCounter = {
+      napiZigTimer: true,
+      increase() {
+        if (count++ === 0) timer = setInterval(() => {}, 1 << 30)
+      },
+      decrease() {
+        if (count === 0) return
+        if (--count === 0) clearInterval(timer)
+      },
+    }
+  }
+  return ctx
+}
+
 module.exports = function loadWasmAddon(path) {
   const wasi = newWasi()
   const { napiModule } = instantiateNapiModuleSync(readFileSync(path), {
-    context: getDefaultContext(),
+    context: context(),
     wasi,
   })
   return napiModule.exports

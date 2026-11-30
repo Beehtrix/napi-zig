@@ -21,6 +21,7 @@ const c = @import("napi-sys");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
+const derefWeak = @import("../core/value.zig").derefWeak;
 
 pub const WeakRef = struct {
     raw: c.napi_ref,
@@ -46,9 +47,7 @@ pub const WeakRef = struct {
     /// The target, or null once it has been garbage collected. The returned
     /// value is a normal (strong) handle for the rest of the current call.
     pub fn deref(self: WeakRef, env: Env) Error!?Value {
-        var result: c.napi_value = null;
-        try env.check(c.napi_get_reference_value(env.raw, self.raw, &result));
-        if (result == null) return null;
+        const result = derefWeak(env, self.raw) orelse return null;
         return .{ .env = env, .raw = result };
     }
 

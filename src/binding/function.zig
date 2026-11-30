@@ -200,7 +200,29 @@ pub fn invoke(
     }
 
     const result = @call(.auto, func, args);
+    if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, env, &args, &argv);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
+}
+
+/// WebAssembly: emnapi hands native code a copy of a JS buffer's contents
+/// in wasm memory, so what the call wrote into a `Buffer`, `ArrayBuffer`
+/// or `TypedArray` argument is copied back (`napiWriteBack`).
+fn writeBack(comptime F: type, comptime Self: ?type, env: Env, args: anytype, argv: anytype) void {
+    comptime var js_index: usize = 0;
+    inline for (@typeInfo(F).@"fn".param_types, 0..) |maybe_param, i| {
+        const P = maybe_param.?;
+        if (comptime paramKind(P, i, Self) == .js) {
+            const Inner = switch (@typeInfo(P)) {
+                .optional => |o| o.child,
+                else => P,
+            };
+            if (comptime convert.hasHook(Inner, "napiWriteBack")) {
+                const arg: ?Inner = args[i];
+                if (arg) |a| a.napiWriteBack(env, argv[js_index]);
+            }
+            js_index += 1;
+        }
+    }
 }
 
 /// Releases a converted argument that owns a resource, when the call is

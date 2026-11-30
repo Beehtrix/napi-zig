@@ -50,6 +50,8 @@ pub const AsyncIterator = @import("async/async_iterator.zig").AsyncIterator;
 pub const Sink = @import("async/stream.zig").Sink;
 pub const Duplex = @import("async/stream.zig").Duplex;
 pub const DuplexMode = @import("async/stream.zig").DuplexMode;
+pub const Poll = @import("async/waker.zig").Poll;
+pub const Waker = @import("async/waker.zig").Waker;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
@@ -110,5 +112,6 @@ test {
     _ = @import("core/naming.zig");
     _ = @import("typegen/typegen.zig");
     _ = @import("async/threadsafe_function.zig");
+    _ = @import("async/waker.zig");
     _ = @import("binding/function.zig");
 }

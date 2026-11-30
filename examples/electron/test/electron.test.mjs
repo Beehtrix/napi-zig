@@ -6,8 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { addon, addonPath, runtime } from '../load.mjs'
 
-test('the addon resolves Node-API at load time', () => {
-  assert.equal(addon.bindingMode(), 'dynamic')
+// How the addon under test was built: the repository builds this example
+// with every host binding and says which one it hands over; a standalone
+// `zig build` here is dynamic.
+const binding = process.env.NAPI_ZIG_EXPECT_BINDING ?? 'dynamic'
+
+test('the addon was built with the expected host binding', () => {
+  assert.equal(addon.binding(), binding)
+  assert.equal(addon.bindingMode(), binding === 'dynamic' ? 'dynamic' : 'import')
   assert.equal(addon.add(2, 3), 5)
 })
 
@@ -35,10 +41,10 @@ test('loads in a host executable that is not called node', { timeout: 60_000 }, 
     const load = runtime === 'deno'
       ? `(await import('node:module')).createRequire(import.meta.url)`
       : 'require'
-    const script = `const a = ${load}(${JSON.stringify(addonPath)}); console.log(JSON.stringify([a.bindingMode(), a.add(40, 2), a.hostInfo().major, a.hostSource()]))`
+    const script = `const a = ${load}(${JSON.stringify(addonPath)}); console.log(JSON.stringify([a.binding(), a.add(40, 2), a.hostInfo().major, a.hostSource()]))`
     const result = spawnSync(host, runtime === 'deno' ? ['eval', script] : ['-e', script], { encoding: 'utf8' })
     assert.equal(result.status, 0, result.stderr)
-    assert.deepEqual(JSON.parse(result.stdout), ['dynamic', 42, Number(process.versions.node.split('.')[0]), addon.hostSource()])
+    assert.deepEqual(JSON.parse(result.stdout), [binding, 42, Number(process.versions.node.split('.')[0]), addon.hostSource()])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
