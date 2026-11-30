@@ -2392,6 +2392,71 @@ pub fn defineSymbolClass(env: Env, name: []const u8) !Value {
     return .{ .env = env, .raw = ctor };
 }
 
+// --- napi.External (1.8) ----------------------------------------------------------------------
+// napi-rs `External<T>`: an opaque, type-checked handle. napi-zig refuses a
+// wrong external with its own TypeError; these wrappers rethrow it the way
+// napi-rs reports it (code InvalidArg).
+
+fn externalOf(comptime T: type, env: Env, value: Value) !napi.External(T) {
+    return napi.External(T).fromNapi(env, value.raw, undefined) catch {
+        _ = env.takeException();
+        return throwCode(env, "InvalidArg", "<u32> on `External` is not the type of wrapped object");
+    };
+}
+
+pub fn createExternal(value: u32) napi.External(u32) {
+    return .init(value);
+}
+
+pub fn createExternalRef(value: u32) napi.External(u32) {
+    return .init(value);
+}
+
+pub fn getExternal(env: Env, external: napi.Typed(Value, "ExternalObject<'u32'>")) !u32 {
+    return (try externalOf(u32, env, external.value)).ptr.*;
+}
+
+pub fn getExternalRef(env: Env, external: napi.Typed(Value, "ExternalObject<'u32'>")) !u32 {
+    return (try externalOf(u32, env, external.value)).ptr.*;
+}
+
+pub fn mutateExternal(env: Env, external: napi.Typed(Value, "ExternalObject<'u32'>"), value: u32) !void {
+    (try externalOf(u32, env, external.value)).ptr.* = value;
+}
+
+const ExternalText = struct {
+    text: []u8,
+
+    pub fn deinit(self: *ExternalText) void {
+        napi.allocator.free(self.text);
+    }
+};
+
+pub fn createExternalString(text: []const u8) !napi.External(ExternalText) {
+    return .create(.{ .text = try napi.allocator.dupe(u8, text) });
+}
+
+pub fn createOptionalExternal(value: ?u32) napi.External(?u32) {
+    return .init(value);
+}
+
+pub fn getOptionalExternal(env: Env, external: napi.Typed(Value, "ExternalObject<'?u32'>")) !?u32 {
+    return (try externalOf(?u32, env, external.value)).ptr.*;
+}
+
+pub fn mutateOptionalExternal(env: Env, external: napi.Typed(Value, "ExternalObject<'?u32'>"), value: u32) !void {
+    (try externalOf(?u32, env, external.value)).ptr.* = value;
+}
+
+var foreign_payload: u64 = 0xdead_beef;
+
+/// An external made by plain Node-API, not tagged by napi-zig.
+pub fn createForeignExternal(env: Env) !Value {
+    var result: c.napi_value = null;
+    try env.check(c.napi_create_external(env.raw, &foreign_payload, null, null, &result));
+    return .{ .env = env, .raw = result };
+}
+
 // --- handle scopes -------------------------------------------------------------------------
 
 /// The length of each string, 1 for objects, 0 otherwise; each element is

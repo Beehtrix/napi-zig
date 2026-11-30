@@ -86,3 +86,12 @@ export const binding: 'import' | 'delay_load' | 'dynamic' = addon.hostBinding()
 export const source: string = addon.hostSource()
 // @ts-expect-error not a binding mode
 export const noBinding: 'static' = addon.hostBinding()
+
+// napi.External: opaque handles, branded by their type (1.8).
+const cursor = addon.cursorOpen('abc')
+export const nextChar: string | null = addon.cursorNext(cursor)
+export const tallied: number = addon.tallyAdd(addon.tallyNew(), 1)
+// @ts-expect-error a Tally is not a Cursor
+addon.cursorNext(addon.tallyNew())
+// @ts-expect-error nor is a plain object
+addon.cursorNext({})
