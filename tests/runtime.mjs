@@ -11,7 +11,7 @@
 // (unless NAPI_ZIG_REQUIRE_RUNTIME is set).
 import { spawnSync } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { delimiter, dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const [runtime, testDir, addon, dts] = process.argv.slice(2)
@@ -43,11 +43,13 @@ if (!executable) {
   process.exit(required ? 1 : 0)
 }
 
+// Paths relative to the repository, spelled `./dir/file`: `bun test`
+// takes any other argument (a Windows drive path, say) as a name filter.
 const dir = resolve(testDir)
 const files = readdirSync(dir)
   .filter((name) => name.endsWith('.test.mjs'))
   .sort()
-  .map((name) => join(dir, name))
+  .map((name) => './' + relative(root, join(dir, name)).split(sep).join('/'))
 
 const args = runtime === 'bun'
   ? ['test', '--timeout', '60000', ...files]
