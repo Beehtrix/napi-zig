@@ -96,6 +96,22 @@
 //! running again, and `abort` has nothing to wake. The waker is the same
 //! for both steps of a stream and stays valid until `deinit` returns.
 //!
+//! A `Sink` may do the same (1.6): `write(self, [allocator,] waker,
+//! chunk) !napi.Poll(void)` waits for room without a thread. So may
+//! `close(self, [allocator,] waker) !napi.Poll(void)`, in a sink or a
+//! concurrent duplex - a flush that waits for the data to drain. The
+//! streams call a sink's `abort` only once the write in flight is over, so
+//! `writer.abort(reason)` ends a parked write or close at once (through
+//! the controller's abort `signal`), then `abort` runs as usual.
+//!
+//! ## Teardown reasons
+//!
+//! A write or close in flight when the stream is torn down - by an error,
+//! `writer.abort(reason)` or `readable.cancel(reason)` - is rejected with
+//! that reason if it is cut short (parked, or returning `.pending`) or
+//! fails (say, because `abort` woke it), rather than with what it
+//! returned. One that completes resolves.
+//!
 //! ## Lifetime
 //!
 //! With no step in flight a stream is held only by its JS objects, so an
@@ -227,12 +243,13 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
     const write_polls = WriteShape.is_poll;
     const read_polls = duplex and NextShape.is_poll;
-    const polls = write_polls or read_polls;
-    if (polls and !concurrent) {
-        @compileError("napi: " ++ @typeName(T) ++ ": steps that return napi.Poll need a concurrent duplex (pub const napi_duplex = .concurrent;)");
+    const close_polls = has_close and CloseShape.is_poll;
+    const polls = write_polls or read_polls or close_polls;
+    if (polls and duplex and !concurrent) {
+        @compileError("napi: " ++ @typeName(T) ++ ": steps that return napi.Poll need a napi.Sink or a concurrent duplex (pub const napi_duplex = .concurrent;)");
     }
-    if (has_close and CloseShape.wants_waker) @compileError("napi: " ++ @typeName(T) ++ ".close cannot take a napi.Waker (only write and next can wait)");
     if (write_polls and WriteShape.Ready != void) @compileError("napi: " ++ @typeName(T) ++ ".write must return napi.Poll(void)");
+    if (close_polls and CloseShape.Ready != void) @compileError("napi: " ++ @typeName(T) ++ ".close must return napi.Poll(void)");
 
     const OutType = if (duplex) blk: {
         const R = NextShape.Ready;
@@ -282,10 +299,15 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             input_closed: bool = false,
             /// The readable side is closed, cancelled or errored.
             readable_done: bool = !duplex,
-            readable_cancelled: bool = false,
             /// `abort` has run (or is running); nothing else will.
             aborted: bool = false,
             errored: bool = false,
+            /// An error, abort or cancel is ending the stream; `reason` is
+            /// why. A write or close still in flight - running or parked -
+            /// is rejected with it when it ends, rather than with what a
+            /// step that was woken up by the teardown returned.
+            torn_down: bool = false,
+            reason: ?step.Held = null,
 
             // Steps that may return `.pending` (`napi.Poll`):
             /// Wakes parked steps.
@@ -301,6 +323,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             /// The write being run (again and again while it returns
             /// `.pending`): its chunk must outlive every attempt.
             current_write: ?Write = null,
+            /// The step on the write lane is a close, not a write.
+            closing: bool = false,
             /// Released while a wake was still on its way to the JS
             /// thread; the wake frees the memory.
             dead: bool = false,
@@ -312,6 +336,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     if (ref != null) _ = c.napi_delete_reference(env.raw, ref);
                 }
                 if (box.write) |w| w.discard();
+                if (box.reason) |held| held.deinit(env);
                 if (polls) {
                     if (box.current_write) |w| w.discard();
                 }
@@ -492,8 +517,9 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         fn closeWork(alloc: Allocator, box: *Box) anyerror!void {
             if (!has_close) return;
-            const r = if (CloseShape.wants_allocator) box.state.close(alloc) else box.state.close();
-            if (@typeInfo(@TypeOf(r)) == .error_union) try r;
+            const r = invoke(CloseShape, T.close, box, alloc, .{});
+            const result = if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+            if (close_polls) box.returned_pending[laneIndex(.write)].store(result == .pending, .release);
         }
 
         fn abortWork(box: *Box) void {
@@ -557,12 +583,17 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         /// The next write, or the close after the last one.
         fn nextWrite(env: Env, box: *Box) Error!void {
-            if (box.write) |w| {
-                if (box.readable_cancelled) {
+            if (box.torn_down) {
+                // (The streams make no more calls once they are errored;
+                // this answers any that came in between.)
+                if (box.write) |w| {
                     box.write = null;
                     w.discard();
-                    return settle(env, box, .write, .rejected, failure(env, error.ReadableCancelled));
+                    settle(env, box, .write, .rejected, teardownReason(env, box));
                 }
+                return settle(env, box, .close, .rejected, teardownReason(env, box));
+            }
+            if (box.write) |w| {
                 // A transform waits until the readable side has drained
                 // the output.
                 if (duplex and !concurrent and !box.starved and !box.readable_done) return;
@@ -580,7 +611,11 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 return begin(env, box, .write, w.arena, void, writeWork, .{ box, w.chunk }, writeDone);
             }
             if (box.pending.contains(.close)) {
-                return begin(env, box, .write, null, void, closeWork, .{box}, closeDone);
+                box.closing = true;
+                return begin(env, box, .write, null, void, closeWork, .{box}, closeDone) catch |err| {
+                    box.closing = false;
+                    return err;
+                };
             }
         }
 
@@ -612,6 +647,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         fn stepOver(env: Env, box: *Box, lane: Lane) void {
             box.busy.remove(lane);
             if (polls and lane == .write) {
+                box.closing = false;
                 if (box.current_write) |w| {
                     box.current_write = null;
                     w.discard();
@@ -631,7 +667,10 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             box.started_at[laneIndex(lane)] = box.hub.epochNow();
             const started = switch (lane) {
                 .read => step.run(env, Read, readWork, .{box}, box, readDone),
-                .write => step.run(env, void, pollWriteWork, .{box}, box, writeDone),
+                .write => if (box.closing)
+                    step.run(env, void, closeWork, .{box}, box, closeDone)
+                else
+                    step.run(env, void, pollWriteWork, .{box}, box, writeDone),
                 .abort => unreachable,
             };
             started catch |err| {
@@ -678,7 +717,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     unpark(env, box, lane);
                     switch (lane) {
                         .read => settle(env, box, .pull, .resolved, null),
-                        .write => settle(env, box, .write, .rejected, reason),
+                        .write => settle(env, box, if (box.closing) .close else .write, .rejected, reason),
                         .abort => unreachable,
                     }
                     stepOver(env, box, lane);
@@ -745,14 +784,15 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn writeDone(box: *Box, env: Env, outcome: step.Outcome) void {
-            if (write_polls and outcome == .resolved and box.returned_pending[laneIndex(.write)].load(.acquire)) {
-                // Not over: it waits for a wake...
-                if (!box.aborted and !box.errored) return park(env, box, .write);
-                // ...unless the stream was torn down while it ran.
-                settle(env, box, .write, .rejected, env.createZigError(error.Aborted) catch null);
-                return stepOver(env, box, .write);
-            }
+            const again = write_polls and outcome == .resolved and box.returned_pending[laneIndex(.write)].load(.acquire);
+            // Not over: it waits for a wake.
+            if (again and !over(box)) return park(env, box, .write);
             defer stepOver(env, box, .write);
+            // The stream was torn down while the write ran: whatever made
+            // it give up (`abort` waking it, say), it was cancelled.
+            if (again or (outcome == .rejected and box.torn_down)) {
+                return settle(env, box, .write, .rejected, teardownReason(env, box));
+            }
             switch (outcome) {
                 .resolved => {
                     box.starved = false;
@@ -763,7 +803,12 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn closeDone(box: *Box, env: Env, outcome: step.Outcome) void {
+            const again = close_polls and outcome == .resolved and box.returned_pending[laneIndex(.write)].load(.acquire);
+            if (again and !over(box)) return park(env, box, .write);
             defer stepOver(env, box, .write);
+            if (again or (outcome == .rejected and box.torn_down)) {
+                return settle(env, box, .close, .rejected, teardownReason(env, box));
+            }
             switch (outcome) {
                 .resolved => {
                     box.input_closed = true;
@@ -780,10 +825,33 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             box.abort.clearRetainingCapacity();
         }
 
+        /// Whether the stream is ending: no step parks any more.
+        fn over(box: *Box) bool {
+            return box.torn_down or box.aborted or box.errored;
+        }
+
+        /// Records why the stream is ending (the first reason wins).
+        fn tearDown(env: Env, box: *Box, reason: c.napi_value) void {
+            if (box.torn_down) return;
+            box.torn_down = true;
+            const value = reason orelse (env.getUndefined() catch return);
+            box.reason = step.Held.init(env, value) catch null;
+        }
+
+        /// What a write or close cut short by the teardown is rejected with.
+        fn teardownReason(env: Env, box: *Box) c.napi_value {
+            if (box.reason) |held| {
+                if (held.get(env)) |value| return value else |_| {}
+            }
+            return failure(env, error.Aborted);
+        }
+
         /// An error on either side errors both.
         fn fail(env: Env, box: *Box, reason: c.napi_value) void {
             box.errored = true;
-            const why = reason orelse (env.createZigError(error.StreamFailed) catch null);
+            // (A step that fails after a teardown failed because of it.)
+            const why = if (box.torn_down) teardownReason(env, box) else reason orelse (env.createZigError(error.StreamFailed) catch null);
+            tearDown(env, box, why);
             if (!box.readable_done) {
                 box.readable_done = true;
                 controllerCall(env, box.readable_controller, "error", why) catch {};
@@ -938,9 +1006,62 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     var args: [1]c.napi_value = undefined;
                     const call = try receiver(env, info, &sink_tag, &args);
                     try keep(env, &call.box.writable_controller, args[0]);
+                    if (watches_signal) try watchSignal(env, call.this, args[0]);
                     return env.getUndefined();
                 }
             }.f);
+
+            /// Whether the writable side reacts to `writer.abort()` at once
+            /// rather than after the write or close in flight: the streams
+            /// only call the sink's `abort` once that is over, but a parked
+            /// step only ends when woken, and a concurrent duplex's blocked
+            /// write only when `abort` wakes it.
+            const watches_signal = polls or concurrent;
+
+            /// `controller.signal.addEventListener('abort',
+            /// signalAbort.bind(sink, signal))`, where the host has the
+            /// signal (the WHATWG streams abort it as `abort()` is called).
+            fn watchSignal(env: Env, sink: c.napi_value, controller: c.napi_value) Error!void {
+                const signal = try (Value{ .env = env, .raw = controller }).get("signal");
+                if (try signal.typeOf() != .object) return;
+                const add = try signal.get("addEventListener");
+                if (try add.typeOf() != .function) return;
+                var listener: c.napi_value = null;
+                try env.check(c.napi_create_function(env.raw, "onAbort", 7, signalAbort, null, &listener));
+                const bind = try (Value{ .env = env, .raw = listener }).get("bind");
+                var bound: c.napi_value = null;
+                try env.check(c.napi_call_function(env.raw, listener, bind.raw, 2, &[_]c.napi_value{ sink, signal.raw }, &bound));
+                var ignored: c.napi_value = null;
+                const event = try env.createString("abort");
+                try env.check(c.napi_call_function(env.raw, signal.raw, add.raw, 2, &[_]c.napi_value{ event, bound }, &ignored));
+            }
+
+            /// The writable side's signal was aborted: `writer.abort(reason)`
+            /// was called, and the sink's `abort` follows once the write or
+            /// close in flight is over.
+            const signalAbort = wrap(struct {
+                fn f(env: Env, info: c.napi_callback_info) Error!c.napi_value {
+                    var args: [1]c.napi_value = undefined;
+                    const box = (try receiver(env, info, &sink_tag, &args)).box;
+                    const reason = try (Value{ .env = env, .raw = args[0] }).get("reason");
+                    if (!over(box)) abortWritable(env, box, reason.raw);
+                    return env.getUndefined();
+                }
+            }.f);
+
+            /// The writable side is aborted: the readable side errors too,
+            /// a concurrent duplex is torn down at once, and a parked step
+            /// ends (in a sink, before the sink's `abort` step can run).
+            fn abortWritable(env: Env, box: *Box, reason: c.napi_value) void {
+                tearDown(env, box, reason);
+                if (!box.readable_done) {
+                    box.readable_done = true;
+                    controllerCall(env, box.readable_controller, "error", reason) catch {};
+                }
+                settle(env, box, .pull, .resolved, null);
+                if (concurrent) abortNow(box);
+                unparkAll(env, box, reason);
+            }
 
             const write = wrap(struct {
                 fn f(env: Env, info: c.napi_callback_info) Error!c.napi_value {
@@ -981,16 +1102,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 fn f(env: Env, info: c.napi_callback_info) Error!c.napi_value {
                     var args: [1]c.napi_value = undefined;
                     const box = (try receiver(env, info, &sink_tag, &args)).box;
-                    if (!box.readable_done) {
-                        box.readable_done = true;
-                        controllerCall(env, box.readable_controller, "error", args[0]) catch {};
-                    }
-                    settle(env, box, .pull, .resolved, null);
-                    if (concurrent) {
-                        abortNow(box);
-                        unparkAll(env, box, args[0]);
-                        return resolved(env);
-                    }
+                    abortWritable(env, box, args[0]);
+                    if (concurrent) return resolved(env);
                     return abortWith(env, box);
                 }
             }.f);
@@ -1022,8 +1135,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 fn f(env: Env, info: c.napi_callback_info) Error!c.napi_value {
                     var args: [1]c.napi_value = undefined;
                     const box = (try receiver(env, info, &source_tag, &args)).box;
+                    tearDown(env, box, args[0]);
                     box.readable_done = true;
-                    box.readable_cancelled = true;
                     settle(env, box, .pull, .resolved, null);
                     if (box.write) |w| {
                         box.write = null;
