@@ -419,6 +419,130 @@ fn renderDoc(
     try w.print("{s} */\n", .{indent});
 }
 
+// ---------------------------------------------------------------------------
+// Crossing from the target to the host
+// ---------------------------------------------------------------------------
+//
+// Reflection has to run for the addon's *target*: signatures may depend on
+// it (`usize`, `if (builtin.os.tag == .windows) A else B`, platform types),
+// and a root file written for one OS need not even compile for another. But
+// the target's code cannot run on the build machine. So the model is
+// produced at comptime inside an object file compiled for the target
+// (`embed.zig`), as JSON between two markers, and a host tool (`main.zig`)
+// finds it in the object's bytes - no linking, no execution.
+
+pub const marker_begin = "\x00napi-zig:typegen:begin\x01";
+pub const marker_end = "\x01napi-zig:typegen:end\x00";
+
+/// The model of `Root` as JSON, at comptime.
+pub fn encode(comptime Root: type) []const u8 {
+    comptime {
+        @setEvalBranchQuota(10_000_000);
+        return jsonOf(describe(Root));
+    }
+}
+
+/// Parses what `encode` produced. Everything is allocated in `arena`.
+pub fn decode(arena: Allocator, json: []const u8) ![]const Decl {
+    return std.json.parseFromSliceLeaky([]const Decl, arena, json, .{});
+}
+
+/// Finds the encoded model inside the bytes of an object file.
+pub fn findEmbedded(bytes: []const u8) ?[]const u8 {
+    // The marker strings may also be emitted on their own, so look for them
+    // around the JSON array they enclose.
+    const opening = marker_begin ++ "[";
+    const closing = "]" ++ marker_end;
+    const start = (std.mem.indexOf(u8, bytes, opening) orelse return null) + marker_begin.len;
+    const end = (std.mem.indexOfPos(u8, bytes, start, closing) orelse return null) + 1;
+    return bytes[start..end];
+}
+
+/// A minimal comptime JSON encoder for the model's types: structs, tagged
+/// unions (`{"tag": payload}`, as `std.json` reads them), slices, optionals,
+/// strings, booleans and integers.
+fn jsonOf(comptime value: anytype) []const u8 {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .bool => return if (value) "true" else "false",
+        .int, .comptime_int => return std.fmt.comptimePrint("{d}", .{value}),
+        .optional => return if (value) |v| jsonOf(v) else "null",
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) return jsonString(value);
+            if (p.size == .one and @typeInfo(p.child) == .array) return jsonOf(@as([]const @typeInfo(p.child).array.child, value));
+            if (p.size != .slice) @compileError("typegen: cannot encode " ++ @typeName(T));
+            var out: []const u8 = "[";
+            for (value, 0..) |item, i| out = out ++ (if (i == 0) "" else ",") ++ jsonOf(item);
+            return out ++ "]";
+        },
+        .@"struct" => |info| {
+            var out: []const u8 = "{";
+            for (info.field_names, 0..) |name, i| {
+                out = out ++ (if (i == 0) "" else ",") ++ jsonString(name) ++ ":" ++ jsonOf(@field(value, name));
+            }
+            return out ++ "}";
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| return "{" ++ jsonString(@tagName(tag)) ++ ":" ++ jsonOf(payload) ++ "}",
+        },
+        else => @compileError("typegen: cannot encode " ++ @typeName(T)),
+    }
+}
+
+fn jsonString(comptime text: []const u8) []const u8 {
+    var out: []const u8 = "\"";
+    for (text) |ch| {
+        out = out ++ switch (ch) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => if (ch < 0x20) std.fmt.comptimePrint("\\u{x:0>4}", .{ch}) else &[_]u8{ch},
+        };
+    }
+    return out ++ "\"";
+}
+
+test "the model survives the trip through an object file" {
+    const Fixture = struct {
+        pub const Color = enum { red, green };
+        pub const Point = struct { x: f64, label: ?[]const u8 = null };
+        pub const Counter = struct {
+            value: i64,
+            pub fn init(start: i64) Counter {
+                return .{ .value = start };
+            }
+            pub fn inc(self: *Counter, by: ?i64) i64 {
+                self.value += by orelse 1;
+                return self.value;
+            }
+        };
+        pub const VERSION = "1.0 \"quoted\" \\ ok";
+        pub fn nearest(points: []const Point, color: Color) ?Point {
+            _ = color;
+            return if (points.len == 0) null else points[0];
+        }
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    // As the host tool sees it: the JSON somewhere inside other bytes.
+    const object_file = "\x7fELF..." ++ marker_begin ++ comptime encode(Fixture) ++ marker_end ++ "...\x00";
+    const decls = try decode(arena.allocator(), findEmbedded(object_file).?);
+
+    var direct: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer direct.deinit();
+    try render(&direct.writer, comptime describe(Fixture), null);
+    var decoded: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer decoded.deinit();
+    try render(&decoded.writer, decls, null);
+    try std.testing.expectEqualStrings(direct.written(), decoded.written());
+    try std.testing.expect(std.mem.indexOf(u8, decoded.written(), "export declare class Counter") != null);
+    try std.testing.expect(findEmbedded("no markers here") == null);
+}
+
 /// Renders the declarations of `Root` into an allocated string.
 pub fn declarations(gpa: Allocator, comptime Root: type, source: ?*const SourceInfo) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);

@@ -129,6 +129,33 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         bad.lib.expect_errors = .{ .contains = case.expected };
         unit_step.dependOn(&bad.lib.step);
     }
+    // Declarations are generated for the addon's target, not for the build
+    // machine: a Windows-only root whose signatures differ between 32 and
+    // 64 bits must yield the right `.d.ts` for each, from any host.
+    const TargetCase = struct { arch: std.Target.Cpu.Arch, expected: []const []const u8 };
+    const target_cases = [_]TargetCase{
+        .{ .arch = .x86, .expected = &.{
+            "export type Architecture = 'x86'",
+            "export declare function currentProcess(): number",
+            "export declare function closeHandle(handle: number): boolean",
+        } },
+        .{ .arch = .x86_64, .expected = &.{
+            "export type Architecture = 'x64'",
+            "export declare function currentProcess(): bigint",
+            "export declare function closeHandle(handle: bigint): boolean",
+        } },
+    };
+    for (target_cases) |case| {
+        const windows_only = addAddonFrom(b, b, .{
+            .name = b.fmt("typegen-target-{s}", .{@tagName(case.arch)}),
+            .root_source_file = b.path("tests/typegen_target/lib.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = case.arch, .os_tag = .windows, .abi = .gnu }),
+            .optimize = optimize,
+            .napi = undefined,
+        });
+        const check = b.addCheckFile(windows_only.dts_file.?, .{ .expected_matches = case.expected });
+        unit_step.dependOn(&check.step);
+    }
     return unit_step;
 }
 
