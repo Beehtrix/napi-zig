@@ -5,6 +5,59 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.3.0]
+
+### Added
+- **Bun and Deno** (experimental): `zig build test-bun` / `test-deno` run
+  every example suite - native with both host bindings, and both wasm
+  examples - under the runtime's own `node:test` runner
+  (`tests/runtime.mjs`; skipped when the runtime is absent), and a CI job
+  runs them on Linux, macOS and Windows. A support matrix with the known
+  differences is in `docs/API.md`.
+- **`napi.Sink(S)`**: a Zig value with `write` (optional `close`, `abort`,
+  `deinit`) as a `WritableStream`; writes run on the thread pool one at a
+  time, `high_water_mark` bounds the queue. (Experimental.)
+- **`napi.Duplex(D)`**: `write` plus `next` as a `{ readable, writable }`
+  pair for `pipeThrough` / `Duplex.fromWeb`; a slow reader holds back the
+  writer, and errors, abort and cancel cross over. (Experimental.)
+- **Read-ahead for `napi.AsyncIterator`**: `.read_ahead = n` lets the
+  producer run up to `n` items ahead in a bounded buffer and pause when
+  it is full. (Experimental.)
+- `napi.Bytes`: owned bytes from a string, typed array or `ArrayBuffer`.
+- `napi.spawnOnPool(env, func, args)`: a fire-and-forget job on the
+  `Async` pool - on threaded wasm, `ThreadsafeFunction` jobs no longer
+  need a Web Worker each.
+- **`napi.Typed(T, "ts type")`**: custom TypeScript types for
+  `napi.Value` and any other convertible type; exported, a type alias.
+- **Generic classes**: exported instantiations of a type function are
+  classes named after their declaration (`pub const IntStack =
+  Stack(i32);`), with parameter names and docs from the type function.
+- **Static getters and setters**: `pub const napi_static_accessors`.
+- Browser tests on **Firefox and WebKit** besides Chromium
+  (`NAPI_ZIG_BROWSERS` picks); CI runs all three.
+- The wasm examples run their streams and pooled jobs in Node.js and in
+  the browser.
+
+### Changed
+- `AsyncIterator` steps are scheduled from the JS thread: concurrent
+  `next()` calls queue instead of spinning on pool threads, and `deinit`
+  always runs on the JS thread.
+- Class methods check their receiver's type tag on hosts that call native
+  methods with any `this` (Bun, Deno, emnapi); Node.js and Electron keep
+  relying on V8's own check.
+- Class constructors and error messages use the class's export name.
+
+### Fixed
+- A class constructor called without `new` under Deno wrapped `this`
+  (Deno reports `undefined` as `new.target`); it now throws a `TypeError`.
+- `ArrayBuffer` / `TypedArray` results were empty on WebAssembly (emnapi
+  keeps their contents outside wasm memory; they are synced now).
+- The wasm loaders work with Bun's `node:wasi` (no `initialize`).
+- `tests/browser/run.mjs` no longer hangs when a browser fails to launch.
+- A class exported under another name than its struct's
+  (`pub const Public = Impl;`) was declared as `class Impl` in the
+  `.d.ts`, which does not match the export; it is `class Public` now.
+
 ## [1.2.0]
 
 ### Added

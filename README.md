@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
 ```
 
 `build.zig`:
@@ -157,11 +157,14 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `union(enum)` | `{ type: 'circle', value: number } \| { type: 'empty' }` |
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
+| `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
 | `napi.Date` | `Date` |
 | `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>`, `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
-| `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool) |
+| `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool; `read_ahead` để đọc trước có giới hạn) |
+| `napi.Sink(S)` | `WritableStream<Chunk>` |
+| `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` |
 | `napi.Symbol` | `symbol` (tạo, `Symbol.for`, well-known symbol làm khoá thuộc tính) |
 | `napi.WeakRef` | `object` — tham chiếu yếu, `deref()` trả về `?Value` |
 | `napi.ExternalString(u8 \| u16)` | `string` Latin-1 / UTF-16 dùng chung bộ nhớ với engine (Node-API 10, tự copy nếu không có) |
@@ -171,6 +174,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.ThreadsafeFunction(fn (A) void)` | `(arg0: A) => void`, gọi được từ mọi thread |
 | `napi.Async(T)` | `Promise<T>` |
 | `napi.Value` | `unknown` (không chuyển đổi) |
+| `napi.Typed(T, "kiểu TS")` | chuyển đổi như `T`, nhưng `.d.ts` ghi `kiểu TS` |
 | `E!T` | `T`, ném exception khi lỗi |
 
 Tham số được "tiêm" — không chiếm đối số JS và không xuất hiện trong `.d.ts`:
@@ -201,10 +205,33 @@ pub const Counter = struct {
 };
 ```
 
+- Thuộc tính tĩnh: `pub const napi_static_accessors = .{ .precision = .{ .get = getPrecision, .set = setPrecision } };`
+  -> `Temperature.precision` (`static precision: number` trong `.d.ts`; không có `set` thì `static readonly`).
 - Struct không có `init` được tạo từ object các field: `new Vec2({ x: 1, y: 2 })`.
 - Truyền nhầm object sẽ ra `TypeError`, không bao giờ cast sai con trỏ.
 - `napi.Reference(T)` giữ một instance sống từ phía Zig (ví dụ làm field của class khác).
 - Ghi đè cách phân loại bằng `pub const napi_kind = .object;` hoặc `.class`.
+
+**Generic class.** Hàm trả về kiểu (`fn Stack(comptime T: type) type`) được
+export theo từng bản cụ thể; mỗi bản là một class riêng mang tên khai báo:
+
+```zig
+fn Stack(comptime T: type) type {
+    return struct {
+        items: std.ArrayList(T) = .empty,
+        pub fn init() @This() { return .{}; }
+        pub fn push(self: *@This(), item: T) !void { ... }
+    };
+}
+
+pub const NumberStack = Stack(f64);       // class NumberStack { push(item: number): void }
+pub const StringStack = Stack([]const u8); // class StringStack { push(item: string): void }
+```
+
+`.d.ts` khai báo hai class cụ thể chứ không phải một `Stack<T>` generic: ở
+runtime đó là hai constructor khác nhau, mỗi cái kiểm tra kiểu phần tử của
+riêng nó (`NumberStack` từ chối chuỗi), nên một class generic duy nhất sẽ mô
+tả sai. Tên tham số và doc comment lấy từ thân hàm `Stack`.
 
 **Kế thừa bằng composition.** Zig không có kế thừa, nên class con *nhúng* class cha:
 
@@ -252,6 +279,45 @@ pub fn lines(path: []const u8) !napi.AsyncIterator(LineReader) { ... }
 ```js
 for await (const line of addon.lines('big.log')) { ... }   // không chặn event loop
 ```
+
+**Đọc trước có giới hạn (backpressure).** `return .{ .state = ..., .read_ahead = 16 };`:
+producer tiếp tục chạy trên pool trong lúc consumer bận, tới khi có 16 phần tử
+chờ sẵn thì dừng (không giữ thread nào) và chạy tiếp ngay khi consumer lấy bớt.
+Mặc định (`0`) mỗi `next()` chạy đúng một bước.
+
+### Stream: Sink và Duplex
+
+```zig
+const FileSink = struct {
+    file: std.fs.File,
+    pub fn write(self: *FileSink, chunk: napi.Bytes) !void { try self.file.writeAll(chunk.data); }  // trên thread pool
+    pub fn close(self: *FileSink) !void { ... }   // tuỳ chọn: hết dữ liệu
+    pub fn deinit(self: *FileSink) void { self.file.close(); }
+};
+
+pub fn fileSink(path: []const u8) !napi.Sink(FileSink) {
+    return .{ .state = .{ .file = try open(path) }, .high_water_mark = 4 };
+}
+```
+
+```js
+await stream.pipeline(source, addon.fileSink('out.bin'))   // WritableStream
+const node = Writable.fromWeb(addon.fileSink('out.bin'))   // stream.Writable của Node
+```
+
+`napi.Sink(S)` là một `WritableStream`: mỗi chunk được chuyển đổi (copy) trên
+thread JS rồi `write` chạy trên thread pool, từng chunk một; `high_water_mark`
+giới hạn hàng đợi (backpressure qua `writer.ready` / giá trị trả về của
+`write()`). Lỗi trả về làm stream lỗi; `abort` (tuỳ chọn) chạy khi stream bị
+huỷ sớm.
+
+`napi.Duplex(D)` có thêm `next(self) !?Out` và trả về cặp `{ readable, writable }`
+(dùng với `readable.pipeThrough(pair)` hoặc `Duplex.fromWeb(pair)`). `next` trả
+`null` nghĩa là "chưa có gì cho tới lần write sau"; sau `close` thì `null` kết
+thúc readable — đúng hình dạng của một transform (parser, nén, tách dòng). Mọi
+bước chạy trên pool, lần lượt, nên `D` không cần khoá. Một write chỉ chạy khi
+readable đã đọc hết đầu ra của write trước, nên reader chậm sẽ giữ writer lại;
+lỗi ở một phía làm lỗi cả hai phía. Ví dụ: `examples/async` (`Tally`, `lineSplitter`).
 
 ### Async và thread
 
@@ -303,6 +369,12 @@ Khi signal abort, Promise reject với `signal.reason`; task còn trong hàng đ
 hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Deferred(T)`
 để tự `resolve`/`reject`. `env.addCleanupHook(ctx, fn)` chạy khi env/worker tắt.
 
+**Việc ngắn trên pool:** `napi.spawnOnPool(env, func, args)` chạy một việc
+fire-and-forget trên chính thread pool của `Async` thay vì một thread riêng —
+hợp với việc ngắn báo kết quả qua `ThreadsafeFunction`. Trên WebAssembly đa
+luồng mỗi thread là một Web Worker, nên tiết kiệm đáng kể. Việc chạy lâu hoặc
+chờ JS (vòng lặp sự kiện, watcher) vẫn nên dùng `spawnDetached`.
+
 **Thread tự tạo:** dùng `napi.spawnDetached(func, args)` thay cho
 `std.Thread.spawn(...).detach()` — giống nhau trên native, và an toàn trên
 WebAssembly đa luồng (`wasm32-wasi` + `atomics`), nơi `Async` và
@@ -327,8 +399,39 @@ pub fn inspect(v: napi.Value) ![]const u8 {   // truy cập thẳng Node-API khi
 }
 ```
 
+**Kiểu TypeScript tuỳ biến:** `napi.Typed(T, "kiểu TS")` chuyển đổi y như `T`
+nhưng `.d.ts` ghi kiểu bạn chọn — hữu ích nhất cho `napi.Value` (mặc định là
+`unknown`). Khai báo `pub` ở file gốc thì nó thành type alias:
+
+```zig
+pub const Primitive = napi.Typed(napi.Value, "string | number | boolean | null");
+pub fn describe(value: Primitive) ![]const u8 { ... value.value ... }       // describe(value: Primitive): string
+pub fn hexColor(alloc: Allocator, r: u8, g: u8, b: u8) !napi.Typed([]const u8, "`#${string}`") { ... }
+```
+
 Kiểu riêng có thể tự định nghĩa cách chuyển đổi bằng `fromNapi` / `toNapi` /
 `napi_ts` (xem [ARCHITECTURE.md](ARCHITECTURE.md)). Toàn bộ C ABI có ở `napi.c`.
+
+## Runtime được hỗ trợ
+
+Addon napi-zig là addon Node-API thông thường, nên chạy được ở mọi nơi cài đặt
+Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
+
+| Runtime | Trạng thái | Ghi chú |
+| --- | --- | --- |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding |
+| Electron | ổn định | cần dynamic host binding (`--dynamic-host`); main, renderer, utility process |
+| Bun | thử nghiệm (1.3) | mọi ví dụ (native + wasm) đều pass trên Linux; Windows chỉ với dynamic host binding |
+| Deno 2 | thử nghiệm (1.3) | như Bun; `hostInfo().release` là `"Deno"` |
+| WebAssembly (emnapi) | thử nghiệm | Node.js, Bun, Deno; trình duyệt Chromium, Firefox, WebKit |
+
+Khác biệt đã biết: Bun và Deno không tự kiểm tra `this` của method native như
+V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này;
+hệ quả là `Base.prototype.method.call(derived)` chạy được ở đó. Bun quét stack
+theo kiểu conservative, nên finalizer (`deinit`) của object còn được tham chiếu
+từ stack có thể chạy muộn hơn. Trên Windows, addon import binding gắn với
+`node.exe` theo tên, nên Bun/Deno cần bản build `--dynamic-host`. Chi tiết:
+[docs/API.md](docs/API.md#runtimes).
 
 ## Đóng gói và publish npm
 
@@ -389,14 +492,15 @@ src/
   core/      Env, Value, cấu hình, quy tắc đặt tên, allocator cho wasm đa luồng
   convert/   bộ chuyển đổi Zig <-> JS, phân nhánh theo @typeInfo tại comptime
   types/     Buffer, OwnedBuffer, TypedArray, BigInt, Date, Record, Map, Function, Iterator
-  async/     Async(T) + AbortSignal, Promise/Deferred, ThreadsafeFunction, spawnDetached
+  async/     Async(T) + AbortSignal, Promise/Deferred, ThreadsafeFunction, spawnDetached,
+             AsyncIterator, stream (Sink, Duplex)
   binding/   hàm Zig -> napi_callback, struct -> class, napi.module()
   typegen/   sinh .d.ts (mô hình comptime + tên tham số/doc từ std.zig.Ast)
   napi.zig   API công khai
 build.zig    điểm vào của package; build/addon.zig = addAddon(), build/dev.zig = các bước dev
 examples/    basic · class · async · buffer · electron · wasm · wasm-threads
              (mỗi ví dụ là một project độc lập: build.zig, src/lib.zig, test/, types/usage.ts)
-tests/       runner Node.js, kiểm tra kiểu TypeScript, các addon "phải lỗi biên dịch"
+tests/       runner Node.js / Bun / Deno, trình duyệt, kiểm tra kiểu TypeScript, các addon "phải lỗi biên dịch"
 bench/       benchmark so với C, napi-rs, JS thuần
 cli/         @hunghg255/napi-zig-cli: new / build / artifacts / publish
 tools/       gen_c_wrappers.py (sinh lại wrapper trong src/sys/sys.zig)
@@ -418,7 +522,9 @@ zig build test-unit       # chỉ phần Zig
 zig build test-node       # các ví dụ, import binding
 zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
 zig build test-wasm       # wasm và wasm-threads qua emnapi
-zig build test-browser    # hai bản wasm trên Chromium headless (cần playwright)
+zig build test-browser    # hai bản wasm trên Chromium, Firefox, WebKit headless (cần playwright)
+zig build test-bun        # các bộ test ví dụ trên Bun (bỏ qua nếu chưa cài bun)
+zig build test-deno       # các bộ test ví dụ trên Deno (bỏ qua nếu chưa cài deno)
 zig build test-electron   # ví dụ electron trong Electron thật (cần gói electron; Linux: xvfb-run)
 zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)
@@ -438,9 +544,16 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 
 - Cần Zig 0.17 (API `@typeInfo` và build system khác các bản cũ).
 - `i64`/`u64` ngoài khoảng safe integer sẽ ném `RangeError` khi trả về — dùng `napi.BigInt` hoặc `i128`.
-- Method của class cha không "mượn" được cho instance class con qua
+- Trên Node.js, method của class cha không "mượn" được cho instance class con qua
   `Base.prototype.method.call(derived)` (V8 gắn mỗi native method với class định
-  nghĩa nó); gọi trực tiếp trên instance thì bình thường.
+  nghĩa nó); gọi trực tiếp trên instance thì bình thường. (Bun và Deno thì được.)
+- Generic class chỉ tồn tại qua các bản cụ thể được export (`pub const IntStack = Stack(i32);`);
+  `.d.ts` khai báo từng class cụ thể, không có `Stack<T>`.
+- `napi.Typed` là lời hứa với TypeScript: napi-zig không kiểm tra kiểu TS khớp với giá trị.
+- `napi.Duplex`: `next` không được chờ dữ liệu mà chính writable side của nó
+  chưa nhận (mọi bước chạy lần lượt); việc đọc/ghi độc lập (socket) hãy ghép
+  một `AsyncIterator` với một `Sink`.
+- Bun/Deno (thử nghiệm): xem [bảng runtime](#runtime-được-hỗ-trợ); trên Windows cần dynamic host binding.
 - `Buffer`/`TypedArray` thường khi trả về được copy; dùng `OwnedBuffer` để zero-copy.
 - `ExternalString` chỉ thật sự zero-copy khi host có Node-API 10 (Node.js >= 22.14)
   và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
@@ -453,16 +566,23 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 
 ## Lộ trình
 
+Đã xong trong 1.3: chạy trên Bun và Deno (CI trên Linux, macOS, Windows);
+stream ghi và hai chiều (`napi.Sink`, `napi.Duplex`) và backpressure cho
+`AsyncIterator` (`read_ahead`); test wasm trên Chromium, Firefox và WebKit,
+`napi.spawnOnPool` cho việc chạy `ThreadsafeFunction` trên thread pool;
+`napi.Typed`, generic class, getter/setter tĩnh.
+
 Đã xong trong 1.2: Electron thật trong CI, thread pool cho `Async` trên
 WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 `ExternalString`, sinh `.d.ts` theo đúng target.
 
 Tiếp theo:
 
-- Luồng hai chiều (`Writable`/duplex), backpressure cho `AsyncIterator`.
-- Test wasm trên Firefox/WebKit; bản build wasm dùng thread pool cho cả `ThreadsafeFunction`.
-- `napi.Value` có kiểu TypeScript tuỳ biến; generic class; getter/setter tĩnh.
-- Kiểm thử trên Bun và Deno (cả hai đều cài đặt Node-API).
+- Đưa Bun, Deno, Firefox/WebKit và các API mới của 1.3 lên mức ổn định sau
+  một chu kỳ release CI xanh.
+- Import binding cho Bun/Deno trên Windows (hiện cần dynamic host binding).
+- Stream có thể đọc và ghi đồng thời (duplex kiểu socket) trong một kiểu duy nhất.
+- Kiểu dùng chung cho các bản của một generic class (`interface Stack<T>`) trong `.d.ts`.
 
 ---
 
@@ -484,16 +604,24 @@ reflects over the root file's `pub` declarations at comptime:
   (cancellable with an `AbortSignal`); **`napi.ThreadsafeFunction`** calls JS
   from any thread; **`napi.Promise` / `napi.Deferred`** work with JS promises
   from Zig; **`napi.Iterator`** / **`napi.AsyncIterator`** turn a Zig
-  iterator into a JS (async) iterable; `napi.Symbol`, `napi.WeakRef` and
+  iterator into a JS (async) iterable, with bounded read-ahead
+  (`read_ahead`) as backpressure; **`napi.Sink`** / **`napi.Duplex`** turn
+  a Zig value into a `WritableStream` or a `{ readable, writable }` pair
+  whose steps run on the thread pool; `napi.Symbol`, `napi.WeakRef` and
   zero-copy `napi.ExternalString` cover the rest of the value model,
-- classes support computed properties (`napi_accessors`), inheritance by
-  composition (`napi_extends`) and strong references (`napi.Reference`).
+- classes support computed and static properties (`napi_accessors`,
+  `napi_static_accessors`), inheritance by composition (`napi_extends`),
+  strong references (`napi.Reference`), and generic classes: each exported
+  instantiation of a type function (`pub const IntStack = Stack(i32);`) is
+  a concrete class of that name,
+- `napi.Typed(T, "ts type")` gives any value - above all a raw
+  `napi.Value` - a TypeScript type of your choosing.
 
 Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
 npm install && npm run build && npm test
 ```
 
@@ -503,11 +631,35 @@ platform-specific addons get correct types from any host - and cross-compiles
 to Linux (glibc/musl),
 macOS (including universal binaries) and Windows from any host, with an
 experimental WebAssembly target (single-threaded, or threaded with a pool for
-`Async`; both tested in Node.js and Chromium). Addons built with dynamic host
-binding are tested inside a real Electron. `@hunghg255/napi-zig-cli` scaffolds projects, builds
+`Async`; both tested in Node.js and in Chromium, Firefox and WebKit). Addons
+built with dynamic host binding are tested inside a real Electron. `@hunghg255/napi-zig-cli` scaffolds projects, builds
 every target, lays out per-platform npm packages and publishes them
 (`napi-zig publish --dry-run` to rehearse). Call overhead is within about
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).
+
+**Runtimes.** Addons are plain Node-API addons. CI runs the example suites
+on Node.js (stable), Electron (stable, with dynamic host binding), and -
+experimental from 1.3 - on Bun and Deno (`zig build test-bun` /
+`test-deno`): every native and wasm example passes on Linux; on Windows
+these two need dynamic host binding, since an import-bound addon names
+`node.exe`. Known differences: Bun and Deno do not check the receiver of
+native methods the way V8 does under Node.js, so napi-zig checks it itself
+there (and borrowing a base class method for a derived instance works);
+Bun's conservative stack scanning can delay finalizers; Deno reports its
+own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
+
+**Limitations** (besides the Vietnamese list above): Zig 0.17 only;
+`i64`/`u64` results outside the safe-integer range throw (use
+`napi.BigInt`); generic classes exist only as exported instantiations;
+`napi.Typed` is not checked against the value; a `Duplex`'s `next` must not
+wait for input its own writable side has yet to receive.
+
+**Roadmap.** Done in 1.3: Bun and Deno, writable and duplex streams,
+read-ahead for `AsyncIterator`, Firefox and WebKit browser tests,
+`napi.spawnOnPool`, `napi.Typed`, generic classes, static accessors. Next:
+promote the 1.3 additions to stable after a release of green CI,
+import-bound Bun/Deno on Windows, a concurrent read/write duplex, a shared
+`interface Stack<T>` for the instantiations of a generic class.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).

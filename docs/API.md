@@ -60,7 +60,7 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
-| `napi.AsyncIterator(Iter)` | field `state`; same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration. (1.2) |
+| `napi.AsyncIterator(Iter)` | field `state`; same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration; `deinit` runs on the JS thread (from 1.3). The `read_ahead` field (1.3) is experimental, see below. (1.2) |
 | `napi.Symbol` | `create(env, ?description)`, `forKey(env, key)`, `wellKnown(env, .iterator \| .async_iterator \| ...)`, `description(arena)`, `value()`; maps to `symbol` (1.2) |
 | `napi.WeakRef` | `init(value)`, `deref(env) ?Value`, `deinit(env)`; as a parameter it accepts an object or function without keeping it alive; maps to `object` (1.2) |
 | `napi.ExternalString(u8 \| u16)` | fields `data`, `allocator`; `supported()`. Latin-1 / UTF-16 result shared with the engine via Node-API 10 (`.napi_version = 10`, or dynamic binding on a host that has it), copied otherwise; maps to `string` (1.2) |
@@ -93,7 +93,17 @@ environment variables.
 
 | API | Why |
 | --- | --- |
-| Threaded WebAssembly: `wasm32-wasi` with `atomics` (`wasm32-wasi-threads` in the CLI), `wasm_initial_memory` / `wasm_max_memory` | New in 1.1; pool in 1.2. `Async`, `ThreadsafeFunction` and `spawnDetached` work; `Async` runs on a bounded pool (`pub const napi_wasm_pool_size`, default 4). Tested on Node.js and in headless Chromium. See [examples/wasm-threads](../examples/wasm-threads/README.md). |
+| `napi.Sink(S)` (1.3) | Fields `state`, `high_water_mark` (default 1). `S.write(self, [Allocator,] chunk) !void` on the thread pool, optional `close(self, [Allocator]) !void`, `abort(self) void`, `deinit(self) void`. A `WritableStream<Chunk>` in JS; `Writable.fromWeb` for a Node.js stream. New. |
+| `napi.Duplex(D)` (1.3) | Fields `state`, `writable_high_water_mark`, `readable_high_water_mark` (default 1). `write` / `close` as for `Sink`, plus `next(self, [Allocator]) !?Out` (`null`: nothing until the next write; after `close`, the end). `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` in JS. New; the pacing rules may be refined. |
+| `napi.AsyncIterator(Iter).read_ahead` (1.3) | Bounded read-ahead (default 0, the 1.2 behaviour): the producer runs up to `read_ahead` items ahead of the consumer and pauses when the buffer is full. The type itself stays stable. |
+| `napi.Bytes` (1.3) | Field `data`: bytes copied from a string, typed array or `ArrayBuffer` into the call's arena; a `Uint8Array` as a result. |
+| `napi.spawnOnPool(env, func, args)` (1.3) | A fire-and-forget job on the `Async` pool (libuv natively, napi-zig's pool on threaded wasm). |
+| `napi.Typed(T, "ts")` (1.3) | Converted like `T`, spelled `ts` in the `.d.ts`; a pub constant of the root becomes `export type Name = ts`. |
+| Generic classes (1.3) | An exported instantiation of a type function (`pub const IntStack = Stack(i32);`) is a class named after its declaration, in JS and in the `.d.ts`; a second export of the same instantiation is `export declare const B: typeof A` / `export type B = A`. `napi.Class(T).defineIn(env, Root)` is the naming-aware `define`. |
+| `pub const napi_static_accessors = .{ .name = .{ .get = f, .set = g } }` (1.3) | Static properties of a class: `get` takes no JS argument, `set` one; `static` / `static readonly` in the `.d.ts`. |
+| Bun and Deno (1.3) | See [Runtimes](#runtimes). |
+| Firefox and WebKit for the WebAssembly targets (1.3) | Run in CI through Playwright like Chromium; reported separately (not yet required to pass) until they have been green for a release. |
+| Threaded WebAssembly: `wasm32-wasi` with `atomics` (`wasm32-wasi-threads` in the CLI), `wasm_initial_memory` / `wasm_max_memory` | New in 1.1; pool in 1.2. `Async`, `ThreadsafeFunction`, `spawnDetached`, `spawnOnPool` and the streams work; `Async` (and from 1.3 `spawnOnPool` jobs and stream steps) runs on a bounded pool (`pub const napi_wasm_pool_size`, default 4). Tested on Node.js, Bun and Deno and in headless Chromium, Firefox and WebKit. See [examples/wasm-threads](../examples/wasm-threads/README.md). |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
 | `wasm32-wasi` target (`addAddon` and the CLI's `wasm32-wasi` id) | Depends on emnapi's contract; single-threaded, so no `Async`/`ThreadsafeFunction`. See [examples/wasm/README.md](../examples/wasm/README.md). |
 | `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
@@ -104,9 +114,26 @@ environment variables.
 | Programmatic CLI API (`import { build } from '@hunghg255/napi-zig-cli'`) | Provided for build scripts; option names may be refined. |
 | `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
 
+## Runtimes
+
+napi-zig addons are Node-API addons; where Node-API is, they load.
+
+| Runtime | Status | What is tested | Known gaps |
+| --- | --- | --- | --- |
+| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows | - |
+| Electron | stable | the Electron example (dynamic host binding) in the main process, a renderer and a utility process; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
+| Bun | experimental (1.3) | `zig build test-bun`: every native example with both host bindings and both wasm examples, through `bun test` (the same `node:test` suites). Verified on Linux; macOS and Windows run in CI | Windows: only dynamic host binding (an import-bound addon names `node.exe`). Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). |
+| Deno 2 | experimental (1.3) | `zig build test-deno`, as for Bun, through `deno test` | Windows: only dynamic host binding. Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). |
+| WebAssembly through emnapi | experimental | Node.js, Bun and Deno (`test-wasm`, `test-bun`, `test-deno`); Chromium, Firefox and WebKit (`test-browser`) | see the WebAssembly rows above; method receivers are checked by napi-zig |
+
+Every Node-API function napi-zig declares is exported by Bun 1.4 and Deno
+2.9 on Linux; with dynamic host binding a function a host lacks fails with
+an error naming it, and `napi.sys.isAvailable(name)` tells beforehand.
+
 ## Supported versions
 
 - Zig 0.17.x. Zig's reflection and build APIs changed substantially in 0.17
   and may change again; each napi-zig minor release names the Zig version it
   targets.
-- Node.js 18.17 and later (Node-API version 8).
+- Node.js 18.17 and later (Node-API version 8). Bun 1.4 and Deno 2 are
+  tested (experimental).

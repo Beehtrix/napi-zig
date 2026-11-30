@@ -52,7 +52,8 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | **`src/convert/`** | |
 | `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
-| `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`. |
+| `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
+| `types/typed.zig` | `Typed(T, ts)`: `T`'s conversion with a TypeScript spelling of your choice. |
 | `types/bigint.zig`, `types/date.zig`, `types/collections.zig` | `BigInt(T)`; `Date`; `Record(T)`, `Map(K, V)`. |
 | `types/js_function.zig` | `Function(Signature)`: a typed handle to a JS function. |
 | `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
@@ -61,12 +62,14 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`. libuv pool natively, one thread per task on threaded wasm. |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
-| `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads. |
-| `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS. |
+| `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool. |
+| `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`). |
+| `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair): one engine that schedules write, read, close and abort steps on the pool, one at a time. |
+| `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
-| `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field and `napi_accessors` properties, `napi_extends`, `deinit`). `Reference(T)`. |
+| `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`). `Reference(T)`. |
 | `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. |
 | **`src/typegen/`** | |
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
@@ -170,6 +173,26 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     (`async/wasm_pool.zig`) and reports back through a thread-safe function; `spawnDetached` joins
     finished threads lazily because a detached wasi thread frees its own
     stack; the allocator and the page allocator are napi-zig's own.
+13. **Streams are scheduled on the JS thread.** `AsyncIterator`, `Sink` and
+    `Duplex` keep their state machine on the JS thread and run one pool
+    step at a time (`step.zig`), deciding on the next from the outcome of
+    the last: that is what makes read-ahead bounded, keeps a duplex's
+    writer behind its reader, and means the Zig value never needs a lock.
+    Built on the WHATWG stream classes, which every host has (Node.js,
+    Bun, Deno, browsers), with Node.js streams one `fromWeb` away. A
+    promise a stream waits on keeps its resolving functions on the
+    underlying JS object rather than in a `napi_deferred` (a GC root), and
+    controllers are held weakly, so an abandoned stream is collectable.
+14. **Receivers are checked where the host does not.** V8 under Node.js
+    rejects a foreign `this` before a class method's callback runs; Bun,
+    Deno and emnapi do not. Registration notes which kind of host it is
+    (`class.check_receivers`), and on the others `unwrapThis` checks the
+    type tag like any other argument.
+15. **Generic classes are concrete.** Zig generics are instantiated at
+    comptime; each exported instantiation is a separate struct, constructor
+    and set of runtime checks, so it becomes a class of its own, named
+    after the root declaration that exports it - not one TypeScript generic
+    class, which would promise a single constructor for every `T`.
 
 ## Lifetimes
 
@@ -179,6 +202,8 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()` |
+| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread) |
+| Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
 
 ## Type mapping
@@ -205,6 +230,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Promise(T)` | `Promise<T>` (as input: any thenable or value) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |
+| `napi.Sink(S)` | `WritableStream<Chunk>` |
+| `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` |
+| `napi.Bytes` | `Uint8Array` (as input: string, typed array or `ArrayBuffer`, copied) |
+| `napi.Typed(T, "ts")` | `ts` (converted like `T`) |
 | `napi.Symbol` | `symbol` |
 | `napi.WeakRef` | `object` (not kept alive) |
 | `napi.ExternalString(u8 \| u16)` | `string` (Latin-1 / UTF-16, shared with the engine when possible) |
@@ -231,8 +260,9 @@ build/                       addon.zig (public build API), dev.zig (this reposit
 src/                         the library, in layers (see above)
 examples/
   basic/                     functions, strings, structs, enums, unions, errors, callbacks, Date/Record/Map, iterators
-  class/                     classes, computed properties, inheritance, references
-  async/                     Async, cancellation, promises, thread-safe functions, cleanup hooks
+  class/                     classes, computed and static properties, generic classes, inheritance, references
+  async/                     Async, cancellation, promises, thread-safe functions, cleanup hooks,
+                             async iterators with read-ahead, Sink and Duplex streams
   buffer/                    Buffer, typed arrays, zero-copy results, SIMD
   electron/                  dynamic host binding (Electron, renamed hosts)
   wasm/                      WebAssembly through emnapi
@@ -240,9 +270,10 @@ examples/
     each: build.zig + build.zig.zon (standalone project), src/lib.zig, test/*.test.mjs, load.mjs, types/usage.ts
 tests/
   run.mjs                    Node.js test runner used by `zig build test-node`
+  runtime.mjs                the same suites under Bun / Deno (`zig build test-bun`, `test-deno`)
   typecheck.mjs              compiles an example's types/usage.ts against its generated index.d.ts
   electron.mjs               runs examples/electron/app in a real Electron
-  browser/                   Playwright harness: both wasm examples in headless Chromium
+  browser/                   Playwright harness: both wasm examples in headless Chromium, Firefox, WebKit
   typegen_target/            a Windows-only root with target-dependent signatures (typegen fixture)
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
@@ -262,7 +293,8 @@ Where do tests live?
 | End-to-end behaviour | `examples/<name>/test/` | `zig build test-node`, `test-node-dynamic` |
 | Generated `.d.ts` | `examples/<name>/types/usage.ts` | part of the suites above |
 | WebAssembly | `examples/wasm*/test/` | `zig build test-wasm` |
-| WebAssembly in a browser | `tests/browser/` | `zig build test-browser` (needs playwright) |
+| WebAssembly in a browser | `tests/browser/` | `zig build test-browser` (needs playwright and its browsers) |
+| Bun and Deno | the example suites above | `zig build test-bun`, `zig build test-deno` (skipped without the runtime) |
 | Electron | `examples/electron/app/`, `tests/electron.mjs` | `zig build test-electron` (needs electron) |
 | Typegen for another target | `tests/typegen_target/` | `zig build test-unit` |
 | CLI | `cli/test/` | `cd cli && npm test` |
