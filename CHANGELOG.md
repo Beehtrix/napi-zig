@@ -7,6 +7,19 @@ what the version number covers.
 
 ## [Unreleased]
 
+### Added
+
+- `napi.c` declares the Node-API functions it lacked: `napi_run_script`,
+  `napi_get_value_string_latin1` / `_utf16`, escapable handle scopes,
+  `napi_get_all_property_names`, `napi_get_prototype`,
+  `napi_has_own_property`, `napi_delete_property` / `_element`,
+  `napi_has_element`, `napi_create_array`, `napi_coerce_to_object`,
+  `napi_object_seal`, `napi_add_finalizer`, data views, detached array
+  buffers, `napi_get_threadsafe_function_context`, `napi_fatal_exception`,
+  `node_api_create_syntax_error` / `node_api_throw_syntax_error`,
+  `node_api_get_module_file_name`, `node_api_symbol_for`,
+  `node_api_create_property_key_*`, `node_api_create_buffer_from_arraybuffer`.
+
 ### Fixed
 
 - A string argument longer than about 250 bytes was truncated when the

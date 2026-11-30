@@ -105,6 +105,15 @@ pub const napi_default_jsproperty: napi_property_attributes = napi_writable | na
 
 pub const napi_threadsafe_function_release_mode = enum(c_uint) { release, abort };
 pub const napi_threadsafe_function_call_mode = enum(c_uint) { nonblocking, blocking };
+pub const napi_key_collection_mode = enum(c_uint) { include_prototypes, own_only };
+pub const napi_key_filter = c_uint;
+pub const napi_key_all_properties: napi_key_filter = 0;
+pub const napi_key_writable: napi_key_filter = 1;
+pub const napi_key_enumerable: napi_key_filter = 1 << 1;
+pub const napi_key_configurable: napi_key_filter = 1 << 2;
+pub const napi_key_skip_strings: napi_key_filter = 1 << 3;
+pub const napi_key_skip_symbols: napi_key_filter = 1 << 4;
+pub const napi_key_conversion = enum(c_uint) { keep_numbers, numbers_to_strings };
 
 pub const napi_callback = ?*const fn (env: napi_env, info: napi_callback_info) callconv(.c) napi_value;
 pub const napi_finalize = ?*const fn (env: napi_env, data: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void;
@@ -158,6 +167,9 @@ pub const sig = struct {
     pub const napi_is_error = fn (env: napi_env, value: napi_value, result: *bool) callconv(.c) napi_status;
     pub const napi_is_exception_pending = fn (env: napi_env, result: *bool) callconv(.c) napi_status;
     pub const napi_get_and_clear_last_exception = fn (env: napi_env, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_fatal_exception = fn (env: napi_env, err: napi_value) callconv(.c) napi_status;
+    pub const node_api_create_syntax_error = fn (env: napi_env, code: napi_value, msg: napi_value, result: *napi_value) callconv(.c) napi_status;
+    pub const node_api_throw_syntax_error = fn (env: napi_env, code: ?[*:0]const u8, msg: [*:0]const u8) callconv(.c) napi_status;
     pub const napi_fatal_error = fn (location: ?[*]const u8, location_len: usize, message: ?[*]const u8, message_len: usize) callconv(.c) noreturn;
 
     // --- singletons / primitives --------------------------------------------------
@@ -191,7 +203,9 @@ pub const sig = struct {
     pub const napi_get_value_bigint_int64 = fn (env: napi_env, value: napi_value, result: *i64, lossless: *bool) callconv(.c) napi_status;
     pub const napi_get_value_bigint_uint64 = fn (env: napi_env, value: napi_value, result: *u64, lossless: *bool) callconv(.c) napi_status;
     pub const napi_get_value_bigint_words = fn (env: napi_env, value: napi_value, sign_bit: ?*c_int, word_count: *usize, words: ?[*]u64) callconv(.c) napi_status;
+    pub const napi_get_value_string_latin1 = fn (env: napi_env, value: napi_value, buf: ?[*]u8, bufsize: usize, result: ?*usize) callconv(.c) napi_status;
     pub const napi_get_value_string_utf8 = fn (env: napi_env, value: napi_value, buf: ?[*]u8, bufsize: usize, result: ?*usize) callconv(.c) napi_status;
+    pub const napi_get_value_string_utf16 = fn (env: napi_env, value: napi_value, buf: ?[*]u16, bufsize: usize, result: ?*usize) callconv(.c) napi_status;
 
     pub const napi_coerce_to_bool = fn (env: napi_env, value: napi_value, result: *napi_value) callconv(.c) napi_status;
     pub const napi_coerce_to_number = fn (env: napi_env, value: napi_value, result: *napi_value) callconv(.c) napi_status;
@@ -210,6 +224,15 @@ pub const sig = struct {
     pub const napi_get_property_names = fn (env: napi_env, object: napi_value, result: *napi_value) callconv(.c) napi_status;
     pub const napi_define_properties = fn (env: napi_env, object: napi_value, property_count: usize, properties: [*]const napi_property_descriptor) callconv(.c) napi_status;
     pub const napi_object_freeze = fn (env: napi_env, object: napi_value) callconv(.c) napi_status;
+    pub const napi_object_seal = fn (env: napi_env, object: napi_value) callconv(.c) napi_status;
+    pub const napi_has_own_property = fn (env: napi_env, object: napi_value, key: napi_value, result: *bool) callconv(.c) napi_status;
+    pub const napi_delete_property = fn (env: napi_env, object: napi_value, key: napi_value, result: ?*bool) callconv(.c) napi_status;
+    pub const napi_get_all_property_names = fn (env: napi_env, object: napi_value, key_mode: napi_key_collection_mode, key_filter: napi_key_filter, key_conversion: napi_key_conversion, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_get_prototype = fn (env: napi_env, object: napi_value, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_coerce_to_object = fn (env: napi_env, value: napi_value, result: *napi_value) callconv(.c) napi_status;
+    pub const node_api_create_property_key_latin1 = fn (env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) callconv(.c) napi_status;
+    pub const node_api_create_property_key_utf8 = fn (env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) callconv(.c) napi_status;
+    pub const node_api_create_property_key_utf16 = fn (env: napi_env, str: ?[*]const u16, length: usize, result: *napi_value) callconv(.c) napi_status;
 
     // --- arrays -------------------------------------------------------------------
     pub const napi_create_array_with_length = fn (env: napi_env, length: usize, result: *napi_value) callconv(.c) napi_status;
@@ -217,6 +240,9 @@ pub const sig = struct {
     pub const napi_get_array_length = fn (env: napi_env, value: napi_value, result: *u32) callconv(.c) napi_status;
     pub const napi_get_element = fn (env: napi_env, object: napi_value, index: u32, result: *napi_value) callconv(.c) napi_status;
     pub const napi_set_element = fn (env: napi_env, object: napi_value, index: u32, value: napi_value) callconv(.c) napi_status;
+    pub const napi_create_array = fn (env: napi_env, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_has_element = fn (env: napi_env, object: napi_value, index: u32, result: *bool) callconv(.c) napi_status;
+    pub const napi_delete_element = fn (env: napi_env, object: napi_value, index: u32, result: ?*bool) callconv(.c) napi_status;
 
     // --- binary data --------------------------------------------------------------
     pub const napi_create_arraybuffer = fn (env: napi_env, byte_length: usize, data: ?*?*anyopaque, result: *napi_value) callconv(.c) napi_status;
@@ -232,6 +258,12 @@ pub const sig = struct {
 
     pub const napi_create_external_buffer = fn (env: napi_env, length: usize, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) callconv(.c) napi_status;
     pub const napi_create_external_arraybuffer = fn (env: napi_env, external_data: ?*anyopaque, byte_length: usize, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_detach_arraybuffer = fn (env: napi_env, arraybuffer: napi_value) callconv(.c) napi_status;
+    pub const napi_is_detached_arraybuffer = fn (env: napi_env, value: napi_value, result: *bool) callconv(.c) napi_status;
+    pub const napi_create_dataview = fn (env: napi_env, length: usize, arraybuffer: napi_value, byte_offset: usize, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_is_dataview = fn (env: napi_env, value: napi_value, result: *bool) callconv(.c) napi_status;
+    pub const napi_get_dataview_info = fn (env: napi_env, dataview: napi_value, bytelength: ?*usize, data: ?*?*anyopaque, arraybuffer: ?*napi_value, byte_offset: ?*usize) callconv(.c) napi_status;
+    pub const node_api_create_buffer_from_arraybuffer = fn (env: napi_env, arraybuffer: napi_value, byte_offset: usize, byte_length: usize, result: *napi_value) callconv(.c) napi_status;
 
     // --- dates --------------------------------------------------------------------
     pub const napi_create_date = fn (env: napi_env, time: f64, result: *napi_value) callconv(.c) napi_status;
@@ -254,6 +286,7 @@ pub const sig = struct {
     pub const napi_check_object_type_tag = fn (env: napi_env, value: napi_value, type_tag: *const napi_type_tag, result: *bool) callconv(.c) napi_status;
     pub const napi_create_external = fn (env: napi_env, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) callconv(.c) napi_status;
     pub const napi_get_value_external = fn (env: napi_env, value: napi_value, result: *?*anyopaque) callconv(.c) napi_status;
+    pub const napi_add_finalizer = fn (env: napi_env, js_object: napi_value, finalize_data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: ?*napi_ref) callconv(.c) napi_status;
 
     // --- references / scopes ------------------------------------------------------
     pub const napi_create_reference = fn (env: napi_env, value: napi_value, initial_refcount: u32, result: *napi_ref) callconv(.c) napi_status;
@@ -263,6 +296,9 @@ pub const sig = struct {
     pub const napi_get_reference_value = fn (env: napi_env, ref: napi_ref, result: *napi_value) callconv(.c) napi_status;
     pub const napi_open_handle_scope = fn (env: napi_env, result: *napi_handle_scope) callconv(.c) napi_status;
     pub const napi_close_handle_scope = fn (env: napi_env, scope: napi_handle_scope) callconv(.c) napi_status;
+    pub const napi_open_escapable_handle_scope = fn (env: napi_env, result: *napi_escapable_handle_scope) callconv(.c) napi_status;
+    pub const napi_close_escapable_handle_scope = fn (env: napi_env, scope: napi_escapable_handle_scope) callconv(.c) napi_status;
+    pub const napi_escape_handle = fn (env: napi_env, scope: napi_escapable_handle_scope, escapee: napi_value, result: *napi_value) callconv(.c) napi_status;
     pub const napi_set_instance_data = fn (env: napi_env, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque) callconv(.c) napi_status;
     pub const napi_get_instance_data = fn (env: napi_env, data: *?*anyopaque) callconv(.c) napi_status;
     pub const napi_adjust_external_memory = fn (env: napi_env, change_in_bytes: i64, adjusted_value: *i64) callconv(.c) napi_status;
@@ -286,6 +322,7 @@ pub const sig = struct {
     pub const napi_release_threadsafe_function = fn (func: napi_threadsafe_function, mode: napi_threadsafe_function_release_mode) callconv(.c) napi_status;
     pub const napi_ref_threadsafe_function = fn (env: napi_env, func: napi_threadsafe_function) callconv(.c) napi_status;
     pub const napi_unref_threadsafe_function = fn (env: napi_env, func: napi_threadsafe_function) callconv(.c) napi_status;
+    pub const napi_get_threadsafe_function_context = fn (func: napi_threadsafe_function, result: *?*anyopaque) callconv(.c) napi_status;
 
     // --- cleanup hooks ------------------------------------------------------------
     pub const napi_add_env_cleanup_hook = fn (env: napi_env, fun: ?*const fn (arg: ?*anyopaque) callconv(.c) void, arg: ?*anyopaque) callconv(.c) napi_status;
@@ -294,6 +331,9 @@ pub const sig = struct {
     // --- misc ---------------------------------------------------------------------
     pub const napi_get_version = fn (env: napi_env, result: *u32) callconv(.c) napi_status;
     pub const napi_get_node_version = fn (env: napi_env, version: *?*const napi_node_version) callconv(.c) napi_status;
+    pub const napi_run_script = fn (env: napi_env, script: napi_value, result: *napi_value) callconv(.c) napi_status;
+    pub const node_api_get_module_file_name = fn (env: napi_env, result: *?[*:0]const u8) callconv(.c) napi_status;
+    pub const node_api_symbol_for = fn (env: napi_env, utf8description: ?[*]const u8, length: usize, result: *napi_value) callconv(.c) napi_status;
 };
 
 const symbol_names = @typeInfo(sig).@"struct".decl_names;
@@ -552,6 +592,18 @@ pub inline fn napi_get_and_clear_last_exception(env: napi_env, result: *napi_val
     return host("napi_get_and_clear_last_exception")(env, result);
 }
 
+pub inline fn napi_fatal_exception(env: napi_env, err: napi_value) napi_status {
+    return host("napi_fatal_exception")(env, err);
+}
+
+pub inline fn node_api_create_syntax_error(env: napi_env, code: napi_value, msg: napi_value, result: *napi_value) napi_status {
+    return host("node_api_create_syntax_error")(env, code, msg, result);
+}
+
+pub inline fn node_api_throw_syntax_error(env: napi_env, code: ?[*:0]const u8, msg: [*:0]const u8) napi_status {
+    return host("node_api_throw_syntax_error")(env, code, msg);
+}
+
 pub inline fn napi_fatal_error(location: ?[*]const u8, location_len: usize, message: ?[*]const u8, message_len: usize) noreturn {
     host("napi_fatal_error")(location, location_len, message, message_len);
 }
@@ -660,8 +712,16 @@ pub inline fn napi_get_value_bigint_words(env: napi_env, value: napi_value, sign
     return host("napi_get_value_bigint_words")(env, value, sign_bit, word_count, words);
 }
 
+pub inline fn napi_get_value_string_latin1(env: napi_env, value: napi_value, buf: ?[*]u8, bufsize: usize, result: ?*usize) napi_status {
+    return host("napi_get_value_string_latin1")(env, value, buf, bufsize, result);
+}
+
 pub inline fn napi_get_value_string_utf8(env: napi_env, value: napi_value, buf: ?[*]u8, bufsize: usize, result: ?*usize) napi_status {
     return host("napi_get_value_string_utf8")(env, value, buf, bufsize, result);
+}
+
+pub inline fn napi_get_value_string_utf16(env: napi_env, value: napi_value, buf: ?[*]u16, bufsize: usize, result: ?*usize) napi_status {
+    return host("napi_get_value_string_utf16")(env, value, buf, bufsize, result);
 }
 
 pub inline fn napi_coerce_to_bool(env: napi_env, value: napi_value, result: *napi_value) napi_status {
@@ -724,6 +784,42 @@ pub inline fn napi_object_freeze(env: napi_env, object: napi_value) napi_status 
     return host("napi_object_freeze")(env, object);
 }
 
+pub inline fn napi_object_seal(env: napi_env, object: napi_value) napi_status {
+    return host("napi_object_seal")(env, object);
+}
+
+pub inline fn napi_has_own_property(env: napi_env, object: napi_value, key: napi_value, result: *bool) napi_status {
+    return host("napi_has_own_property")(env, object, key, result);
+}
+
+pub inline fn napi_delete_property(env: napi_env, object: napi_value, key: napi_value, result: ?*bool) napi_status {
+    return host("napi_delete_property")(env, object, key, result);
+}
+
+pub inline fn napi_get_all_property_names(env: napi_env, object: napi_value, key_mode: napi_key_collection_mode, key_filter: napi_key_filter, key_conversion: napi_key_conversion, result: *napi_value) napi_status {
+    return host("napi_get_all_property_names")(env, object, key_mode, key_filter, key_conversion, result);
+}
+
+pub inline fn napi_get_prototype(env: napi_env, object: napi_value, result: *napi_value) napi_status {
+    return host("napi_get_prototype")(env, object, result);
+}
+
+pub inline fn napi_coerce_to_object(env: napi_env, value: napi_value, result: *napi_value) napi_status {
+    return host("napi_coerce_to_object")(env, value, result);
+}
+
+pub inline fn node_api_create_property_key_latin1(env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) napi_status {
+    return host("node_api_create_property_key_latin1")(env, str, length, result);
+}
+
+pub inline fn node_api_create_property_key_utf8(env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) napi_status {
+    return host("node_api_create_property_key_utf8")(env, str, length, result);
+}
+
+pub inline fn node_api_create_property_key_utf16(env: napi_env, str: ?[*]const u16, length: usize, result: *napi_value) napi_status {
+    return host("node_api_create_property_key_utf16")(env, str, length, result);
+}
+
 pub inline fn napi_create_array_with_length(env: napi_env, length: usize, result: *napi_value) napi_status {
     return host("napi_create_array_with_length")(env, length, result);
 }
@@ -742,6 +838,18 @@ pub inline fn napi_get_element(env: napi_env, object: napi_value, index: u32, re
 
 pub inline fn napi_set_element(env: napi_env, object: napi_value, index: u32, value: napi_value) napi_status {
     return host("napi_set_element")(env, object, index, value);
+}
+
+pub inline fn napi_create_array(env: napi_env, result: *napi_value) napi_status {
+    return host("napi_create_array")(env, result);
+}
+
+pub inline fn napi_has_element(env: napi_env, object: napi_value, index: u32, result: *bool) napi_status {
+    return host("napi_has_element")(env, object, index, result);
+}
+
+pub inline fn napi_delete_element(env: napi_env, object: napi_value, index: u32, result: ?*bool) napi_status {
+    return host("napi_delete_element")(env, object, index, result);
 }
 
 pub inline fn napi_create_arraybuffer(env: napi_env, byte_length: usize, data: ?*?*anyopaque, result: *napi_value) napi_status {
@@ -790,6 +898,30 @@ pub inline fn napi_create_external_buffer(env: napi_env, length: usize, data: ?*
 
 pub inline fn napi_create_external_arraybuffer(env: napi_env, external_data: ?*anyopaque, byte_length: usize, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) napi_status {
     return host("napi_create_external_arraybuffer")(env, external_data, byte_length, finalize_cb, finalize_hint, result);
+}
+
+pub inline fn napi_detach_arraybuffer(env: napi_env, arraybuffer: napi_value) napi_status {
+    return host("napi_detach_arraybuffer")(env, arraybuffer);
+}
+
+pub inline fn napi_is_detached_arraybuffer(env: napi_env, value: napi_value, result: *bool) napi_status {
+    return host("napi_is_detached_arraybuffer")(env, value, result);
+}
+
+pub inline fn napi_create_dataview(env: napi_env, length: usize, arraybuffer: napi_value, byte_offset: usize, result: *napi_value) napi_status {
+    return host("napi_create_dataview")(env, length, arraybuffer, byte_offset, result);
+}
+
+pub inline fn napi_is_dataview(env: napi_env, value: napi_value, result: *bool) napi_status {
+    return host("napi_is_dataview")(env, value, result);
+}
+
+pub inline fn napi_get_dataview_info(env: napi_env, dataview: napi_value, bytelength: ?*usize, data: ?*?*anyopaque, arraybuffer: ?*napi_value, byte_offset: ?*usize) napi_status {
+    return host("napi_get_dataview_info")(env, dataview, bytelength, data, arraybuffer, byte_offset);
+}
+
+pub inline fn node_api_create_buffer_from_arraybuffer(env: napi_env, arraybuffer: napi_value, byte_offset: usize, byte_length: usize, result: *napi_value) napi_status {
+    return host("node_api_create_buffer_from_arraybuffer")(env, arraybuffer, byte_offset, byte_length, result);
 }
 
 pub inline fn napi_create_date(env: napi_env, time: f64, result: *napi_value) napi_status {
@@ -856,6 +988,10 @@ pub inline fn napi_get_value_external(env: napi_env, value: napi_value, result: 
     return host("napi_get_value_external")(env, value, result);
 }
 
+pub inline fn napi_add_finalizer(env: napi_env, js_object: napi_value, finalize_data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: ?*napi_ref) napi_status {
+    return host("napi_add_finalizer")(env, js_object, finalize_data, finalize_cb, finalize_hint, result);
+}
+
 pub inline fn napi_create_reference(env: napi_env, value: napi_value, initial_refcount: u32, result: *napi_ref) napi_status {
     return host("napi_create_reference")(env, value, initial_refcount, result);
 }
@@ -882,6 +1018,18 @@ pub inline fn napi_open_handle_scope(env: napi_env, result: *napi_handle_scope) 
 
 pub inline fn napi_close_handle_scope(env: napi_env, scope: napi_handle_scope) napi_status {
     return host("napi_close_handle_scope")(env, scope);
+}
+
+pub inline fn napi_open_escapable_handle_scope(env: napi_env, result: *napi_escapable_handle_scope) napi_status {
+    return host("napi_open_escapable_handle_scope")(env, result);
+}
+
+pub inline fn napi_close_escapable_handle_scope(env: napi_env, scope: napi_escapable_handle_scope) napi_status {
+    return host("napi_close_escapable_handle_scope")(env, scope);
+}
+
+pub inline fn napi_escape_handle(env: napi_env, scope: napi_escapable_handle_scope, escapee: napi_value, result: *napi_value) napi_status {
+    return host("napi_escape_handle")(env, scope, escapee, result);
 }
 
 pub inline fn napi_set_instance_data(env: napi_env, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque) napi_status {
@@ -952,6 +1100,10 @@ pub inline fn napi_unref_threadsafe_function(env: napi_env, func: napi_threadsaf
     return host("napi_unref_threadsafe_function")(env, func);
 }
 
+pub inline fn napi_get_threadsafe_function_context(func: napi_threadsafe_function, result: *?*anyopaque) napi_status {
+    return host("napi_get_threadsafe_function_context")(func, result);
+}
+
 pub inline fn napi_add_env_cleanup_hook(env: napi_env, fun: ?*const fn (arg: ?*anyopaque) callconv(.c) void, arg: ?*anyopaque) napi_status {
     return host("napi_add_env_cleanup_hook")(env, fun, arg);
 }
@@ -966,5 +1118,17 @@ pub inline fn napi_get_version(env: napi_env, result: *u32) napi_status {
 
 pub inline fn napi_get_node_version(env: napi_env, version: *?*const napi_node_version) napi_status {
     return host("napi_get_node_version")(env, version);
+}
+
+pub inline fn napi_run_script(env: napi_env, script: napi_value, result: *napi_value) napi_status {
+    return host("napi_run_script")(env, script, result);
+}
+
+pub inline fn node_api_get_module_file_name(env: napi_env, result: *?[*:0]const u8) napi_status {
+    return host("node_api_get_module_file_name")(env, result);
+}
+
+pub inline fn node_api_symbol_for(env: napi_env, utf8description: ?[*]const u8, length: usize, result: *napi_value) napi_status {
+    return host("node_api_symbol_for")(env, utf8description, length, result);
 }
 // END GENERATED WRAPPERS
