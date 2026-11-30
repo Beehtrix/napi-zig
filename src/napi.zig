@@ -49,6 +49,7 @@ pub const Iterator = @import("types/iterator.zig").Iterator;
 pub const AsyncIterator = @import("async/async_iterator.zig").AsyncIterator;
 pub const Sink = @import("async/stream.zig").Sink;
 pub const Duplex = @import("async/stream.zig").Duplex;
+pub const DuplexMode = @import("async/stream.zig").DuplexMode;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;

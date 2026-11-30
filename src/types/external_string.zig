@@ -51,7 +51,9 @@ pub fn ExternalString(comptime T: type) type {
         pub fn supported() bool {
             if (config.is_wasm) return false; // wasm memory is not addressable by the engine
             if (config.dynamic_host) return c.isAvailable(name);
-            return config.napi_version >= 10;
+            // Declared by the addon; on Windows (delay-loaded) also checked
+            // against the host, which binds nothing up front.
+            return config.napi_version >= 10 and c.isAvailable(name);
         }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {

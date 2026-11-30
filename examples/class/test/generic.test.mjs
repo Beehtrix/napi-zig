@@ -37,6 +37,11 @@ describe('generic classes', () => {
     assert.equal(more.size(), 0)
   })
 
+  test('the shared interface is a type only', () => {
+    // index.d.ts declares `interface Stack<T>`; nothing of that name exists at runtime.
+    assert.equal('Stack' in addon, false)
+  })
+
   test('a second export of the same instantiation is the same class', () => {
     assert.equal(FloatStack, NumberStack)
     assert.ok(new FloatStack() instanceof NumberStack)

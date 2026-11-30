@@ -48,3 +48,9 @@ export const pair: { readable: ReadableStream<string>; writable: WritableStream<
 export const lines: ReadableStream<string> = new ReadableStream<Uint8Array>().pipeThrough(addon.lineSplitter())
 // @ts-expect-error lines are strings
 export const wrongLines: ReadableStream<number> = addon.lineSplitter().readable
+
+// A concurrent duplex has the same shape: strings both ways here.
+export const socket: { readable: ReadableStream<string>; writable: WritableStream<string> } = addon.pipe(4, 0)
+export const pipeCounters: number = addon.pipeStats().maxHeld + addon.pipeStats().taken + addon.pipeStats().aborts
+// @ts-expect-error a pipe carries strings
+addon.pipe().writable.getWriter().write(new Uint8Array(1))

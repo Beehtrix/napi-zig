@@ -136,6 +136,7 @@ for (const name of engines) {
         assert.deepEqual(result.pooled_countdowns, Array(8).fill(3))
         assert.ok(result.pooled_threads >= 1 && result.pooled_threads <= 2, `pooled jobs ran on ${result.pooled_threads} threads`)
         assert.equal(result.stream, 'STREAMS IN A BROWSER')
+        assert.deepEqual(result.loopback, ['ping', 'pong', true], 'a concurrent duplex')
       })
     } finally {
       await browser?.close()

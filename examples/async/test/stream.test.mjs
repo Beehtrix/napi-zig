@@ -290,3 +290,188 @@ describe('Duplex', () => {
     }
   })
 })
+
+describe('concurrent Duplex', () => {
+  test('reads and writes run at the same time', async () => {
+    addon.pipeStats()
+    const { readable, writable } = addon.pipe(1)
+    const reader = readable.getReader()
+    const writer = writable.getWriter()
+    // This read waits on the pool for a write; only a write step running
+    // alongside it can deliver one.
+    const first = reader.read()
+    await writer.write('a')
+    assert.deepEqual(await first, { value: 'a', done: false })
+    // And a write that waits in Zig for room (the pipe holds one message)
+    // is let through by a read.
+    await writer.write('b')
+    const blocked = writer.write('c')
+    assert.deepEqual(await reader.read(), { value: 'b', done: false })
+    await blocked
+    assert.deepEqual(await reader.read(), { value: 'c', done: false })
+    await writer.close()
+    assert.deepEqual(await reader.read(), { value: undefined, done: true })
+    assert.equal(addon.pipeStats().maxHeld, 1, 'the pipe never holds more than its capacity')
+  })
+
+  test('the writable side does not wait for the reader', async () => {
+    const { readable, writable } = addon.pipe(8)
+    const writer = writable.getWriter()
+    // Unlike a transform, nothing here is read until every write is done.
+    for (let i = 0; i < 8; i++) await writer.write(`m${i}`)
+    await writer.close()
+    assert.deepEqual(await readAll(readable), Array.from({ length: 8 }, (_, i) => `m${i}`))
+  })
+
+  test('backpressure on both sides', async () => {
+    addon.pipeStats()
+    const { readable, writable } = addon.pipe(4, 2)
+    const writer = writable.getWriter()
+    const writes = Array.from({ length: 7 }, (_, i) => writer.write(`${i}`))
+    // Two messages fit in the readable's queue and four in the pipe...
+    await Promise.all(writes.slice(0, 6))
+    // ...so the seventh waits, and the writable side reports it.
+    assert.ok(writer.desiredSize <= 0, `desiredSize ${writer.desiredSize}`)
+    const stats = addon.pipeStats()
+    assert.equal(stats.taken, 2, 'the readable side runs only its high-water mark ahead of the reader')
+    assert.equal(stats.maxHeld, 4)
+    const reader = readable.getReader()
+    const values = []
+    for (let i = 0; i < 7; i++) values.push((await reader.read()).value)
+    await writes[6]
+    assert.deepEqual(values, ['0', '1', '2', '3', '4', '5', '6'])
+    await writer.close()
+    assert.deepEqual(await reader.read(), { value: undefined, done: true })
+  })
+
+  test('half-closed either way', async () => {
+    {
+      // The writable side ends; the readable side drains what is left.
+      const { readable, writable } = addon.pipe()
+      const writer = writable.getWriter()
+      await writer.write('x')
+      await writer.write('y')
+      await writer.close()
+      assert.deepEqual(await readAll(readable), ['x', 'y'])
+    }
+    {
+      // The readable side ends on its own; writes still go through.
+      const { readable, writable } = addon.pipe()
+      const writer = writable.getWriter()
+      await writer.write('a')
+      await writer.write('end')
+      assert.deepEqual(await readAll(readable), ['a'])
+      await writer.write('more')
+      await writer.close()
+    }
+  })
+
+  test('pipeline through Duplex.fromWeb', async () => {
+    const lines = []
+    await pipeline(
+      Readable.from(['one', 'two', 'three']),
+      Duplex.fromWeb(addon.pipe(2), { objectMode: true }),
+      async function* (source) {
+        for await (const line of source) lines.push(line)
+      },
+    )
+    assert.deepEqual(lines, ['one', 'two', 'three'])
+  })
+
+  test('an error on either side errors both and wakes the other', async () => {
+    addon.pipeStats()
+    {
+      const { readable, writable } = addon.pipe()
+      const writer = writable.getWriter()
+      const reader = readable.getReader()
+      await writer.write('ok')
+      await writer.write('boom')
+      assert.deepEqual(await reader.read(), { value: 'ok', done: false })
+      await assert.rejects(reader.read(), { code: 'Boom' })
+      await assert.rejects(writer.closed, { code: 'Boom' })
+    }
+    {
+      // The read is waiting on the pool when the write fails.
+      const { readable, writable } = addon.pipe()
+      const writer = writable.getWriter()
+      const reader = readable.getReader()
+      const waiting = reader.read()
+      await assert.rejects(writer.write('refused'), { code: 'Refused' })
+      await assert.rejects(waiting, { code: 'Refused' })
+    }
+    assert.equal(addon.pipeStats().aborts, 2, 'abort runs on teardown')
+  })
+
+  test('abort and cancel wake a blocked step', async () => {
+    addon.pipeStats()
+    {
+      // A read waiting for input, and the writable side is aborted.
+      const { readable, writable } = addon.pipe()
+      const reader = readable.getReader()
+      const waiting = reader.read()
+      await writable.getWriter().abort(new Error('gone'))
+      await assert.rejects(waiting, /gone/)
+    }
+    {
+      // A write waiting for room, and the readable side is cancelled.
+      const { readable, writable } = addon.pipe(1)
+      const writer = writable.getWriter()
+      await writer.write('a')
+      const waiting = writer.write('b')
+      await readable.cancel(new Error('enough'))
+      await assert.rejects(waiting)
+      await assert.rejects(writer.write('c'), /enough/)
+    }
+    assert.equal(addon.pipeStats().aborts, 2)
+    {
+      const duplex = Duplex.fromWeb(addon.pipe(), { objectMode: true })
+      duplex.write('a')
+      duplex.destroy()
+      await new Promise((resolve) => duplex.once('close', resolve))
+    }
+  })
+
+  test('a waiting read keeps its stream alive', async () => {
+    let received
+    const arrived = new Promise((resolve) => { received = resolve })
+    const writer = (() => {
+      const { readable, writable } = addon.pipe()
+      // Only the stream itself leads to this reader.
+      readable.getReader().read().then(({ value }) => received(value))
+      return writable.getWriter()
+    })()
+    for (let i = 0; i < 10; i++) {
+      gc()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    await writer.write('late')
+    assert.equal(await arrived, 'late')
+    await writer.close()
+  })
+
+  test('abandoned pipes are released', async () => {
+    await collectUntil(() => addon.liveSinks() === 0)
+    const before = addon.liveSinks()
+    await (async () => {
+      for (let i = 0; i < 10; i++) {
+        const { readable, writable } = addon.pipe()
+        const writer = writable.getWriter()
+        await writer.write('a')
+        await writer.close()
+        assert.deepEqual(await readAll(readable), ['a'])
+      }
+      // Never read: nothing runs on the pool for these.
+      for (let i = 0; i < 10; i++) addon.pipe()
+      // A read was waiting; cancelling it wakes it up.
+      for (let i = 0; i < 10; i++) {
+        const reader = addon.pipe().readable.getReader()
+        const waiting = reader.read()
+        await reader.cancel(new Error('stop'))
+        await waiting
+      }
+    })()
+    assert.ok(await collectUntil(() => addon.liveSinks() <= before), `live=${addon.liveSinks()} before=${before}`)
+    // The pool is free again.
+    assert.equal(await addon.fibAsync(10), 55)
+  })
+})

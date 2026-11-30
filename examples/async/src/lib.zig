@@ -343,7 +343,7 @@ pub const Tally = struct {
     }
 };
 
-/// Sinks and line splitters not yet collected.
+/// Sinks, line splitters and pipes not yet collected.
 pub fn liveSinks() i32 {
     return live_sinks.load(.monotonic);
 }
@@ -402,6 +402,133 @@ pub fn lineSplitter(readable_high_water_mark: ?u32) napi.Duplex(LineSplitter) {
 
 pub fn maxLinesHeld() u32 {
     return max_lines_held.swap(0, .monotonic);
+}
+
+// --- a concurrent duplex ----------------------------------------------------------
+
+/// What pipes block with. napi-zig's pool threads are not tasks of an `Io`
+/// instance; the futexes of the process-wide one work from any thread.
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// The most messages any pipe has held at once, and how many its `next`
+/// has handed out in all (reset by `pipeStats`).
+var pipe_max_held = std.atomic.Value(u32).init(0);
+var pipe_taken = std.atomic.Value(u32).init(0);
+var pipe_aborts = std.atomic.Value(u32).init(0);
+
+/// A bounded in-memory pipe from the writable side to the readable side,
+/// which is what a socket looks like from the inside: `write` blocks while
+/// the pipe is full, `next` while it is empty, at the same time on two
+/// pool threads. Messages come out as they went in, except that "end"
+/// ends the readable side, "boom" fails it and "refused" fails the
+/// writing side.
+const Pipe = struct {
+    pub const napi_duplex = .concurrent;
+
+    capacity: u32,
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    messages: std.ArrayList([]u8) = .empty,
+    /// Index of the oldest message in `messages`.
+    head: usize = 0,
+    closed: bool = false,
+    aborted: bool = false,
+
+    fn held(self: *const Pipe) usize {
+        return self.messages.items.len - self.head;
+    }
+
+    pub fn write(self: *Pipe, message: []const u8) !void {
+        if (std.mem.eql(u8, message, "refused")) return error.Refused;
+        const owned = try napi.allocator.dupe(u8, message);
+        errdefer napi.allocator.free(owned);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.held() >= self.capacity and !self.aborted) self.changed.waitUncancelable(io, &self.mutex);
+        if (self.aborted) return error.Aborted;
+        try self.messages.append(napi.allocator, owned);
+        _ = pipe_max_held.fetchMax(@intCast(self.held()), .monotonic);
+        self.changed.broadcast(io);
+    }
+
+    /// The next message; waits for one. Null - the end of the readable
+    /// side - once the writable side is closed and everything has been
+    /// read, or at an "end" message.
+    pub fn next(self: *Pipe, alloc: std.mem.Allocator) !?[]const u8 {
+        const message = taken: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            while (self.held() == 0 and !self.closed and !self.aborted) self.changed.waitUncancelable(io, &self.mutex);
+            if (self.aborted) return error.Aborted;
+            if (self.held() == 0) return null;
+            const message = self.messages.items[self.head];
+            self.head += 1;
+            if (self.head == self.messages.items.len) {
+                self.messages.clearRetainingCapacity();
+                self.head = 0;
+            }
+            // (Counted before a waiting write can see the room it makes.)
+            _ = pipe_taken.fetchAdd(1, .monotonic);
+            self.changed.broadcast(io);
+            break :taken message;
+        };
+        defer napi.allocator.free(message);
+        if (std.mem.eql(u8, message, "boom")) return error.Boom;
+        // The readable side ends on its own; the writable side carries on.
+        if (std.mem.eql(u8, message, "end")) return null;
+        return try alloc.dupe(u8, message);
+    }
+
+    /// The writable side has ended: `next` ends once the pipe is empty.
+    pub fn close(self: *Pipe) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.closed = true;
+        self.changed.broadcast(io);
+    }
+
+    /// On the JS thread, while `next` or `write` may be waiting: wakes them.
+    pub fn abort(self: *Pipe) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.aborted = true;
+        self.changed.broadcast(io);
+        _ = pipe_aborts.fetchAdd(1, .monotonic);
+    }
+
+    pub fn deinit(self: *Pipe) void {
+        for (self.messages.items[self.head..]) |message| napi.allocator.free(message);
+        self.messages.deinit(napi.allocator);
+        _ = live_sinks.fetchSub(1, .monotonic);
+    }
+};
+
+/// `{ readable, writable }` over a pipe holding up to `capacity` messages
+/// (default 4): reads and writes run concurrently, like a socket's. The
+/// readable side reads on demand unless given a high-water mark.
+pub fn pipe(capacity: ?u32, readable_high_water_mark: ?u32) napi.Duplex(Pipe) {
+    _ = live_sinks.fetchAdd(1, .monotonic);
+    var duplex: napi.Duplex(Pipe) = .{ .state = .{ .capacity = @max(capacity orelse 4, 1) } };
+    if (readable_high_water_mark) |hwm| duplex.readable_high_water_mark = hwm;
+    return duplex;
+}
+
+pub const PipeStats = struct {
+    /// The most messages a pipe has held at once.
+    max_held: u32,
+    /// Messages handed to the readable sides.
+    taken: u32,
+    /// `abort` calls.
+    aborts: u32,
+};
+
+/// What pipes have done since the last call.
+pub fn pipeStats() PipeStats {
+    return .{
+        .max_held = pipe_max_held.swap(0, .monotonic),
+        .taken = pipe_taken.swap(0, .monotonic),
+        .aborts = pipe_aborts.swap(0, .monotonic),
+    };
 }
 
 comptime {

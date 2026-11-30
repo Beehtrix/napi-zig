@@ -49,3 +49,22 @@ export const alias: addon.FloatStack = numbers
 strings.push(1)
 // @ts-expect-error the instantiations are different classes
 addon.sumStack(strings)
+
+// ...which share a generic interface: code written once for any Stack<T>.
+function drain<T>(stack: addon.Stack<T>): T[] {
+  const out: T[] = []
+  for (let item = stack.pop(); item !== null; item = stack.pop()) out.push(item)
+  return out
+}
+export const drainedNumbers: number[] = drain(new addon.NumberStack())
+export const drainedStrings: string[] = drain(strings)
+export const asInterface: addon.Stack<number> = new addon.FloatStack()
+asInterface.takeAll(numbers)
+// @ts-expect-error a StringStack is a Stack<string>, not a Stack<number>
+export const notNumbers: addon.Stack<number> = strings
+// @ts-expect-error the interface is in terms of T
+asInterface.push('x')
+// @ts-expect-error drained strings are strings
+export const wrongDrain: number[] = drain(strings)
+// @ts-expect-error the interface exists only as a type
+new addon.Stack()

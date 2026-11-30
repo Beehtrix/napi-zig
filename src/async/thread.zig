@@ -104,7 +104,7 @@ fn reap() void {
 /// matters most on WebAssembly, where every thread is a Web Worker (slow
 /// to start, and a browser page has only so many). Jobs that live long or
 /// wait for JS - an event loop, a watcher - would hold a pool thread the
-/// whole time; give those `spawnDetached`. (1.3, experimental)
+/// whole time; give those `spawnDetached`. (1.3)
 pub fn spawnOnPool(env: Env, comptime func: anytype, args: anytype) Error!void {
     const Args = @TypeOf(args);
     const Job = struct {

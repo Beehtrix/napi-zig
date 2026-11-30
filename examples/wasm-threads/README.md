@@ -21,6 +21,7 @@ What works, with the same source as a native build:
 | `napi.spawnDetached(f, args)` | fire-and-forget threads (see below) |
 | `napi.spawnOnPool(env, f, args)` | a fire-and-forget job on the `Async` pool: no new thread - here, no new Web Worker - for short jobs that report through a `ThreadsafeFunction` (`countdownPooled`) |
 | `napi.Sink`, `napi.Duplex`, `AsyncIterator` | every step on the pool (`upperStream`) |
+| concurrent `napi.Duplex` (`napi_duplex = .concurrent`) | a read and a write step at the same time on two pool threads, blocking on `memory.atomic.wait32` (`loopback`); `abort` runs on the JS thread, where the example only takes a spin lock, never waits |
 | `std.Thread.spawn(napi.thread_config, f, args)` + `join()` | threads you manage yourself |
 
 `load.cjs` and `worker.cjs` are a complete loader: the first creates the

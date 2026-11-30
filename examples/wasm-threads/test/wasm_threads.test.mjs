@@ -96,6 +96,32 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     assert.equal(new TextDecoder().decode(Buffer.concat(chunks)), text.toUpperCase())
   })
 
+  await t.test('a concurrent duplex reads and writes at the same time', async () => {
+    const { readable, writable } = addon.loopback()
+    const reader = readable.getReader()
+    const writer = writable.getWriter()
+    // The read waits on one pool thread until a write on the other
+    // delivers; then a write waits for the slot until a read empties it.
+    const first = reader.read()
+    await writer.write('ping')
+    assert.deepEqual(await first, { value: 'ping', done: false })
+    await writer.write('a')
+    const waiting = writer.write('b')
+    assert.deepEqual(await reader.read(), { value: 'a', done: false })
+    await waiting
+    assert.deepEqual(await reader.read(), { value: 'b', done: false })
+    await writer.close()
+    assert.deepEqual(await reader.read(), { value: undefined, done: true })
+
+    // Cancelling the readable wakes a read that is waiting.
+    const other = addon.loopback()
+    const pending = other.readable.getReader()
+    const blocked = pending.read()
+    await pending.cancel(new Error('stop'))
+    assert.deepEqual(await blocked, { value: undefined, done: true })
+    await assert.rejects(other.writable.getWriter().write('x'), /stop/)
+  })
+
   await t.test('ThreadsafeFunction called from jobs on the pool', async () => {
     // Twelve jobs at once share the pool's two threads instead of starting
     // twelve threads of their own.

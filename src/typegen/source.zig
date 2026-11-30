@@ -14,6 +14,9 @@ pub const SourceInfo = struct {
     pub const Entry = struct {
         doc: ?[]const u8 = null,
         params: []const []const u8 = &.{},
+        /// Per parameter: whether its type is `type` (`comptime T: type`),
+        /// i.e. whether it is a type parameter of a type function.
+        type_params: []const bool = &.{},
     };
 
     pub fn parse(gpa: Allocator, source: [:0]const u8) Allocator.Error!SourceInfo {
@@ -33,6 +36,13 @@ pub const SourceInfo = struct {
     pub fn paramNames(info: *const SourceInfo, container: ?[]const u8, name: []const u8) []const []const u8 {
         const entry = info.find(container, name) orelse return &.{};
         return entry.params;
+    }
+
+    /// Per parameter of function `name`, whether it takes a type; empty
+    /// if the function is not in the source.
+    pub fn typeParams(info: *const SourceInfo, container: ?[]const u8, name: []const u8) []const bool {
+        const entry = info.find(container, name) orelse return &.{};
+        return entry.type_params;
     }
 
     pub fn doc(info: *const SourceInfo, container: ?[]const u8, name: []const u8) ?[]const u8 {
@@ -57,15 +67,22 @@ pub const SourceInfo = struct {
                 const proto = tree.fullFnProto(&proto_buf, node) orelse continue;
                 const name_token = proto.name_token orelse continue;
                 var names: std.ArrayList([]const u8) = .empty;
+                var type_params: std.ArrayList(bool) = .empty;
                 var it = proto.iterate(tree);
                 while (it.next()) |param| {
                     const param_name = if (param.name_token) |t| identifier(tree.tokenSlice(t)) else "";
                     try names.append(arena, try arena.dupe(u8, param_name));
+                    const takes_type = if (param.type_expr) |t|
+                        tree.nodeTag(t) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(t)), "type")
+                    else
+                        false;
+                    try type_params.append(arena, takes_type);
                 }
                 const fn_name = identifier(tree.tokenSlice(name_token));
                 try info.put(container, fn_name, .{
                     .doc = try docBefore(arena, tree, proto.firstToken()),
                     .params = names.items,
+                    .type_params = type_params.items,
                 });
                 // A type function, `fn Stack(comptime T: type) type {
                 // return struct { ... }; }`: its members are those of every
@@ -168,6 +185,10 @@ test SourceInfo {
         \\    }
         \\};
         \\
+        \\fn Ring(comptime T: type, comptime size: usize) type {
+        \\    return struct { items: [size]T };
+        \\}
+        \\
         \\fn Stack(comptime T: type) type {
         \\    return struct {
         \\        /// Adds one.
@@ -188,4 +209,7 @@ test SourceInfo {
     try std.testing.expect(info.doc("Counter", "init") == null);
     try std.testing.expectEqualStrings("item", info.paramNames("Stack", "push")[1]);
     try std.testing.expectEqualStrings("Adds one.", info.doc("Stack", "push").?);
+    try std.testing.expectEqualSlices(bool, &.{true}, info.typeParams(null, "Stack"));
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, info.typeParams(null, "Ring"));
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, info.typeParams(null, "sum"));
 }

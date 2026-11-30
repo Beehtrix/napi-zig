@@ -27,6 +27,11 @@ pub const AddonOptions = struct {
     host_binding: HostBinding = .import,
     /// Dynamic host binding only. `.scan` is a testing aid.
     host_lookup: HostLookup = .auto,
+    /// Import binding only: resolve each Node-API function from the host
+    /// process on its first call instead of having the loader bind it.
+    /// Always the case on Windows (see `HostBinding.import`); elsewhere a
+    /// testing aid that runs the Windows code path on any platform.
+    delay_load: bool = false,
     /// Defaults to true everywhere except Windows. Threads created by an
     /// addon must be libc threads to coexist with Node.js.
     link_libc: ?bool = null,
@@ -39,8 +44,12 @@ pub const AddonOptions = struct {
 };
 
 pub const HostBinding = enum {
-    /// Import the functions by name; the OS loader binds them. On Windows
-    /// this ties the addon to a host executable named `node.exe`.
+    /// Import the functions by name; the OS loader binds them. On Windows,
+    /// where an import names its DLL, they are delay-loaded instead: each
+    /// is resolved on its first call from the process's own executable
+    /// (`node.exe`, `bun.exe`, `deno.exe`, ...) or `node.dll` /
+    /// `libnode.dll` - what node-gyp's delay-load hook does - so the addon
+    /// imports nothing from its host and loads under any of them.
     import,
     /// Look the functions up in the running process when the addon is
     /// loaded. Works with any host executable name (Electron, renamed or
@@ -104,6 +113,7 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         .napi_version = options.napi_version,
         .dynamic_host = dynamic_host,
         .dynamic_host_scan = options.host_lookup == .scan,
+        .delay_load = options.delay_load,
     });
     const is_wasm = options.target.result.cpu.arch.isWasm();
     // WebAssembly with the `atomics` feature is the threaded flavour: it
@@ -174,12 +184,11 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         .root_module = module,
     });
     // `napi_*` symbols live in the host process (node) and are bound when
-    // the addon is loaded: ELF allows them to stay undefined, Mach-O needs
-    // `-undefined dynamic_lookup`, and Windows needs an import library.
+    // the addon is loaded: ELF allows them to stay undefined and Mach-O
+    // needs `-undefined dynamic_lookup`.
+    // (Windows needs nothing: there the functions are delay-loaded, or
+    // looked up with dynamic binding; see src/sys/sys.zig.)
     lib.linker_allow_shlib_undefined = true;
-    if (os == .windows and !dynamic_host) {
-        module.addObjectFile(nodeImportLibrary(b, napi_builder, options.target));
-    }
 
     const node_file_name = b.fmt("{s}.{s}", .{ options.name, if (is_wasm) "wasm" else "node" });
     const addon = b.allocator.create(Addon) catch @panic("OOM");
@@ -253,6 +262,7 @@ pub const NapiModuleOptions = struct {
     napi_version: i32,
     dynamic_host: bool = false,
     dynamic_host_scan: bool = false,
+    delay_load: bool = false,
 };
 
 /// Creates one instance of the `napi` module (and the `napi-sys` module
@@ -264,6 +274,7 @@ pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiMo
     build_options.addOption(i32, "napi_version", options.napi_version);
     build_options.addOption(bool, "dynamic_host", options.dynamic_host);
     build_options.addOption(bool, "dynamic_host_scan", options.dynamic_host_scan);
+    build_options.addOption(bool, "delay_load", options.delay_load);
 
     const options_module = build_options.createModule();
 
@@ -277,7 +288,9 @@ pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiMo
 }
 
 /// Generates the import library that binds `napi_*` to `node.exe`, from the
-/// vendored module definition file.
+/// vendored module definition file. napi-zig addons do not need it (see
+/// `HostBinding.import`); it is for C code linked the traditional way,
+/// such as the benchmarks' hand-written addon.
 pub fn nodeImportLibrary(b: *std.Build, napi_builder: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     const machine = switch (target.result.cpu.arch) {
         .x86_64 => "i386:x86-64",

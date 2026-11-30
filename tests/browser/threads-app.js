@@ -71,6 +71,20 @@ async function main() {
 
   const upper = new Blob(['streams in a browser']).stream().pipeThrough(addon.upperStream())
   report.stream = await new Response(upper).text()
+
+  // A concurrent duplex: the read waits on one pool thread for the write
+  // on the other.
+  const { readable, writable } = addon.loopback()
+  const reader = readable.getReader()
+  const writer = writable.getWriter()
+  const first = reader.read()
+  await writer.write('ping')
+  const echoed = [(await first).value]
+  const closing = writer.write('pong').then(() => writer.close())
+  echoed.push((await reader.read()).value)
+  await closing
+  echoed.push((await reader.read()).done)
+  report.loopback = echoed
   return report
 }
 

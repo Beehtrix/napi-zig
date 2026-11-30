@@ -18,7 +18,7 @@
 //!     // index.d.ts: export type Primitive = string | number | boolean
 //!
 //! napi-zig does not check that the two agree: `ts` is a promise made to
-//! TypeScript users. (1.3, experimental)
+//! TypeScript users. (1.3)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

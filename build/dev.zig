@@ -27,27 +27,34 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     };
     b.getInstallStep().dependOn(example_step);
 
+    // Import binding is delay-loaded on Windows (see src/sys/sys.zig), so
+    // an import-bound addon loads under bun.exe and deno.exe like under
+    // node.exe. Elsewhere the same code path is built as a third variant
+    // (`delay_load`, a testing aid) so that it runs on every machine too.
+    const Variant = struct { binding: addon_api.HostBinding, delay_load: bool = false, dir: []const u8 };
+    const variants = [_]Variant{
+        .{ .binding = .import, .dir = "examples" },
+        .{ .binding = .dynamic, .dir = "examples-dynamic" },
+        .{ .binding = .import, .delay_load = true, .dir = "examples-delay-load" },
+    };
     for (node_examples) |name| {
-        inline for (.{ addon_api.HostBinding.import, addon_api.HostBinding.dynamic }) |binding| {
+        for (variants) |variant| {
+            if (variant.delay_load and target.result.os.tag == .windows) continue;
             const example = addAddonFrom(b, b, .{
                 .name = name,
                 .root_source_file = b.path(b.fmt("examples/{s}/src/lib.zig", .{name})),
                 .target = target,
                 .optimize = optimize,
                 .napi = undefined,
-                .host_binding = binding,
+                .host_binding = variant.binding,
+                .delay_load = variant.delay_load,
             });
-            const dir = b.fmt("{s}/{s}", .{ if (binding == .import) "examples" else "examples-dynamic", name });
-            example.installTo(b, if (binding == .import) example_step else dynamic_step, .{ .custom = dir });
+            const dir = b.fmt("{s}/{s}", .{ variant.dir, name });
+            example.installTo(b, if (variant.binding == .import) example_step else dynamic_step, .{ .custom = dir });
             const tests = nodeTests(b, b.fmt("examples/{s}/test", .{name}), example);
-            (if (binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
-            // On Windows an import-bound addon names `node.exe` as the
-            // library that provides Node-API, which bun.exe and deno.exe
-            // are not: only dynamic host binding works there.
-            if (binding == .dynamic or target.result.os.tag != .windows) {
-                inline for (.{ "bun", "deno" }) |runtime| {
-                    @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example).step);
-                }
+            (if (variant.binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
+            inline for (.{ "bun", "deno" }) |runtime| {
+                @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example).step);
             }
         }
     }
@@ -127,8 +134,17 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     napi_module.addAnonymousImport("node_def", .{ .root_source_file = b.path("vendor/node-api-headers/def/node.def") });
     const unit_tests = b.addTest(.{ .root_module = napi_module });
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
-    // `napi-sys` is a module of its own, with its own tests.
-    const sys_tests = b.addTest(.{ .root_module = napi_module.import_table.get("napi-sys").? });
+    // `napi-sys` is a module of its own, with its own tests. They look
+    // Node-API up in the test runner (and find none), which takes `dlsym`
+    // and so libc outside Windows.
+    const sys_module = napi_module.import_table.get("napi-sys").?;
+    const sys_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = sys_module.root_source_file,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = target.result.os.tag != .windows,
+        .imports = &.{.{ .name = "napi_build_options", .module = sys_module.import_table.get("napi_build_options").? }},
+    }) });
     unit_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
     // (The build system matches the expected text against the end of an error line.)
@@ -191,7 +207,58 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const check = b.addCheckFile(windows_only.dts_file.?, .{ .expected_matches = case.expected });
         unit_step.dependOn(&check.step);
     }
+    addPeImportChecks(b, unit_step, optimize);
     return unit_step;
+}
+
+/// Windows addons, cross-compiled and inspected (not run): an import-bound
+/// addon must not import anything from `node.exe` - its Node-API functions
+/// are delay-loaded from whichever host loads it (see src/sys/sys.zig) -
+/// and neither must a dynamically bound one. A C-style addon linked
+/// against the `node.exe` import library is the control.
+fn addPeImportChecks(b: *std.Build, unit_step: *std.Build.Step, optimize: std.builtin.Optimize) void {
+    const checker = b.addExecutable(.{
+        .name = "pe_imports",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/pe_imports/main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = checker.root_module })).step);
+
+    for ([_]std.Target.Cpu.Arch{ .x86_64, .aarch64, .x86 }) |arch| {
+        const target = b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .windows, .abi = .gnu });
+        inline for (.{ addon_api.HostBinding.import, addon_api.HostBinding.dynamic }) |binding| {
+            const addon = addAddonFrom(b, b, .{
+                .name = b.fmt("basic-{s}-{s}", .{ @tagName(arch), @tagName(binding) }),
+                .root_source_file = b.path("examples/basic/src/lib.zig"),
+                .target = target,
+                .optimize = optimize,
+                .napi = undefined,
+                .dts = null,
+                .host_binding = binding,
+            });
+            const check = b.addRunArtifact(checker);
+            check.addFileArg(addon.node_file);
+            check.addArgs(&.{ "--forbid", "node.exe", "--require", "kernel32.dll" });
+            check.expectExitCode(0);
+            unit_step.dependOn(&check.step);
+        }
+
+        const control_module = b.createModule(.{
+            .root_source_file = b.path("tests/pe_imports/node_import.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        control_module.addObjectFile(addon_api.nodeImportLibrary(b, b, target));
+        const control = b.addLibrary(.{ .linkage = .dynamic, .name = b.fmt("node-import-{s}", .{@tagName(arch)}), .root_module = control_module });
+        const check = b.addRunArtifact(checker);
+        check.addFileArg(control.getEmittedBin());
+        check.addArgs(&.{ "--require", "node.exe" });
+        check.expectExitCode(0);
+        unit_step.dependOn(&check.step);
+    }
 }
 
 /// The WebAssembly example, run through emnapi when its runtime is

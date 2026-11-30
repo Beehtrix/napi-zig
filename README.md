@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
 ```
 
 `build.zig`:
@@ -164,7 +164,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool; `read_ahead` để đọc trước có giới hạn) |
 | `napi.Sink(S)` | `WritableStream<Chunk>` |
-| `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` |
+| `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` (transform, hoặc đọc/ghi đồng thời với `napi_duplex = .concurrent`) |
 | `napi.Symbol` | `symbol` (tạo, `Symbol.for`, well-known symbol làm khoá thuộc tính) |
 | `napi.WeakRef` | `object` — tham chiếu yếu, `deref()` trả về `?Value` |
 | `napi.ExternalString(u8 \| u16)` | `string` Latin-1 / UTF-16 dùng chung bộ nhớ với engine (Node-API 10, tự copy nếu không có) |
@@ -228,10 +228,22 @@ pub const NumberStack = Stack(f64);       // class NumberStack { push(item: numb
 pub const StringStack = Stack([]const u8); // class StringStack { push(item: string): void }
 ```
 
-`.d.ts` khai báo hai class cụ thể chứ không phải một `Stack<T>` generic: ở
-runtime đó là hai constructor khác nhau, mỗi cái kiểm tra kiểu phần tử của
-riêng nó (`NumberStack` từ chối chuỗi), nên một class generic duy nhất sẽ mô
-tả sai. Tên tham số và doc comment lấy từ thân hàm `Stack`.
+`.d.ts` khai báo hai class cụ thể - ở runtime đó là hai constructor khác
+nhau, mỗi cái kiểm tra kiểu phần tử của riêng nó (`NumberStack` từ chối
+chuỗi) - cùng một `interface Stack<T>` chung mà cả hai `implements`, nên
+viết được code generic cho mọi bản:
+
+```ts
+export interface Stack<T> { push(item: T): void; pop(): T | null; size(): number; takeAll(other: Stack<T>): void }
+export declare class NumberStack implements Stack<number> { ... }
+export declare class StringStack implements Stack<string> { ... }
+
+function drain<T>(stack: Stack<T>): T[] { ... }   // dùng được cho cả hai
+```
+
+Interface chỉ gồm các member mà mọi bản đều có cùng dạng generic (kiểu
+tham số được nhận ra theo tên trong chữ ký member). Tên tham số kiểu
+(`T`), tên tham số và doc comment lấy từ hàm `Stack`.
 
 **Kế thừa bằng composition.** Zig không có kế thừa, nên class con *nhúng* class cha:
 
@@ -318,6 +330,29 @@ thúc readable — đúng hình dạng của một transform (parser, nén, tác
 bước chạy trên pool, lần lượt, nên `D` không cần khoá. Một write chỉ chạy khi
 readable đã đọc hết đầu ra của write trước, nên reader chậm sẽ giữ writer lại;
 lỗi ở một phía làm lỗi cả hai phía. Ví dụ: `examples/async` (`Tally`, `lineSplitter`).
+
+**Duplex đọc/ghi đồng thời (kiểu socket).** Khai báo `pub const napi_duplex = .concurrent;`
+trong `D` thì hai phía độc lập như hai chiều của một socket:
+
+```zig
+const Connection = struct {
+    pub const napi_duplex = .concurrent;
+    ...
+    pub fn write(self: *Connection, msg: []const u8) !void { ... }     // có thể chờ (ví dụ khi đầy)
+    pub fn next(self: *Connection, alloc: Allocator) !?[]const u8 { ... } // có thể chờ dữ liệu; null = hết
+    pub fn close(self: *Connection) void { ... }                       // half-close phía ghi
+    pub fn abort(self: *Connection) void { ... }                       // trên thread JS: đánh thức next/write đang chờ
+};
+```
+
+Một bước đọc và một bước ghi chạy *cùng lúc* trên hai thread của pool (phần
+dùng chung cần đồng bộ), `next` được phép chặn tới khi có dữ liệu, và
+backpressure tách riêng từng phía: readable đọc theo yêu cầu (hoặc trước
+`readable_high_water_mark` phần tử), writable xếp hàng
+`writable_high_water_mark` chunk, không phía nào chờ phía kia. Lỗi, `abort`
+hay `cancel` ở một phía làm lỗi cả hai và gọi `abort` ngay trên thread JS
+để đánh thức bước đang chờ. Ví dụ: `pipe()` trong `examples/async`,
+`loopback()` trong `examples/wasm-threads`.
 
 ### Async và thread
 
@@ -421,16 +456,19 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 | --- | --- | --- |
 | Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding |
 | Electron | ổn định | cần dynamic host binding (`--dynamic-host`); main, renderer, utility process |
-| Bun | thử nghiệm (1.3) | mọi ví dụ (native + wasm) đều pass trên Linux; Windows chỉ với dynamic host binding |
-| Deno 2 | thử nghiệm (1.3) | như Bun; `hostInfo().release` là `"Deno"` |
+| Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
+| Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
 | WebAssembly (emnapi) | thử nghiệm | Node.js, Bun, Deno; trình duyệt Chromium, Firefox, WebKit |
 
 Khác biệt đã biết: Bun và Deno không tự kiểm tra `this` của method native như
 V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này;
 hệ quả là `Base.prototype.method.call(derived)` chạy được ở đó. Bun quét stack
 theo kiểu conservative, nên finalizer (`deinit`) của object còn được tham chiếu
-từ stack có thể chạy muộn hơn. Trên Windows, addon import binding gắn với
-`node.exe` theo tên, nên Bun/Deno cần bản build `--dynamic-host`. Chi tiết:
+từ stack có thể chạy muộn hơn. Từ 1.4, trên Windows addon import binding được
+*delay-load*: không import gì từ `node.exe`, mỗi hàm Node-API được tìm ở lần
+gọi đầu trong file thực thi của process (`node.exe`, `bun.exe`, `deno.exe`...)
+hoặc `node.dll`/`libnode.dll` - như delay-load hook của node-gyp - nên chạy
+được trên Bun, Deno và host đổi tên mà không cần `--dynamic-host`. Chi tiết:
 [docs/API.md](docs/API.md#runtimes).
 
 ## Đóng gói và publish npm
@@ -456,13 +494,14 @@ trước, gói chính sau cùng.
 | `wasm32-wasi` | thử nghiệm, chạy qua emnapi — xem [examples/wasm](examples/wasm/README.md) |
 | `wasm32-wasi-threads` | thử nghiệm, có thread: `Async` (thread pool), `ThreadsafeFunction`, chạy được trên Node.js và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
-**Electron / host đổi tên trên Windows:** build với `--dynamic-host`
-(`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm các hàm Node-API
-trong process đang chạy lúc load thay vì import từ `node.exe` — tương đương
-delay-load hook của node-gyp nhưng không cần import library. Thứ tự tìm trên
+**Electron / host đổi tên:** build với `--dynamic-host`
+(`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm mọi hàm Node-API
+trong process đang chạy lúc load, trên mọi hệ điều hành. Thứ tự tìm trên
 Windows: file thực thi → `node.dll`/`libnode.dll` → mọi module đã nạp; hàm nào
 host không có sẽ báo lỗi rõ tên thay vì crash. CI nạp addon trong Electron thật
 (main, renderer, utility process) trên Linux, macOS và Windows. Xem [examples/electron](examples/electron/README.md).
+(Bản import binding trên Windows cũng không còn gắn với `node.exe` từ 1.4 -
+xem trên - nhưng Electron mới chỉ được test với `--dynamic-host`.)
 
 ## Hiệu năng
 
@@ -518,8 +557,8 @@ thiết kế: [ARCHITECTURE.md](ARCHITECTURE.md). Hướng dẫn đóng góp:
 ```sh
 npm install               # tuỳ chọn: TypeScript (kiểm tra .d.ts) và emnapi (test wasm)
 zig build test            # tất cả: unit + lỗi biên dịch mong đợi + Node.js (2 kiểu binding) + wasm
-zig build test-unit       # chỉ phần Zig
-zig build test-node       # các ví dụ, import binding
+zig build test-unit       # chỉ phần Zig (+ kiểm tra PE import của bản build Windows)
+zig build test-node       # các ví dụ, import binding (và biến thể delay-load trên Linux/macOS)
 zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
 zig build test-wasm       # wasm và wasm-threads qua emnapi
 zig build test-browser    # hai bản wasm trên Chromium, Firefox, WebKit headless (cần playwright)
@@ -536,9 +575,10 @@ Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết quy ước commit/PR và cá
 ## Độ ổn định
 
 Từ 1.0.0 dự án theo semantic versioning. [docs/API.md](docs/API.md) liệt kê
-phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các kiểu `napi.*`,
-`addAddon`, dynamic host binding, lệnh CLI) và phần **thử nghiệm** (WebAssembly,
-`napi-sys`, API typegen). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
+phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các kiểu `napi.*` - từ
+1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh -, `addAddon`,
+dynamic host binding, Bun và Deno, lệnh CLI) và phần **thử nghiệm**
+(WebAssembly, `napi-sys`, API typegen, các phần mới của 1.4). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
@@ -548,12 +588,15 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
   `Base.prototype.method.call(derived)` (V8 gắn mỗi native method với class định
   nghĩa nó); gọi trực tiếp trên instance thì bình thường. (Bun và Deno thì được.)
 - Generic class chỉ tồn tại qua các bản cụ thể được export (`pub const IntStack = Stack(i32);`);
-  `.d.ts` khai báo từng class cụ thể, không có `Stack<T>`.
+  `interface Stack<T>` chung chỉ là kiểu trong `.d.ts` (không có ở runtime) và bỏ qua member
+  phụ thuộc `T` theo cách khác ngoài chính `T` (hoặc không phân biệt được với một tham số kiểu).
 - `napi.Typed` là lời hứa với TypeScript: napi-zig không kiểm tra kiểu TS khớp với giá trị.
-- `napi.Duplex`: `next` không được chờ dữ liệu mà chính writable side của nó
-  chưa nhận (mọi bước chạy lần lượt); việc đọc/ghi độc lập (socket) hãy ghép
-  một `AsyncIterator` với một `Sink`.
-- Bun/Deno (thử nghiệm): xem [bảng runtime](#runtime-được-hỗ-trợ); trên Windows cần dynamic host binding.
+- `napi.Duplex` kiểu transform: `next` không được chờ dữ liệu mà chính writable side của nó
+  chưa nhận (mọi bước chạy lần lượt) - dùng `napi_duplex = .concurrent` cho việc đó.
+- Duplex đồng thời (thử nghiệm): một `next`/`write` đang chờ giữ một thread của pool và giữ
+  stream sống tới khi nó trả về (như socket đang đọc) - hãy `close`/`cancel`/`abort` thay vì bỏ
+  mặc, và đừng để số bước chờ cùng lúc vượt số thread của pool (libuv mặc định 4).
+- Bun/Deno: xem [bảng runtime](#runtime-được-hỗ-trợ).
 - `Buffer`/`TypedArray` thường khi trả về được copy; dùng `OwnedBuffer` để zero-copy.
 - `ExternalString` chỉ thật sự zero-copy khi host có Node-API 10 (Node.js >= 22.14)
   và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
@@ -565,6 +608,13 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.4: các phần của 1.3 (stream, `read_ahead`, `Bytes`,
+`spawnOnPool`, `Typed`, generic class, getter/setter tĩnh, Bun và Deno) lên
+mức ổn định, CI bắt buộc pass Bun/Deno trên macOS/Windows và Firefox/WebKit;
+import binding cho Bun/Deno trên Windows (delay-load); duplex đọc/ghi đồng
+thời kiểu socket (`napi_duplex = .concurrent`); `interface Stack<T>` chung
+cho các bản của generic class trong `.d.ts`.
 
 Đã xong trong 1.3: chạy trên Bun và Deno (CI trên Linux, macOS, Windows);
 stream ghi và hai chiều (`napi.Sink`, `napi.Duplex`) và backpressure cho
@@ -578,11 +628,11 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa Bun, Deno, Firefox/WebKit và các API mới của 1.3 lên mức ổn định sau
-  một chu kỳ release CI xanh.
-- Import binding cho Bun/Deno trên Windows (hiện cần dynamic host binding).
-- Stream có thể đọc và ghi đồng thời (duplex kiểu socket) trong một kiểu duy nhất.
-- Kiểu dùng chung cho các bản của một generic class (`interface Stack<T>`) trong `.d.ts`.
+- Đưa các phần mới của 1.4 lên mức ổn định sau một chu kỳ release CI xanh.
+- Duplex đồng thời mà `next` chờ được mà không giữ thread của pool (Zig báo
+  "có dữ liệu" thay vì chặn).
+- Test Electron với bản import binding (delay-load) trên Windows.
+- Đưa target WebAssembly lên mức ổn định.
 
 ---
 
@@ -607,13 +657,16 @@ reflects over the root file's `pub` declarations at comptime:
   iterator into a JS (async) iterable, with bounded read-ahead
   (`read_ahead`) as backpressure; **`napi.Sink`** / **`napi.Duplex`** turn
   a Zig value into a `WritableStream` or a `{ readable, writable }` pair
-  whose steps run on the thread pool; `napi.Symbol`, `napi.WeakRef` and
+  whose steps run on the thread pool - a transform, or with
+  `napi_duplex = .concurrent` a socket-style duplex whose reads and
+  writes run at the same time; `napi.Symbol`, `napi.WeakRef` and
   zero-copy `napi.ExternalString` cover the rest of the value model,
 - classes support computed and static properties (`napi_accessors`,
   `napi_static_accessors`), inheritance by composition (`napi_extends`),
   strong references (`napi.Reference`), and generic classes: each exported
   instantiation of a type function (`pub const IntStack = Stack(i32);`) is
-  a concrete class of that name,
+  a concrete class of that name, and the `.d.ts` adds the
+  `interface Stack<T>` they all implement,
 - `napi.Typed(T, "ts type")` gives any value - above all a raw
   `napi.Value` - a TypeScript type of your choosing.
 
@@ -621,7 +674,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.3.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
 npm install && npm run build && npm test
 ```
 
@@ -638,11 +691,13 @@ every target, lays out per-platform npm packages and publishes them
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
-on Node.js (stable), Electron (stable, with dynamic host binding), and -
-experimental from 1.3 - on Bun and Deno (`zig build test-bun` /
-`test-deno`): every native and wasm example passes on Linux; on Windows
-these two need dynamic host binding, since an import-bound addon names
-`node.exe`. Known differences: Bun and Deno do not check the receiver of
+on Node.js, Electron (with dynamic host binding), Bun and Deno (`zig build
+test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows. On
+Windows, import binding is delay-loaded from 1.4: the addon imports nothing
+from `node.exe`, and each Node-API function is resolved on first use from
+the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
+`node.dll` / `libnode.dll`, the effect of node-gyp's delay-load hook - so
+import-bound addons load under Bun, Deno and renamed hosts. Known differences: Bun and Deno do not check the receiver of
 native methods the way V8 does under Node.js, so napi-zig checks it itself
 there (and borrowing a base class method for a derived instance works);
 Bun's conservative stack scanning can delay finalizers; Deno reports its
@@ -650,16 +705,25 @@ own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 
 **Limitations** (besides the Vietnamese list above): Zig 0.17 only;
 `i64`/`u64` results outside the safe-integer range throw (use
-`napi.BigInt`); generic classes exist only as exported instantiations;
-`napi.Typed` is not checked against the value; a `Duplex`'s `next` must not
-wait for input its own writable side has yet to receive.
+`napi.BigInt`); generic classes exist only as exported instantiations (the
+shared interface is type-only and leaves out members it cannot generalize);
+`napi.Typed` is not checked against the value; a transform `Duplex`'s
+`next` must not wait for input its own writable side has yet to receive
+(use the concurrent mode); in the concurrent mode a waiting `next` or
+`write` holds a pool thread and keeps its stream alive until it returns.
 
-**Roadmap.** Done in 1.3: Bun and Deno, writable and duplex streams,
-read-ahead for `AsyncIterator`, Firefox and WebKit browser tests,
-`napi.spawnOnPool`, `napi.Typed`, generic classes, static accessors. Next:
-promote the 1.3 additions to stable after a release of green CI,
-import-bound Bun/Deno on Windows, a concurrent read/write duplex, a shared
-`interface Stack<T>` for the instantiations of a generic class.
+**Roadmap.** Done in 1.4: the 1.3 additions (streams, read-ahead, `Bytes`,
+`spawnOnPool`, `Typed`, generic classes, static accessors, Bun and Deno)
+are stable and CI requires Bun/Deno on every system and Firefox/WebKit;
+import-bound Bun/Deno on Windows (delay-loaded Node-API); a concurrent,
+socket-style duplex (`napi_duplex = .concurrent`); a shared
+`interface Stack<T>` for the instantiations of a generic class. Done in
+1.3: Bun and Deno, writable and duplex streams, read-ahead for
+`AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
+`napi.Typed`, generic classes, static accessors. Next: promote the 1.4
+additions after a release of green CI, a concurrent duplex whose `next`
+can wait without holding a pool thread, Electron tests of delay-loaded
+import builds on Windows, WebAssembly targets to stable.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).

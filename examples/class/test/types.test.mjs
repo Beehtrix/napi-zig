@@ -15,7 +15,12 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.doesNotMatch(dts, /_allocator/)
   assert.match(dts, /static precision: number/)
   assert.match(dts, /static readonly absoluteZero: number/)
-  assert.match(dts, /export declare class NumberStack \{/)
+  // Concrete classes, and the interface their type function has in common.
+  assert.match(dts, /export interface Stack<T> \{\n {2}push\(item: T\): void\n/)
+  assert.match(dts, /  pop\(\): T \| null\n/)
+  assert.match(dts, /  takeAll\(other: Stack<T>\): void\n\}/)
+  assert.match(dts, /export declare class NumberStack implements Stack<number> \{/)
+  assert.match(dts, /export declare class StringStack implements Stack<string> \{/)
   assert.match(dts, /  push\(item: string\): void/)
   assert.match(dts, /export declare const FloatStack: typeof NumberStack/)
 })
