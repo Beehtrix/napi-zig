@@ -674,6 +674,7 @@ zig build test-wasm       # wasm, wasm-threads và bộ test basic/class/buffer/
 zig build test-browser    # hai bản wasm trên Chromium, Firefox, WebKit headless (cần playwright)
 zig build test-bun        # các bộ test ví dụ trên Bun (bỏ qua nếu chưa cài bun)
 zig build test-deno       # các bộ test ví dụ trên Deno (bỏ qua nếu chưa cài deno)
+zig build test-napi-rs-compat  # bộ test của napi-rs chạy với examples/napi-rs-compat (Node.js >= 22.6)
 zig build test-electron   # ví dụ electron (mọi kiểu binding) trong Electron thật (cần gói electron; Linux: xvfb-run)
 zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)

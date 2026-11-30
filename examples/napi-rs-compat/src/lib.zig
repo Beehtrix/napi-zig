@@ -1,0 +1,2141 @@
+//! napi-rs compatibility addon: napi-zig's own implementation of the JS API
+//! of napi-rs's example addon (`examples/napi` in napi-rs), so that napi-rs's
+//! test files (copied to `__tests__/`) can run against napi-zig. Only the
+//! names and the observable behaviour follow napi-rs; see README.md for the
+//! results and for what napi-zig cannot express yet.
+//!
+//! Where napi-rs relies on a Rust feature Zig does not have, the Zig
+//! equivalent is used: a Rust `panic!` caught by napi-rs (`catch_unwind`)
+//! is an error return here, since a Zig panic is not recoverable.
+
+const std = @import("std");
+const napi = @import("napi");
+const c = napi.c;
+const Allocator = std.mem.Allocator;
+const Env = napi.Env;
+const Value = napi.Value;
+
+// --- helpers -------------------------------------------------------------------
+
+const io = std.Io.Threaded.global_single_threaded.io();
+
+fn sleepMs(ms: i64) void {
+    io.sleep(.fromMilliseconds(ms), .awake) catch {};
+}
+
+fn newObject(env: Env) !Value {
+    return .{ .env = env, .raw = try env.createObject() };
+}
+
+fn global(env: Env, name: [:0]const u8) !Value {
+    const g: Value = .{ .env = env, .raw = try env.getGlobal() };
+    return g.get(name);
+}
+
+/// `new <ctor>(...args)`
+fn construct(ctor: Value, args: anytype) !Value {
+    var argv: [args.len]c.napi_value = undefined;
+    inline for (args, 0..) |arg, i| argv[i] = try napi.toJs(ctor.env, arg);
+    var result: c.napi_value = null;
+    try ctor.env.check(c.napi_new_instance(ctor.env.raw, ctor.raw, argv.len, &argv, &result));
+    return .{ .env = ctor.env, .raw = result };
+}
+
+/// Throws an `Error` with a `code` of our choosing.
+fn throwCode(env: Env, code: [:0]const u8, message: [:0]const u8) error{PendingException} {
+    return env.throwMessage(.@"error", code.ptr, message.ptr);
+}
+
+fn createError(env: Env, message: []const u8) !Value {
+    var result: c.napi_value = null;
+    try env.check(c.napi_create_error(env.raw, null, try env.createString(message), &result));
+    return .{ .env = env, .raw = result };
+}
+
+fn utf16String(env: Env, units: []const u16) !Value {
+    var result: c.napi_value = null;
+    try env.check(c.napi_create_string_utf16(env.raw, units.ptr, units.len, &result));
+    return .{ .env = env, .raw = result };
+}
+
+/// An allocator whose `free` does nothing: for static data handed to
+/// `napi.ExternalString`, which frees what it was given once JS is done.
+const static_allocator: Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = noAlloc,
+    .resize = Allocator.noResize,
+    .remap = Allocator.noRemap,
+    .free = noFree,
+} };
+
+fn noAlloc(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
+    return null;
+}
+
+fn noFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+
+fn staticLatin1(text: []const u8) napi.ExternalString(u8) {
+    return .{ .data = @constCast(text), .allocator = static_allocator };
+}
+
+fn ownedLatin1(text: []const u8) !napi.ExternalString(u8) {
+    return .{ .data = try napi.allocator.dupe(u8, text), .allocator = napi.allocator };
+}
+
+fn ownedUtf16(comptime text: []const u8) !napi.ExternalString(u16) {
+    const units = comptime std.unicode.utf8ToUtf16LeStringLiteral(text);
+    return .{ .data = try napi.allocator.dupe(u16, units), .allocator = napi.allocator };
+}
+
+/// A `Set` of strings, built through the global `Set` constructor.
+fn makeStringSet(env: Env, items: []const []const u8) !Value {
+    const set = try construct(try global(env, "Set"), .{});
+    const add_fn = try set.get("add");
+    for (items) |item| _ = try add_fn.call(set, .{item});
+    return set;
+}
+
+/// The members of a JS `Set` (or any iterable) as strings.
+fn iterableToStrings(env: Env, alloc: Allocator, iterable: Value) ![]const []const u8 {
+    const array_ctor = try global(env, "Array");
+    const array = try (try array_ctor.get("from")).call(array_ctor, .{iterable});
+    return array.as([]const []const u8, alloc);
+}
+
+// --- constants, numbers ---------------------------------------------------------
+
+pub const DEFAULT_COST: u32 = 12;
+
+pub fn add(a: u32, b: u32) u32 {
+    return a + b;
+}
+
+pub fn fibonacci(n: u32) u32 {
+    return if (n < 2) n else fibonacci(n - 1) + fibonacci(n - 2);
+}
+
+/// napi-rs shuts its async runtime down here; napi-zig has none to stop.
+pub fn shutdownRuntime() void {}
+
+// --- strings --------------------------------------------------------------------
+
+const suffix = " + Rust 🦀 string!";
+
+pub fn contains(source: []const u8, target: []const u8) bool {
+    return std.mem.indexOf(u8, source, target) != null;
+}
+
+pub fn concatStr(alloc: Allocator, s: []const u8) ![]u8 {
+    return std.mem.concat(alloc, u8, &.{ s, suffix });
+}
+
+/// Reads the string as Latin-1 (`napi_get_value_string_latin1`).
+pub fn concatLatin1(env: Env, alloc: Allocator, s: Value) ![]u8 {
+    var len: usize = 0;
+    try env.check(c.napi_get_value_string_latin1(env.raw, s.raw, null, 0, &len));
+    const latin1 = try alloc.alloc(u8, len + 1);
+    try env.check(c.napi_get_value_string_latin1(env.raw, s.raw, latin1.ptr, latin1.len, &len));
+    var out: std.ArrayList(u8) = .empty;
+    for (latin1[0..len]) |byte| {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(byte, &buf) catch unreachable;
+        try out.appendSlice(alloc, buf[0..n]);
+    }
+    try out.appendSlice(alloc, suffix);
+    return out.items;
+}
+
+/// Reads the string as UTF-16 and returns UTF-16.
+pub fn concatUtf16(env: Env, alloc: Allocator, s: Value) !Value {
+    var len: usize = 0;
+    try env.check(c.napi_get_value_string_utf16(env.raw, s.raw, null, 0, &len));
+    const tail = comptime std.unicode.utf8ToUtf16LeStringLiteral(suffix);
+    const units = try alloc.alloc(u16, len + 1 + tail.len);
+    try env.check(c.napi_get_value_string_utf16(env.raw, s.raw, units.ptr, len + 1, &len));
+    @memcpy(units[len..][0..tail.len], tail);
+    return utf16String(env, units[0 .. len + tail.len]);
+}
+
+pub fn roundtripStr(s: []const u8) []const u8 {
+    return s;
+}
+
+pub fn returnCString() []const u8 {
+    return "Hello from C string!";
+}
+
+pub fn intoUtf8(s: []const u8) []const u8 {
+    return s;
+}
+
+pub fn createZeroCopyUtf16String() !napi.ExternalString(u16) {
+    return ownedUtf16("abc");
+}
+
+pub fn createZeroCopyLatin1String() !napi.ExternalString(u8) {
+    return ownedLatin1("Hello");
+}
+
+pub fn createExternalUtf16String() !napi.ExternalString(u16) {
+    return ownedUtf16("External UTF16");
+}
+
+pub fn createExternalLatin1String() !napi.ExternalString(u8) {
+    return ownedLatin1("External Latin1");
+}
+
+pub fn createStaticLatin1String() napi.ExternalString(u8) {
+    return staticLatin1("Static Latin1 string");
+}
+
+pub fn createStaticUtf16String() napi.ExternalString(u16) {
+    const units = comptime std.unicode.utf8ToUtf16LeStringLiteral("Static UTF16");
+    return .{ .data = @constCast(units), .allocator = static_allocator };
+}
+
+pub fn createExternalLatin1Empty() !napi.ExternalString(u8) {
+    return ownedLatin1("");
+}
+
+pub fn createExternalLatin1Short() !napi.ExternalString(u8) {
+    return ownedLatin1("Hi");
+}
+
+pub fn createExternalLatin1Long() !napi.ExternalString(u8) {
+    return ownedLatin1("This is a much longer string that is more likely to be kept as an external string by V8 rather than being copied");
+}
+
+pub fn createExternalLatin1WithLatin1Chars() !napi.ExternalString(u8) {
+    // "Hello ÀÁÂ ñòó" in Latin-1
+    return ownedLatin1("Hello \xc0\xc1\xc2 \xf1\xf2\xf3");
+}
+
+pub fn createExternalLatin1CustomFinalize() !napi.ExternalString(u8) {
+    return ownedLatin1("Custom finalize test");
+}
+
+pub const Utf8MethodsResult = struct {
+    as_str: []const u8,
+    length: u32,
+    is_empty: bool,
+    as_slice: []const u32,
+    into_owned: []const u8,
+    take: []const u32,
+};
+
+fn bytesToNumbers(alloc: Allocator, bytes: []const u8) ![]u32 {
+    const out = try alloc.alloc(u32, bytes.len);
+    for (out, bytes) |*o, b| o.* = b;
+    return out;
+}
+
+pub fn testUtf8Methods(alloc: Allocator, s: []const u8) !Utf8MethodsResult {
+    const numbers = try bytesToNumbers(alloc, s);
+    return .{ .as_str = s, .length = @intCast(s.len), .is_empty = s.len == 0, .as_slice = numbers, .into_owned = s, .take = numbers };
+}
+
+pub const Latin1MethodsResult = struct {
+    length: u32,
+    is_empty: bool,
+    as_slice: []const u32,
+};
+
+pub fn testLatin1Methods(env: Env, alloc: Allocator, input: []const u8) !Latin1MethodsResult {
+    if (input.len == 0) return throwCode(env, "InvalidArg", "Cannot create external string from empty data");
+    return .{ .length = @intCast(input.len), .is_empty = false, .as_slice = try bytesToNumbers(alloc, input) };
+}
+
+pub fn appendToOsString(alloc: Allocator, s: []const u8) ![]u8 {
+    return std.mem.concat(alloc, u8, &.{ s, suffix });
+}
+
+pub fn joinPath(alloc: Allocator, path: []const u8, segment: []const u8) ![]u8 {
+    return std.fs.path.join(alloc, &.{ path, segment });
+}
+
+pub fn pathParent(path: []const u8) ?[]const u8 {
+    if (std.fs.path.dirname(path)) |parent| return parent;
+    // A relative file name has the empty path as its parent; a root has none.
+    return if (std.fs.path.isAbsolute(path)) null else "";
+}
+
+// --- arrays, maps, sets ------------------------------------------------------------
+
+pub fn getNums() [6]u32 {
+    return .{ 1, 1, 2, 3, 5, 8 };
+}
+
+pub fn getWords() [2][]const u8 {
+    return .{ "foo", "bar" };
+}
+
+pub fn getTuple(val: struct { u32, []const u8, u8 }) u32 {
+    return val[0] + val[2];
+}
+
+pub fn sumNums(nums: []const i32) i32 {
+    var total: i32 = 0;
+    for (nums) |n| total += n;
+    return total;
+}
+
+pub fn getNumArr() [2]u32 {
+    return .{ 1, 2 };
+}
+
+pub fn getNestedNumArr() [2][1][1]u32 {
+    return .{ .{.{1}}, .{.{1}} };
+}
+
+const Mapping = napi.Record(u32);
+const mapping_entries = [_]Mapping.Entry{ .{ .key = "a", .value = 101 }, .{ .key = "b", .value = 102 }, .{ .key = "\x00c", .value = 103 } };
+
+pub fn getMapping() Mapping {
+    return .{ .entries = &mapping_entries };
+}
+
+pub fn getMappingWithHasher() Mapping {
+    return .{ .entries = mapping_entries[0..2] };
+}
+
+pub fn getBtreeMapping() Mapping {
+    // A BTreeMap iterates in key order: "\0c" < "a" < "b".
+    return .{ .entries = &.{ mapping_entries[2], mapping_entries[0], mapping_entries[1] } };
+}
+
+pub fn getIndexMapping() Mapping {
+    return .{ .entries = &mapping_entries };
+}
+
+pub fn getIndexMappingWithHasher() Mapping {
+    return .{ .entries = mapping_entries[0..2] };
+}
+
+/// `undefined` values are skipped, as napi-rs does for maps.
+fn sumOptional(nums: napi.Record(?u32)) u32 {
+    var total: u32 = 0;
+    for (nums.entries) |entry| total += entry.value orelse 0;
+    return total;
+}
+
+pub fn sumMapping(nums: napi.Record(?u32)) u32 {
+    return sumOptional(nums);
+}
+
+pub fn sumBtreeMapping(nums: napi.Record(?u32)) u32 {
+    return sumOptional(nums);
+}
+
+pub fn sumIndexMapping(nums: napi.Record(?u32)) u32 {
+    return sumOptional(nums);
+}
+
+pub fn indexmapPassthrough(fixture: Mapping) Mapping {
+    return fixture;
+}
+
+pub fn passSetToRust(env: Env, alloc: Allocator, set: Value) !void {
+    _ = try iterableToStrings(env, alloc, set);
+}
+
+pub fn btreeSetToRust(env: Env, alloc: Allocator, set: Value) !void {
+    _ = try iterableToStrings(env, alloc, set);
+}
+
+pub fn indexSetToRust(env: Env, alloc: Allocator, set: Value) !void {
+    _ = try iterableToStrings(env, alloc, set);
+}
+
+pub fn passSetToJs(env: Env) !Value {
+    return makeStringSet(env, &.{ "a", "b", "c" });
+}
+
+pub fn passSetWithHasherToJs(env: Env) !Value {
+    return makeStringSet(env, &.{ "a", "b", "c" });
+}
+
+pub fn btreeSetToJs(env: Env) !Value {
+    return makeStringSet(env, &.{ "a", "b", "c" });
+}
+
+pub fn indexSetToJs(env: Env) !Value {
+    return makeStringSet(env, &.{ "a", "b", "c", "d" });
+}
+
+// --- enums ------------------------------------------------------------------------
+// napi-zig maps a Zig enum to a string union; napi-rs's numeric enums are
+// plain JS objects, so they are exported as constant objects here.
+
+pub const Kind = .{ .Dog = 0, .Cat = 1, .Duck = 2 };
+pub const CustomNumEnum = .{ .One = 1, .Two = 2, .Three = 3, .Four = 4, .Six = 6, .Eight = 8, .Nine = 9, .Ten = 10 };
+pub const Status = .{ .Pristine = "Pristine", .Loading = "Loading", .Ready = "Ready" };
+
+pub fn enumToI32(e: i32) i32 {
+    return e;
+}
+
+// --- objects ----------------------------------------------------------------------
+
+/// Fields that are `null` are left out of the object (napi-rs's default
+/// for `Option` fields), unlike napi-zig's conversion of `?T` (`null`).
+pub fn createNotUseNullableStruct(env: Env) !Value {
+    const obj = try newObject(env);
+    try obj.set("requiredNumberField", @as(u32, 1));
+    try obj.set("requiredStringField", "required");
+    return obj;
+}
+
+pub const UseNullableStruct = struct {
+    required_number_field: u32,
+    required_string_field: []const u8,
+    nullable_number_field: ?u32,
+    nullable_string_field: ?[]const u8,
+};
+
+pub fn createUseNullableStruct() UseNullableStruct {
+    return .{ .required_number_field = 1, .required_string_field = "required", .nullable_number_field = null, .nullable_string_field = null };
+}
+
+pub fn listObjKeys(env: Env, alloc: Allocator, obj: Value) ![]const []const u8 {
+    var keys: c.napi_value = null;
+    try env.check(c.napi_get_property_names(env.raw, obj.raw, &keys));
+    return (Value{ .env = env, .raw = keys }).as([]const []const u8, alloc);
+}
+
+pub fn createObj(env: Env) !Value {
+    const obj = try newObject(env);
+    try obj.set("test", @as(u32, 1));
+    return obj;
+}
+
+pub fn getGlobal(env: Env) !Value {
+    return .{ .env = env, .raw = try env.getGlobal() };
+}
+
+pub fn getUndefined() void {}
+
+pub fn getNull(env: Env) !Value {
+    return .{ .env = env, .raw = try env.getNull() };
+}
+
+pub fn returnNull(env: Env) !Value {
+    return .{ .env = env, .raw = try env.getNull() };
+}
+
+pub fn returnUndefined() void {}
+
+pub fn setSymbolInObj(env: Env, symbol: napi.Symbol) !Value {
+    const obj = try newObject(env);
+    try obj.setProperty(symbol, "a symbol");
+    return obj;
+}
+
+pub fn createSymbol(env: Env) !napi.Symbol {
+    return napi.Symbol.create(env, "a symbol");
+}
+
+pub fn createSymbolFor(env: Env, desc: []const u8) !napi.Symbol {
+    return napi.Symbol.forKey(env, desc);
+}
+
+pub fn createSymbolRef(env: Env, desc: []const u8) !napi.Symbol {
+    return napi.Symbol.forKey(env, desc);
+}
+
+pub fn mapOption(val: ?u32) ?u32 {
+    return if (val) |v| v + 1 else null;
+}
+
+pub fn getStrFromObject(env: Env, alloc: Allocator) !void {
+    const obj = try newObject(env);
+    try obj.set("name", "value");
+    const name = try (try obj.get("name")).as([]const u8, alloc);
+    if (!std.mem.eql(u8, name, "value")) return error.Mismatch;
+}
+
+fn getterFromObj(raw_env: c.napi_env, _: c.napi_callback_info) callconv(.c) c.napi_value {
+    const env: Env = .{ .raw = raw_env };
+    return napi.toJs(env, @as(u32, 42)) catch null;
+}
+
+pub fn createObjWithProperty(env: Env) !Value {
+    const obj = try newObject(env);
+    var zeros: [10]u8 = @splat(0);
+    const buffer = try napi.toJs(env, napi.ArrayBuffer{ .data = &zeros });
+    const props = [_]c.napi_property_descriptor{
+        .{ .utf8name = "value", .value = buffer, .attributes = c.napi_default },
+        .{ .utf8name = "getter", .getter = &getterFromObj, .attributes = c.napi_default },
+    };
+    try env.check(c.napi_define_properties(env.raw, obj.raw, props.len, &props));
+    return obj;
+}
+
+pub fn setNullByteProperty(obj: Value) !void {
+    try obj.setProperty(@as([]const u8, "\x00virtual"), "test");
+}
+
+pub fn getNullByteProperty(alloc: Allocator, obj: Value) !?[]const u8 {
+    return (try obj.getProperty(@as([]const u8, "\x00virtual"))).as(?[]const u8, alloc);
+}
+
+pub fn createObjectRef(env: Env) !Value {
+    return createObj(env);
+}
+
+// --- functions and callbacks ----------------------------------------------------------
+
+pub fn call0(callback: napi.Function(fn () u32)) !u32 {
+    return callback.call(.{});
+}
+
+pub fn call1(callback: napi.Function(fn (u32) u32), arg: u32) !u32 {
+    return callback.call(.{arg});
+}
+
+pub fn call2(callback: napi.Function(fn (u32, u32) u32), arg1: u32, arg2: u32) !u32 {
+    return callback.call(.{ arg1, arg2 });
+}
+
+pub fn apply0(env: Env, ctx: *Animal, callback: napi.Function(fn () void)) !void {
+    _ = try callback.value().call(try Value.from(env, ctx), .{});
+}
+
+pub fn apply1(env: Env, ctx: *Animal, callback: napi.Function(fn ([]const u8) void), name: []const u8) !void {
+    _ = try callback.value().call(try Value.from(env, ctx), .{name});
+}
+
+pub fn callFunction(cb: napi.Function(fn () u32)) !u32 {
+    return cb.call(.{});
+}
+
+pub fn callFunctionWithArg(cb: napi.Function(fn (u32, u32) u32), arg0: u32, arg1: u32) !u32 {
+    return cb.call(.{ arg0, arg1 });
+}
+
+pub fn callFunctionWithArgAndCtx(env: Env, ctx: *Animal, cb: napi.Function(fn ([]const u8) void), name: []const u8) !void {
+    _ = try cb.value().call(try Value.from(env, ctx), .{name});
+}
+
+pub fn referenceAsCallback(callback: napi.Function(fn (u32, u32) u32), arg0: u32, arg1: u32) !u32 {
+    // A napi.Ref round trip: what napi-rs's FunctionRef does.
+    const ref = try callback.value().ref();
+    defer ref.deinit(callback.env);
+    const again = try ref.get(callback.env);
+    return (try again.call(null, .{ arg0, arg1 })).as(u32, undefined);
+}
+
+/// A promise that calls `cb` (kept through a reference) about 100 ms later,
+/// on the JS thread, then resolves.
+pub fn createReferenceOnFunction(cb: napi.Function(fn () void)) !napi.Async(CallOnSettle) {
+    return napi.Async(CallOnSettle).spawn(sleepThenCall, .{CallOnSettle{ .ref = try cb.value().ref() }});
+}
+
+fn sleepThenCall(pending: CallOnSettle) CallOnSettle {
+    sleepMs(100);
+    return pending;
+}
+
+/// The result of a task that calls a JS function as the task settles, on
+/// the JS thread: its conversion to JS (`toNapi`) runs there.
+pub const CallOnSettle = struct {
+    ref: napi.Ref,
+
+    pub const napi_ts = .{ .literal = "void" };
+
+    pub fn toNapi(self: CallOnSettle, env: Env) napi.Error!c.napi_value {
+        defer self.ref.deinit(env);
+        _ = try (try self.ref.get(env)).call(null, .{});
+        return env.getUndefined();
+    }
+};
+
+fn customFunction(input: u32) u32 {
+    return input + 200;
+}
+
+pub fn createFunction(env: Env) !Value {
+    return napi.createFunction(env, "customFunction", customFunction);
+}
+
+pub fn optionalCallbackTypes(callback: ?napi.Function(fn ([]const u8) napi.Value)) !void {
+    if (callback) |cb| _ = try cb.call(.{"Hello"});
+}
+
+pub fn getCwd(alloc: Allocator, callback: napi.Function(fn ([]const u8) void)) !void {
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    try callback.call(.{cwd});
+}
+
+pub fn readFile(callback: napi.Function(fn (void, []const u8) void)) !void {
+    try callback.call(.{ {}, "hello world" });
+}
+
+pub fn captureErrorInCallback(env: Env, cb1: napi.Function(fn () void), cb2: napi.Function(fn (napi.Value) void)) !void {
+    cb1.call(.{}) catch |err| {
+        if (err != error.PendingException) return err;
+        const exception = env.takeException() orelse return err;
+        return cb2.call(.{Value{ .env = env, .raw = exception }});
+    };
+}
+
+/// Calls `fnIn`; when it returns a promise, the result is a promise that
+/// calls `fnOut(null, value)` once it resolves.
+pub fn callbackReturnPromise(env: Env, fn_in: napi.Function(fn () napi.Value), fn_out: napi.Function(fn (napi.Value, []const u8) void)) !Value {
+    const ret = try fn_in.call(.{});
+    var is_promise = false;
+    try env.check(c.napi_is_promise(env.raw, ret.raw, &is_promise));
+    if (!is_promise) return ret;
+    const deferred = try napi.Deferred(void).init(env);
+    const promise = try napi.Promise([]const u8).fromNapi(env, ret.raw, undefined);
+    try promise.then(ForwardOut{ .deferred = deferred, .out = try fn_out.value().ref() }, ForwardOut.resolved, ForwardOut.rejected);
+    return .{ .env = env, .raw = deferred.promise_raw };
+}
+
+const ForwardOut = struct {
+    deferred: napi.Deferred(void),
+    out: napi.Ref,
+
+    fn resolved(self: ForwardOut, env: Env, value: []const u8) !void {
+        defer self.out.deinit(env);
+        _ = (try self.out.get(env)).call(null, .{ Value{ .env = env, .raw = try env.getNull() }, value }) catch |err| {
+            const reason = env.takeException() orelse return err;
+            return self.deferred.rejectValue(env, .{ .env = env, .raw = reason });
+        };
+        try self.deferred.resolve(env, {});
+    }
+
+    fn rejected(self: ForwardOut, env: Env, reason: Value) !void {
+        defer self.out.deinit(env);
+        try self.deferred.rejectValue(env, reason);
+    }
+};
+
+pub fn callbackReturnPromiseAndSpawn(env: Env, alloc: Allocator, js_func: napi.Function(fn ([]const u8) napi.Promise([]const u8))) !napi.Promise([]const u8) {
+    const promise = try js_func.callAlloc(alloc, .{"Hello"});
+    const deferred = try napi.Deferred([]const u8).init(env);
+    try promise.then(deferred, AppendCat.resolved, AppendCat.rejected);
+    return deferred.promise();
+}
+
+const AppendCat = struct {
+    fn resolved(deferred: napi.Deferred([]const u8), env: Env, value: []const u8) !void {
+        const text = try std.mem.concat(napi.allocator, u8, &.{ value, " 😼" });
+        defer napi.allocator.free(text);
+        try deferred.resolve(env, text);
+    }
+
+    fn rejected(deferred: napi.Deferred([]const u8), env: Env, reason: Value) !void {
+        try deferred.rejectValue(env, reason);
+    }
+};
+
+// --- promises --------------------------------------------------------------------------
+
+const Then = struct {
+    deferred: napi.Deferred([]const u8),
+    tag: ?[]u8 = null,
+
+    fn done(self: Then) void {
+        if (self.tag) |tag| napi.allocator.free(tag);
+    }
+
+    fn resolved(self: Then, env: Env, value: u32) !void {
+        defer self.done();
+        var buf: [64]u8 = undefined;
+        const text = if (self.tag) |tag| try std.fmt.bufPrint(&buf, "{s}:{d}", .{ tag, value }) else try std.fmt.bufPrint(&buf, "{d}", .{value});
+        try self.deferred.resolve(env, text);
+    }
+
+    fn rejected(self: Then, env: Env, reason: Value) !void {
+        defer self.done();
+        try self.deferred.rejectValue(env, reason);
+    }
+
+    fn caught(self: Then, env: Env, reason: Value) !void {
+        defer self.done();
+        var arena: std.heap.ArenaAllocator = .init(napi.allocator);
+        defer arena.deinit();
+        const text = try reason.as([]const u8, arena.allocator());
+        const out = if (self.tag) |tag| try std.fmt.allocPrint(arena.allocator(), "{s}:{s}", .{ tag, text }) else text;
+        try self.deferred.resolve(env, out);
+    }
+
+    fn passValue(self: Then, env: Env, value: u32) !void {
+        defer self.done();
+        var buf: [16]u8 = undefined;
+        try self.deferred.resolve(env, try std.fmt.bufPrint(&buf, "{d}", .{value}));
+    }
+};
+
+pub fn callThenOnPromise(env: Env, input: napi.Promise(u32)) !napi.Promise([]const u8) {
+    const deferred = try napi.Deferred([]const u8).init(env);
+    try input.then(Then{ .deferred = deferred }, Then.resolved, Then.rejected);
+    return deferred.promise();
+}
+
+pub fn callThenOnPromiseCapturing(env: Env, input: napi.Promise(u32), tag: []const u8) !napi.Promise([]const u8) {
+    const deferred = try napi.Deferred([]const u8).init(env);
+    try input.then(Then{ .deferred = deferred, .tag = try napi.allocator.dupe(u8, tag) }, Then.resolved, Then.rejected);
+    return deferred.promise();
+}
+
+pub fn callCatchOnPromise(env: Env, input: napi.Promise(u32)) !napi.Promise([]const u8) {
+    const deferred = try napi.Deferred([]const u8).init(env);
+    try input.then(Then{ .deferred = deferred }, Then.passValue, Then.caught);
+    return deferred.promise();
+}
+
+pub fn callCatchOnPromiseCapturing(env: Env, input: napi.Promise(u32), tag: []const u8) !napi.Promise([]const u8) {
+    const deferred = try napi.Deferred([]const u8).init(env);
+    try input.then(Then{ .deferred = deferred, .tag = try napi.allocator.dupe(u8, tag) }, Then.passValue, Then.caught);
+    return deferred.promise();
+}
+
+const Finally = struct {
+    deferred: napi.Deferred(u32),
+    on_finally: napi.Ref,
+
+    fn run(self: Finally, env: Env) !void {
+        defer self.on_finally.deinit(env);
+        _ = try (try self.on_finally.get(env)).call(null, .{});
+    }
+
+    fn resolved(self: Finally, env: Env, value: u32) !void {
+        try self.run(env);
+        try self.deferred.resolve(env, value);
+    }
+
+    fn rejected(self: Finally, env: Env, reason: Value) !void {
+        try self.run(env);
+        try self.deferred.rejectValue(env, reason);
+    }
+};
+
+pub fn callFinallyOnPromise(env: Env, input: napi.Promise(u32), on_finally: napi.Function(fn () void)) !napi.Promise(u32) {
+    const deferred = try napi.Deferred(u32).init(env);
+    try input.then(Finally{ .deferred = deferred, .on_finally = try on_finally.value().ref() }, Finally.resolved, Finally.rejected);
+    return deferred.promise();
+}
+
+pub fn createResolvedPromise(env: Env, value: u32) !napi.Promise(u32) {
+    const deferred = try napi.Deferred(u32).init(env);
+    try deferred.resolve(env, value);
+    return deferred.promise();
+}
+
+pub fn createRejectedPromise(env: Env, message: []const u8) !napi.Promise(u32) {
+    const deferred = try napi.Deferred(u32).init(env);
+    try deferred.rejectValue(env, try createError(env, message));
+    return deferred.promise();
+}
+
+// --- classes ---------------------------------------------------------------------------
+
+/// A string owned by an instance.
+fn replace(slot: *[]u8, value: []const u8) !void {
+    const copy = try napi.allocator.dupe(u8, value);
+    napi.allocator.free(slot.*);
+    slot.* = copy;
+}
+
+pub const Animal = struct {
+    _kind: u32,
+    _name: []u8,
+    _optional_value: ?i32 = null,
+
+    pub const napi_accessors = .{
+        .kind = .{ .get = getKind },
+        .name = .{ .get = getName, .set = setName },
+        .type = .{ .get = getKind, .set = setKind },
+        .optional_value = .{ .get = getOptionalValue, .set = setOptionalValue },
+    };
+
+    pub fn init(kind: u32, name: []const u8) !Animal {
+        return .{ ._kind = kind, ._name = try napi.allocator.dupe(u8, name) };
+    }
+
+    pub fn deinit(self: *Animal) void {
+        napi.allocator.free(self._name);
+    }
+
+    /// A factory: a static method returning a new instance.
+    pub fn withKind(kind: u32) !Animal {
+        return init(kind, "Default");
+    }
+
+    fn getKind(self: *const Animal) u32 {
+        return self._kind;
+    }
+
+    fn setKind(self: *Animal, kind: u32) void {
+        self._kind = kind;
+    }
+
+    fn getName(self: *const Animal) []const u8 {
+        return self._name;
+    }
+
+    fn setName(self: *Animal, name: []const u8) !void {
+        try replace(&self._name, name);
+    }
+
+    fn getOptionalValue(self: *const Animal) ?i32 {
+        return self._optional_value;
+    }
+
+    fn setOptionalValue(self: *Animal, value: ?i32) void {
+        self._optional_value = value;
+    }
+
+    pub fn whoami(self: *const Animal, alloc: Allocator) ![]u8 {
+        const kind = switch (self._kind) {
+            0 => "Dog",
+            1 => "Cat",
+            else => "Duck",
+        };
+        return std.fmt.allocPrint(alloc, "{s}: {s}", .{ kind, self._name });
+    }
+
+    pub fn getDogKind() u32 {
+        return 0;
+    }
+
+    pub fn returnOtherClass(_: *const Animal) !Dog {
+        return Dog.init("Doge");
+    }
+
+    pub fn returnOtherClassWithCustomConstructor(_: *const Animal) !Bird {
+        return Bird.init("parrot");
+    }
+
+    pub fn overrideIndividualArgOnMethod(_: *const Animal, alloc: Allocator, normal_ty: []const u8, overridden_ty: napi.Typed(struct { n: []const u8 }, "{n: string}")) !Bird {
+        return Bird.init(try std.fmt.allocPrint(alloc, "{s}-{s}", .{ normal_ty, overridden_ty.value.n }));
+    }
+};
+
+pub const Dog = struct {
+    _name: []u8,
+
+    pub const napi_accessors = .{ .name = .{ .get = getName, .set = setName } };
+
+    pub fn init(name: []const u8) !Dog {
+        return .{ ._name = try napi.allocator.dupe(u8, name) };
+    }
+
+    pub fn deinit(self: *Dog) void {
+        napi.allocator.free(self._name);
+    }
+
+    fn getName(self: *const Dog) []const u8 {
+        return self._name;
+    }
+
+    fn setName(self: *Dog, name: []const u8) !void {
+        try replace(&self._name, name);
+    }
+};
+
+pub const Bird = struct {
+    _name: []u8,
+
+    pub const napi_accessors = .{ .name = .{ .get = getName, .set = setName } };
+
+    pub fn init(name: []const u8) !Bird {
+        return .{ ._name = try napi.allocator.dupe(u8, name) };
+    }
+
+    pub fn deinit(self: *Bird) void {
+        napi.allocator.free(self._name);
+    }
+
+    fn getName(self: *const Bird) []const u8 {
+        return self._name;
+    }
+
+    fn setName(self: *Bird, name: []const u8) !void {
+        try replace(&self._name, name);
+    }
+
+    pub fn getCount(_: *const Bird) u32 {
+        return 1234;
+    }
+
+    pub fn getNameAsync(self: *const Bird, alloc: Allocator) !napi.Async([]const u8) {
+        return napi.Async([]const u8).spawn(delayedName, .{try alloc.dupe(u8, self._name)});
+    }
+
+    fn delayedName(name: []const u8) []const u8 {
+        sleepMs(100);
+        return name;
+    }
+
+    pub fn acceptSliceMethod(_: *const Bird, slice: napi.TypedArray(u8)) u32 {
+        return @intCast(slice.data.len);
+    }
+};
+
+pub const Asset = struct {
+    _unused: u8 = 0,
+
+    pub const napi_accessors = .{ .file_path = .{ .get = getFilePath } };
+
+    pub fn init() Asset {
+        return .{};
+    }
+
+    fn getFilePath(_: *const Asset) u32 {
+        return 1;
+    }
+};
+
+pub const Assets = struct {
+    _unused: u8 = 0,
+
+    pub fn init() Assets {
+        return .{};
+    }
+
+    pub fn get(_: *Assets, _: u32) ?Asset {
+        return .{};
+    }
+};
+
+pub const NinjaTurtle = struct {
+    _name: []u8,
+    _mask_color: []u8,
+
+    pub const napi_accessors = .{ .name = .{ .get = getNameProp } };
+
+    pub fn deinit(self: *NinjaTurtle) void {
+        napi.allocator.free(self._name);
+        napi.allocator.free(self._mask_color);
+    }
+
+    fn getNameProp(self: *const NinjaTurtle) []const u8 {
+        return self._name;
+    }
+
+    pub fn isInstanceOf(env: Env, value: Value) bool {
+        _ = napi.Class(NinjaTurtle).unwrap(env, value.raw) catch {
+            _ = env.takeException();
+            return false;
+        };
+        return true;
+    }
+
+    pub fn newRaph() !NinjaTurtle {
+        return .{ ._name = try napi.allocator.dupe(u8, "Raphael"), ._mask_color = try napi.allocator.dupe(u8, "Red") };
+    }
+
+    pub fn getMaskColor(self: *const NinjaTurtle) []const u8 {
+        return self._mask_color;
+    }
+
+    pub fn getName(self: *const NinjaTurtle) []const u8 {
+        return self._name;
+    }
+
+    pub fn returnThis(_: *const NinjaTurtle, this: napi.This) Value {
+        return this.value;
+    }
+};
+
+pub const Width = struct {
+    value: i32,
+
+    pub fn init(value: i32) Width {
+        return .{ .value = value };
+    }
+};
+
+/// `this` must be a `Width`.
+pub fn plusOne(env: Env, this: napi.This) !i32 {
+    const width = try napi.Class(Width).unwrap(env, this.value.raw);
+    return width.value + 1;
+}
+
+pub const CatchOnConstructor = struct {
+    _unused: u8 = 0,
+
+    pub fn init() CatchOnConstructor {
+        return .{};
+    }
+};
+
+pub const CatchOnConstructor2 = struct {
+    _unused: u8 = 0,
+
+    /// napi-rs panics here and catches the panic; in Zig, an error.
+    pub fn init(env: Env) !CatchOnConstructor2 {
+        return env.throw(.@"error", "CatchOnConstructor2 panic", .{});
+    }
+};
+
+/// Assigns an `Animal` to `this.inner` (enumerable) and `this.inner2`
+/// (not enumerable) in the constructor.
+pub const ClassWithLifetime = struct {
+    _inner: napi.Reference(Animal),
+
+    pub fn init(env: Env, this: napi.This) !ClassWithLifetime {
+        const inner = try Value.from(env, try Animal.init(1, "alie"));
+        try this.value.set("inner", inner);
+        const props = [_]c.napi_property_descriptor{.{ .utf8name = "inner2", .value = inner.raw, .attributes = c.napi_default }};
+        try env.check(c.napi_define_properties(env.raw, this.value.raw, props.len, &props));
+        return .{ ._inner = try napi.Reference(Animal).fromNapi(env, inner.raw, undefined) };
+    }
+
+    pub fn deinit(self: *ClassWithLifetime, env: Env) void {
+        self._inner.deinit(env);
+    }
+
+    pub fn getName(self: *const ClassWithLifetime) []const u8 {
+        return self._inner.ptr._name;
+    }
+};
+
+pub const MyJsNamedClass = struct {
+    _value: []u8,
+
+    pub fn init(value: []const u8) !MyJsNamedClass {
+        return .{ ._value = try napi.allocator.dupe(u8, value) };
+    }
+
+    pub fn deinit(self: *MyJsNamedClass) void {
+        napi.allocator.free(self._value);
+    }
+
+    pub fn getValue(self: *const MyJsNamedClass) []const u8 {
+        return self._value;
+    }
+
+    pub fn multiplyValue(self: *const MyJsNamedClass, alloc: Allocator, times: u32) ![]u8 {
+        const out = try alloc.alloc(u8, self._value.len * times);
+        for (0..times) |i| @memcpy(out[i * self._value.len ..][0..self._value.len], self._value);
+        return out;
+    }
+};
+
+pub const ClassWithFactory = struct {
+    _name: []u8,
+
+    pub const napi_accessors = .{ .name = .{ .get = getName, .set = setNameProp } };
+
+    /// No `init`: `new ClassWithFactory()` must throw, as in napi-rs.
+    pub fn deinit(self: *ClassWithFactory) void {
+        napi.allocator.free(self._name);
+    }
+
+    fn getName(self: *const ClassWithFactory) []const u8 {
+        return self._name;
+    }
+
+    fn setNameProp(self: *ClassWithFactory, name: []const u8) !void {
+        try replace(&self._name, name);
+    }
+
+    pub fn withName(name: []const u8) !ClassWithFactory {
+        return .{ ._name = try napi.allocator.dupe(u8, name) };
+    }
+
+    pub fn setName(self: *ClassWithFactory, name: []const u8) !*ClassWithFactory {
+        try replace(&self._name, name);
+        return self;
+    }
+
+    pub fn with4Name(name: []const u8) napi.Async(ClassWithFactory) {
+        return .spawn(named4, .{name});
+    }
+
+    pub fn with4NameResult(name: []const u8) napi.Async(ClassWithFactory) {
+        return .spawn(named4, .{name});
+    }
+
+    fn named4(name: []const u8) !ClassWithFactory {
+        return .{ ._name = try std.fmt.allocPrint(napi.allocator, "{s}-4", .{name}) };
+    }
+};
+
+pub const Context = struct {
+    _data: []u8,
+    maybe_need: ?bool = null,
+    _buffer: napi.Ref,
+
+    pub const napi_accessors = .{ .buffer = .{ .get = bufferProp } };
+
+    fn make(env: Env, data: []const u8, maybe_need: ?bool, buffer: ?Value) !Context {
+        const buf = buffer orelse try Value.from(env, napi.Bytes{ .data = &.{ 0, 1, 2, 3 } });
+        return .{ ._data = try napi.allocator.dupe(u8, data), .maybe_need = maybe_need, ._buffer = try buf.ref() };
+    }
+
+    pub fn init(env: Env) !Context {
+        return make(env, "not empty", null, null);
+    }
+
+    pub fn withData(env: Env, data: []const u8) !Context {
+        return make(env, data, true, null);
+    }
+
+    pub fn withBuffer(env: Env, buf: napi.Typed(Value, "Uint8Array")) !Context {
+        return make(env, "not empty", null, buf.value);
+    }
+
+    pub fn deinit(self: *Context, env: Env) void {
+        napi.allocator.free(self._data);
+        self._buffer.deinit(env);
+    }
+
+    fn bufferProp(self: *const Context, env: Env) !napi.Typed(Value, "Uint8Array") {
+        return .{ .value = try self._buffer.get(env) };
+    }
+
+    pub fn method(self: *const Context) []const u8 {
+        return self._data;
+    }
+};
+
+pub const ObjectFieldClassInstance = struct {
+    bird: *Bird,
+};
+
+pub fn createObjectWithClassField(env: Env) !Value {
+    const obj = try newObject(env);
+    try obj.set("bird", try Bird.init("Carolyn"));
+    return obj;
+}
+
+pub fn receiveObjectWithClassField(object: ObjectFieldClassInstance) *Bird {
+    return object.bird;
+}
+
+pub const CustomFinalize = struct {
+    width: u32,
+    height: u32,
+    _inner: []u8,
+
+    pub fn init(env: Env, width: u32, height: u32) !CustomFinalize {
+        const inner = try napi.allocator.alloc(u8, width * height * 4);
+        @memset(inner, 0);
+        var adjusted: i64 = 0;
+        try env.check(c.napi_adjust_external_memory(env.raw, @intCast(inner.len), &adjusted));
+        return .{ .width = width, .height = height, ._inner = inner };
+    }
+
+    pub fn deinit(self: *CustomFinalize, env: Env) void {
+        var adjusted: i64 = 0;
+        _ = c.napi_adjust_external_memory(env.raw, -@as(i64, @intCast(self._inner.len)), &adjusted);
+        napi.allocator.free(self._inner);
+    }
+};
+
+pub const JsRepo = struct {
+    _dir: []u8,
+
+    pub fn init(dir: []const u8) !JsRepo {
+        return .{ ._dir = try napi.allocator.dupe(u8, dir) };
+    }
+
+    pub fn deinit(self: *JsRepo) void {
+        napi.allocator.free(self._dir);
+    }
+
+    pub fn remote(_: *const JsRepo, env: Env, this: napi.This) !JsRemote {
+        return .{ ._repo = try napi.Reference(JsRepo).fromNapi(env, this.value.raw, undefined) };
+    }
+};
+
+/// Keeps its repository alive (napi-rs: a `SharedReference`).
+pub const JsRemote = struct {
+    _repo: napi.Reference(JsRepo),
+
+    pub fn init(repo: napi.Reference(JsRepo)) JsRemote {
+        return .{ ._repo = repo };
+    }
+
+    pub fn deinit(self: *JsRemote, env: Env) void {
+        self._repo.deinit(env);
+    }
+
+    pub fn name(_: *const JsRemote) []const u8 {
+        return "origin";
+    }
+};
+
+// --- buffers and typed arrays -------------------------------------------------------------
+
+fn ownedBuffer(text: []const u8) !napi.OwnedBuffer {
+    return .{ .data = try napi.allocator.dupe(u8, text), .allocator = napi.allocator };
+}
+
+pub fn getBuffer() !napi.OwnedBuffer {
+    return ownedBuffer("Hello world");
+}
+
+pub fn appendBuffer(alloc: Allocator, buf: napi.Buffer) !napi.Buffer {
+    return .{ .data = try std.mem.concat(alloc, u8, &.{ buf.data, "!" }) };
+}
+
+pub fn getEmptyBuffer() !napi.OwnedBuffer {
+    return ownedBuffer("");
+}
+
+pub fn getBufferSlice() !napi.OwnedBuffer {
+    return ownedBuffer("Hello world");
+}
+
+pub fn createExternalBufferSlice() !napi.OwnedBuffer {
+    return ownedBuffer("Hello world");
+}
+
+pub fn createBufferSliceFromCopiedData() napi.Buffer {
+    return .{ .data = @constCast("Hello world") };
+}
+
+pub fn asyncBufferToArray(alloc: Allocator, buf: napi.ArrayBuffer) ![]const u32 {
+    return bytesToNumbers(alloc, buf.data);
+}
+
+pub const Reader = struct {
+    _unused: u8 = 0,
+
+    pub fn init() Reader {
+        return .{};
+    }
+
+    pub fn read(_: *const Reader) !napi.OwnedBuffer {
+        return ownedBuffer("Hello world");
+    }
+};
+
+pub fn getMyVec(env: Env) !Value {
+    const array = try Value.from(env, .{ @as(u32, 42), "a string" });
+    return array;
+}
+
+pub fn acceptSlice(fixture: napi.TypedArray(u8)) i128 {
+    return @intCast(fixture.data.len);
+}
+
+fn toArray(comptime T: type) fn (Allocator, napi.TypedArray(T)) anyerror![]const T {
+    return struct {
+        fn f(alloc: Allocator, input: napi.TypedArray(T)) ![]const T {
+            return alloc.dupe(T, input.data);
+        }
+    }.f;
+}
+
+/// Byte slices convert to strings in napi-zig: widen to get numbers.
+fn bytesToArray(comptime T: type) fn (Allocator, napi.TypedArray(T)) anyerror![]const i32 {
+    return struct {
+        fn f(alloc: Allocator, input: napi.TypedArray(T)) ![]const i32 {
+            const out = try alloc.alloc(i32, input.data.len);
+            for (out, input.data) |*o, v| o.* = v;
+            return out;
+        }
+    }.f;
+}
+
+pub const u8ArrayToArray = bytesToArray(u8);
+pub const i8ArrayToArray = bytesToArray(i8);
+pub const u16ArrayToArray = toArray(u16);
+pub const i16ArrayToArray = toArray(i16);
+pub const u32ArrayToArray = toArray(u32);
+pub const i32ArrayToArray = toArray(i32);
+pub const f32ArrayToArray = toArray(f32);
+pub const f64ArrayToArray = toArray(f64);
+pub const i64ArrayToArray = toArray(i64);
+
+pub fn u64ArrayToArray(alloc: Allocator, input: napi.TypedArray(u64)) ![]const napi.BigInt(u64) {
+    const out = try alloc.alloc(napi.BigInt(u64), input.data.len);
+    for (out, input.data) |*o, v| o.* = .{ .value = v };
+    return out;
+}
+
+pub fn acceptUint8ClampedSlice(input: napi.TypedArray(u8)) i128 {
+    return @intCast(input.data.len);
+}
+
+pub fn acceptUint8ClampedSliceAndBufferSlice(a: napi.Buffer, b: napi.TypedArray(u8)) i128 {
+    return @intCast(a.data.len + b.data.len);
+}
+
+pub fn assignUint8ClampedSliceToThis(this: napi.This, input: napi.Typed(Value, "Uint8ClampedArray")) !napi.Typed(Value, "Uint8ClampedArray") {
+    try this.value.set("clamped", input.value);
+    return input;
+}
+
+pub fn acceptArraybuffer(fixture: napi.ArrayBuffer) i128 {
+    return @intCast(fixture.data.len);
+}
+
+pub fn getEmptyTypedArray() napi.TypedArray(u8) {
+    return .{ .data = &.{} };
+}
+
+pub fn derefUint8Array(a: napi.TypedArray(u8), b: napi.TypedArray(u8)) u32 {
+    return @intCast(a.data.len + b.data.len);
+}
+
+pub fn convertU32Array(alloc: Allocator, input: napi.TypedArray(u32)) ![]const u32 {
+    return alloc.dupe(u32, input.data);
+}
+
+pub fn createExternalTypedArray() napi.TypedArray(u32) {
+    return .{ .data = @constCast(&[_]u32{ 1, 2, 3, 4, 5 }) };
+}
+
+pub fn createI32ArrayFromExternal() napi.TypedArray(i32) {
+    return .{ .data = @constCast(&[_]i32{ -1, -2, 30000, -40, 5 }) };
+}
+
+/// napi-zig has no output type for `Uint8ClampedArray`: built by hand.
+fn clampedArray(env: Env, data: []const u8) !napi.Typed(Value, "Uint8ClampedArray") {
+    const buffer = try napi.toJs(env, napi.ArrayBuffer{ .data = @constCast(data) });
+    var result: c.napi_value = null;
+    try env.check(c.napi_create_typedarray(env.raw, .uint8_clamped_array, data.len, buffer, 0, &result));
+    return .{ .value = .{ .env = env, .raw = result } };
+}
+
+pub fn createUint8ClampedArrayFromData(env: Env) !napi.Typed(Value, "Uint8ClampedArray") {
+    return clampedArray(env, "Hello world");
+}
+
+pub fn createUint8ClampedArrayFromExternal(env: Env) !napi.Typed(Value, "Uint8ClampedArray") {
+    return clampedArray(env, "Hello world");
+}
+
+pub fn arrayBufferFromData() napi.ArrayBuffer {
+    return .{ .data = @constCast("Hello world") };
+}
+
+pub fn arrayBufferFromExternal() napi.ArrayBuffer {
+    return .{ .data = @constCast("Hello world from external") };
+}
+
+pub fn uint8ArrayFromData() napi.Bytes {
+    return .{ .data = "Hello world" };
+}
+
+pub fn uint8ArrayFromExternal() napi.Bytes {
+    return .{ .data = "Hello world" };
+}
+
+pub fn arrayBufferFromExternalReadBack() []const u8 {
+    return "Hello world from external";
+}
+
+pub fn uint8ArraySliceFromExternalReadBack() []const u8 {
+    return "Hello world";
+}
+
+pub fn uint8ClampedSliceFromExternalReadBack() []const u8 {
+    return "Hello world";
+}
+
+pub fn mutateTypedArray(input: napi.TypedArray(f32)) void {
+    for (input.data) |*v| v.* *= 2;
+}
+
+pub fn mutateArraybuffer(input: napi.ArrayBuffer) void {
+    for (input.data) |*v| v.* *%= 2;
+}
+
+/// The view's bytes, whatever its element type.
+fn viewBytes(env: Env, view: Value) ![]u8 {
+    var kind: c.napi_typedarray_type = undefined;
+    var len: usize = 0;
+    var data: ?*anyopaque = null;
+    try env.check(c.napi_get_typedarray_info(env.raw, view.raw, &kind, &len, &data, null, null));
+    const size: usize = switch (kind) {
+        .int8_array, .uint8_array, .uint8_clamped_array => 1,
+        .int16_array, .uint16_array, .float16_array => 2,
+        .int32_array, .uint32_array, .float32_array => 4,
+        else => 8,
+    };
+    if (len == 0) return &.{};
+    return @as([*]u8, @ptrCast(data.?))[0 .. len * size];
+}
+
+pub fn acceptUntypedTypedArray(env: Env, input: napi.Typed(Value, "TypedArray")) !i128 {
+    return @intCast((try viewBytes(env, input.value)).len);
+}
+
+pub fn acceptUntypedTypedArrayBytes(env: Env, alloc: Allocator, input: napi.Typed(Value, "TypedArray")) ![]const u32 {
+    return bytesToNumbers(alloc, try viewBytes(env, input.value));
+}
+
+pub fn readFileAsync(path: []const u8) napi.Async(BufferResult) {
+    return .spawn(readFileBuffer, .{path});
+}
+
+pub fn withinAsyncRuntimeIfAvailable() void {}
+
+fn multiplyByTwo(n: u32) u32 {
+    return n * 2;
+}
+
+pub fn asyncMultiTwo(arg: u32) napi.Async(u32) {
+    return .spawn(multiplyByTwo, .{arg});
+}
+
+fn passBytes(bytes: napi.Bytes) napi.Bytes {
+    return bytes;
+}
+
+/// The bytes are copied into the task's arena (`napi.Bytes`), so the
+/// worker thread never touches JS memory; returned as a `Uint8Array`
+/// whose prototype is then switched back to `Buffer`'s.
+pub fn bufferPassThrough(buf: napi.Bytes) napi.Async(BufferResult) {
+    return .spawn(asBuffer, .{buf});
+}
+
+fn asBuffer(bytes: napi.Bytes) BufferResult {
+    return .{ .data = bytes.data };
+}
+
+pub const BufferResult = struct {
+    data: []const u8,
+
+    pub const napi_ts = .{ .literal = "Buffer" };
+
+    pub fn toNapi(self: BufferResult, env: Env) napi.Error!c.napi_value {
+        var result: c.napi_value = null;
+        try env.check(c.napi_create_buffer_copy(env.raw, self.data.len, self.data.ptr, null, &result));
+        return result;
+    }
+};
+
+pub fn arrayBufferPassThrough(buf: napi.Bytes) napi.Async(napi.Bytes) {
+    return .spawn(passBytes, .{buf});
+}
+
+fn sumBytes(bytes: napi.Bytes) u32 {
+    var total: u32 = 0;
+    for (bytes.data) |b| total += b;
+    return total;
+}
+
+pub fn asyncReduceBuffer(buf: napi.Bytes) napi.Async(u32) {
+    return .spawn(sumBytes, .{buf});
+}
+
+pub fn createArraybuffer() napi.ArrayBuffer {
+    return .{ .data = @constCast(&[_]u8{ 1, 2, 3, 4 }) };
+}
+
+fn helloBytes() napi.Bytes {
+    return .{ .data = "Hello world" };
+}
+
+pub fn uInit8ArrayFromString() napi.Async(napi.Bytes) {
+    return .spawn(helloBytes, .{});
+}
+
+// --- errors ------------------------------------------------------------------------------
+
+pub fn throwError(env: Env) !void {
+    return throwCode(env, "InvalidArg", "Manual Error");
+}
+
+pub fn throwErrorWithCause(env: Env) !void {
+    const err = try createError(env, "Manual Error");
+    try err.set("cause", try createError(env, "Inner Error"));
+    return env.throwValue(err.raw);
+}
+
+/// A custom status is an error name in Zig: `err.code` is `'Panic'`.
+pub fn customStatusCode() !void {
+    return error.Panic;
+}
+
+pub const CustomStruct = struct {
+    _unused: u8 = 0,
+
+    pub fn init() !CustomStruct {
+        return error.Panic;
+    }
+
+    pub fn customStatusCodeForFactory() !CustomStruct {
+        return error.Panic;
+    }
+};
+
+fn failAsync() !void {
+    return error.InvalidArg;
+}
+
+/// Rejects with an `Error` whose message is 'Async Error'.
+pub fn throwAsyncError() napi.Async(AsyncErrorResult) {
+    return .spawn(asyncError, .{});
+}
+
+fn asyncError() AsyncErrorResult {
+    return .{};
+}
+
+/// Converting this result throws, which rejects the promise with the
+/// thrown error: how a task picks its own error message.
+pub const AsyncErrorResult = struct {
+    pub const napi_ts = .{ .literal = "void" };
+
+    pub fn toNapi(_: AsyncErrorResult, env: Env) napi.Error!c.napi_value {
+        return throwCode(env, "InvalidArg", "Async Error");
+    }
+};
+
+pub fn throwSyntaxError(env: Env, message: []const u8, code: ?[]const u8) !void {
+    var result: c.napi_value = null;
+    const code_value = if (code) |text| try env.createString(text) else null;
+    try env.check(c.node_api_create_syntax_error(env.raw, code_value, try env.createString(message), &result));
+    return env.throwValue(result);
+}
+
+// --- TypeScript overrides, optional objects -----------------------------------------------
+
+pub fn tsRename(env: Env, alloc: Allocator, a: Value) ![]const []const u8 {
+    return listObjKeys(env, alloc, a);
+}
+
+pub fn overrideIndividualArgOnFunction(alloc: Allocator, not_overridden: []const u8, f: napi.Function(fn () []const u8), not_overridden2: u32) ![]u8 {
+    const u = try f.callAlloc(alloc, .{});
+    return std.fmt.allocPrint(alloc, "oia: {s}-{d}-{s}", .{ not_overridden, not_overridden2, u });
+}
+
+pub fn overrideIndividualArgOnFunctionWithCbArg(alloc: Allocator, callback: napi.Function(fn ([]const u8, ?[]const u8) napi.Value), not_overridden: u32) !napi.Value {
+    return callback.call(.{ try std.fmt.allocPrint(alloc, "World({d})", .{not_overridden}), null });
+}
+
+pub const AllOptionalObject = struct {
+    name: ?[]const u8 = null,
+    age: ?u32 = null,
+};
+
+pub fn receiveAllOptionalObject(obj: ?AllOptionalObject) !void {
+    if (obj) |o| if (o.name != null or o.age != null) return error.UnexpectedField;
+}
+
+pub const ALIAS = .{ .A = 0, .B = 1 };
+
+pub const AliasedStruct = struct {
+    a: u32,
+    b: u32,
+};
+
+pub fn fnReceivedAliased(s: AliasedStruct, e: u32) void {
+    _ = s;
+    _ = e;
+}
+
+pub fn returnFromSharedCrate() struct { value: u32 } {
+    return .{ .value = 42 };
+}
+
+pub fn runScript(env: Env, script: []const u8) !Value {
+    var result: c.napi_value = null;
+    try env.check(c.napi_run_script(env.raw, try env.createString(script), &result));
+    return .{ .env = env, .raw = result };
+}
+
+pub fn getModuleFileName(env: Env, alloc: Allocator) ![]const u8 {
+    var name: ?[*:0]const u8 = null;
+    try env.check(c.node_api_get_module_file_name(env.raw, &name));
+    return alloc.dupe(u8, std.mem.span(name.?));
+}
+
+// --- BufferSlice ---------------------------------------------------------------------------
+
+pub fn bufferSliceFromDataReadBack() []const u8 {
+    return "Hello world";
+}
+
+pub fn bufferSliceFromExternalReadBack() []const u8 {
+    return "Hello world";
+}
+
+pub fn bufferSliceCopyFromReadBack() []const u8 {
+    return "Hello world";
+}
+
+/// Creates a zero-copy buffer, then writes through the native pointer.
+fn mutatedBuffer(env: Env, zero_copy: bool) !Value {
+    const buffer = if (zero_copy)
+        try Value.from(env, try ownedBuffer("Hello world"))
+    else
+        try Value.from(env, napi.Buffer{ .data = @constCast("Hello world") });
+    var data: ?*anyopaque = null;
+    var len: usize = 0;
+    try env.check(c.napi_get_buffer_info(env.raw, buffer.raw, &data, &len));
+    if (zero_copy) @as([*]u8, @ptrCast(data.?))[0] = 'h' else {
+        // napi-rs's copy_from writes to its own copy before handing it
+        // over; here the copy is JS's, so the write goes there.
+        @as([*]u8, @ptrCast(data.?))[0] = 'h';
+    }
+    return buffer;
+}
+
+pub fn bufferSliceFromDataMutated(env: Env) !napi.Typed(Value, "Buffer") {
+    return .{ .value = try mutatedBuffer(env, true) };
+}
+
+pub fn bufferSliceFromExternalMutated(env: Env) !napi.Typed(Value, "Buffer") {
+    return .{ .value = try mutatedBuffer(env, true) };
+}
+
+pub fn bufferSliceCopyFromMutated(env: Env) !napi.Typed(Value, "Buffer") {
+    return .{ .value = try mutatedBuffer(env, false) };
+}
+
+// --- Either: untagged unions, by hand with napi.Value ----------------------------------------
+// napi-zig has no untagged union type: a parameter that accepts one of
+// several JS types is a `napi.Value` (typed for TypeScript with
+// `napi.Typed`) that the function dispatches on itself.
+
+fn stringLength(env: Env, value: Value) !u32 {
+    var len: usize = 0;
+    try env.check(c.napi_get_value_string_utf8(env.raw, value.raw, null, 0, &len));
+    return @intCast(len);
+}
+
+fn stringOrNumber(env: Env, input: Value) !u32 {
+    return switch (try input.typeOf()) {
+        .string => stringLength(env, input),
+        else => input.as(u32, undefined),
+    };
+}
+
+fn stringNumberOrBool(env: Env, input: Value) !u32 {
+    return switch (try input.typeOf()) {
+        .boolean => @intFromBool(try input.as(bool, undefined)),
+        else => stringOrNumber(env, input),
+    };
+}
+
+pub fn eitherStringOrNumber(env: Env, input: napi.Typed(Value, "string | number")) !u32 {
+    return stringOrNumber(env, input.value);
+}
+
+pub fn returnEither(env: Env, alloc: Allocator, input: u32) !napi.Typed(Value, "string | number") {
+    if (input > 10) return .{ .value = try Value.from(env, try std.fmt.allocPrint(alloc, "{d}", .{input})) };
+    return .{ .value = try Value.from(env, input) };
+}
+
+pub fn either3(env: Env, input: napi.Typed(Value, "string | number | boolean")) !u32 {
+    return stringNumberOrBool(env, input.value);
+}
+
+pub fn either4(env: Env, input: napi.Typed(Value, "string | number | boolean | { v: string | number }")) !u32 {
+    return switch (try input.value.typeOf()) {
+        .object => stringOrNumber(env, try input.value.get("v")),
+        else => stringNumberOrBool(env, input.value),
+    };
+}
+
+pub const JsClassForEither = struct {
+    _unused: u8 = 0,
+
+    pub fn init() JsClassForEither {
+        return .{};
+    }
+};
+
+pub const AnotherClassForEither = struct {
+    _unused: u8 = 0,
+
+    pub fn init() AnotherClassForEither {
+        return .{};
+    }
+};
+
+fn isInstance(comptime T: type, env: Env, value: Value) bool {
+    _ = napi.Class(T).unwrap(env, value.raw) catch {
+        _ = env.takeException();
+        return false;
+    };
+    return true;
+}
+
+pub fn receiveClassOrNumber(env: Env, either: napi.Typed(Value, "number | JsClassForEither")) !u32 {
+    if (isInstance(JsClassForEither, env, either.value)) return 100;
+    return (try either.value.as(u32, undefined)) + 1;
+}
+
+pub fn receiveMutClassOrNumber(env: Env, either: napi.Typed(Value, "number | JsClassForEither")) !u32 {
+    if (isInstance(JsClassForEither, env, either.value)) return 100;
+    return (try either.value.as(u32, undefined)) + 1;
+}
+
+pub fn receiveDifferentClass(env: Env, either: napi.Typed(Value, "JsClassForEither | AnotherClassForEither")) !u32 {
+    if (isInstance(JsClassForEither, env, either.value)) return 42;
+    _ = try napi.Class(AnotherClassForEither).unwrap(env, either.value.raw);
+    return 100;
+}
+
+pub fn returnEitherClass(env: Env, input: i32) !napi.Typed(Value, "number | JsClassForEither") {
+    if (input > 0) return .{ .value = try Value.from(env, @as(u32, @intCast(input))) };
+    return .{ .value = try Value.from(env, JsClassForEither{}) };
+}
+
+pub fn eitherFromOption() ?JsClassForEither {
+    return .{};
+}
+
+pub fn eitherFromObjects(input: Value) ![]const u8 {
+    if (try input.has("foo")) return "A";
+    if (try input.has("bar")) return "B";
+    return "C";
+}
+
+pub fn eitherF64OrU32(input: f64) f64 {
+    return input;
+}
+
+/// `number | Promise<number>`: napi.Promise adopts plain values too.
+fn greaterThan10(n: u32) bool {
+    return n > 10;
+}
+
+pub fn promiseInEither(env: Env, input: napi.Typed(Value, "number | Promise<number>")) !napi.Promise(bool) {
+    const t = try input.value.typeOf();
+    if (t != .number and t != .object) return env.throw(.type_error, "expected a number or a Promise", .{});
+    return thenGreaterThan10(env, input.value);
+}
+
+fn thenGreaterThan10(env: Env, value: Value) !napi.Promise(bool) {
+    const deferred = try napi.Deferred(bool).init(env);
+    const promise = try napi.Promise(u32).fromNapi(env, value.raw, undefined);
+    try promise.then(deferred, Compare.resolved, Compare.rejected);
+    return deferred.promise();
+}
+
+const Compare = struct {
+    fn resolved(deferred: napi.Deferred(bool), env: Env, n: u32) !void {
+        try deferred.resolve(env, greaterThan10(n));
+    }
+
+    fn rejected(deferred: napi.Deferred(bool), env: Env, reason: Value) !void {
+        try deferred.rejectValue(env, reason);
+    }
+};
+
+pub fn eitherPromiseInEitherA(env: Env, input: napi.Typed(Value, "Promise<number> | number | string")) !napi.Promise(bool) {
+    if (try input.value.typeOf() == .string) {
+        const deferred = try napi.Deferred(bool).init(env);
+        try deferred.resolve(env, (try stringLength(env, input.value)) > 10);
+        return deferred.promise();
+    }
+    return thenGreaterThan10(env, input.value);
+}
+
+pub fn asyncPlus100(env: Env, p: napi.Promise(u32)) !napi.Promise(u32) {
+    const deferred = try napi.Deferred(u32).init(env);
+    try p.then(deferred, Plus100.resolved, Plus100.rejected);
+    return deferred.promise();
+}
+
+const Plus100 = struct {
+    fn resolved(deferred: napi.Deferred(u32), env: Env, n: u32) !void {
+        try deferred.resolve(env, n + 100);
+    }
+
+    fn rejected(deferred: napi.Deferred(u32), env: Env, reason: Value) !void {
+        try deferred.rejectValue(env, reason);
+    }
+};
+
+// --- async tasks -------------------------------------------------------------------------------
+
+fn addInts(a: u32, b: u32) u32 {
+    return a + b;
+}
+
+pub fn withoutAbortController(a: u32, b: u32) napi.Async(u32) {
+    return .spawn(addInts, .{ a, b });
+}
+
+pub fn withAbortController(a: u32, b: u32, signal: napi.AbortSignal) napi.Async(u32) {
+    return napi.Async(u32).spawn(addInts, .{ a, b }).cancelOn(signal);
+}
+
+fn nothing() ?u32 {
+    return null;
+}
+
+pub fn asyncTaskOptionalReturn() napi.Async(?u32) {
+    return .spawn(nothing, .{});
+}
+
+pub fn asyncTaskReadFile(path: []const u8) napi.Async(BufferResult) {
+    return .spawn(readFileBuffer, .{path});
+}
+
+fn readFileBuffer(alloc: Allocator, path: []const u8) !BufferResult {
+    return .{ .data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited) };
+}
+
+fn rangeArray(alloc: Allocator, n: u32) ![]const u32 {
+    const out = try alloc.alloc(u32, n);
+    for (out, 0..) |*o, i| o.* = @intCast(i);
+    return out;
+}
+
+pub fn asyncResolveArray(inner: u32) napi.Async([]const u32) {
+    return .spawn(rangeArray, .{inner});
+}
+
+fn bytesFromNumbers(alloc: Allocator, data: []const u8) !napi.ArrayBuffer {
+    return .{ .data = try alloc.dupe(u8, data) };
+}
+
+/// A `number[]` of bytes (a `[]const u8` parameter would be a string).
+pub fn asyncTaskArraybuffer(alloc: Allocator, numbers: []const Byte) !napi.Async(napi.ArrayBuffer) {
+    const data = try alloc.alloc(u8, numbers.len);
+    for (data, numbers) |*d, n| d.* = n.byte;
+    return .spawn(bytesFromNumbers, .{data});
+}
+
+/// A byte read from a JS number.
+pub const Byte = struct {
+    byte: u8,
+
+    pub const napi_ts = .{ .literal = "number" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) napi.Error!Byte {
+        return .{ .byte = try napi.fromJs(u8, env, raw, arena) };
+    }
+};
+
+/// The object is flagged as the task settles, on the JS thread.
+pub fn asyncTaskFinally(inner: Value) !napi.Async(FlagOnSettle) {
+    return .spawn(passFlag, .{FlagOnSettle{ .ref = try inner.ref() }});
+}
+
+fn passFlag(flag: FlagOnSettle) FlagOnSettle {
+    return flag;
+}
+
+pub const FlagOnSettle = struct {
+    ref: napi.Ref,
+
+    pub const napi_ts = .{ .literal = "void" };
+
+    pub fn toNapi(self: FlagOnSettle, env: Env) napi.Error!c.napi_value {
+        defer self.ref.deinit(env);
+        const obj = try self.ref.get(env);
+        try obj.set("resolve", true);
+        try obj.set("finally", true);
+        return env.getUndefined();
+    }
+};
+
+// --- BigInt ------------------------------------------------------------------------------------
+
+pub fn bigintAdd(a: i128, b: i128) i128 {
+    return a + b;
+}
+
+pub fn createBigInt() i128 {
+    return -3689348814741910323300;
+}
+
+pub fn createBigIntI64() napi.BigInt(i64) {
+    return .{ .value = 100 };
+}
+
+pub fn bigintGetU64AsString(alloc: Allocator, bi: napi.BigInt(u64)) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{d}", .{bi.value});
+}
+
+pub fn bigintFromI64() napi.BigInt(i64) {
+    return .{ .value = 100 };
+}
+
+pub fn bigintFromI128() i128 {
+    return -100;
+}
+
+// --- dates -------------------------------------------------------------------------------------
+
+pub fn dateToNumber(d: napi.Date) f64 {
+    return d.ms;
+}
+
+pub fn chronoUtcDateToMillis(d: napi.Date) f64 {
+    return d.ms;
+}
+
+pub fn chronoLocalDateToMillis(d: napi.Date) f64 {
+    return d.ms;
+}
+
+pub fn chronoDateWithTimezoneToMillis(d: napi.Date) f64 {
+    return d.ms;
+}
+
+pub fn chronoDateAdd1Minute(d: napi.Date) napi.Date {
+    return .{ .ms = d.ms + 60 * 1000 };
+}
+
+pub fn chronoDateFixtureReturn1() napi.Date {
+    // 2024-02-07T18:28:18-0800
+    return .{ .ms = 1707359298000 };
+}
+
+pub fn chronoDateFixtureReturn2() napi.Date {
+    // 2024-02-07T18:28:18+0530
+    return .{ .ms = 1707310698000 };
+}
+
+pub fn chronoNativeDateTime(d: napi.Date) f64 {
+    return d.ms;
+}
+
+pub fn chronoNativeDateTimeReturn() napi.Date {
+    // 2016-12-23T15:25:59.325Z
+    return .{ .ms = 1482506759325 };
+}
+
+// --- misc classes and objects ------------------------------------------------------------------
+
+pub const Rule = struct {
+    name: []const u8,
+    handler: napi.Function(fn (u32) u32),
+};
+
+pub fn callRuleHandler(rule: Rule, arg: u32) !u32 {
+    return rule.handler.call(.{arg});
+}
+
+pub const Meta = struct { merge: bool };
+
+/// `[string, number, Meta?]`; a missing third element is `undefined`.
+pub fn mergeTupleArray(env: Env, alloc: Allocator, t1: Value, t2: Value) !Value {
+    const meta2 = try t2.at(2);
+    const merge = if (try meta2.typeOf() == .object) try (try meta2.get("merge")).as(bool, alloc) else false;
+    if (!merge) {
+        const out = try Value.from(env, .{ try (try t1.at(0)).as([]const u8, alloc), try (try t1.at(1)).as(u32, alloc) });
+        try out.setAt(2, {});
+        return out;
+    }
+    const first = try std.mem.concat(alloc, u8, &.{ try (try t1.at(0)).as([]const u8, alloc), try (try t2.at(0)).as([]const u8, alloc) });
+    const second = (try (try t1.at(1)).as(u32, alloc)) + (try (try t2.at(1)).as(u32, alloc));
+    const out = try Value.from(env, .{ first, second });
+    try out.setAt(2, meta2);
+    return out;
+}
+
+pub const ClassInArray = struct {
+    value: u32,
+
+    pub fn init(value: u32) ClassInArray {
+        return .{ .value = value };
+    }
+};
+
+pub fn getClassFromArray(env: Env, arr: Value) !?u32 {
+    const first = try arr.at(0);
+    if ((try first.typeOf()) != .object) return null;
+    return (try napi.Class(ClassInArray).unwrap(env, first.raw)).value;
+}
+
+// --- thread-safe functions -------------------------------------------------------------------
+// napi-rs's default ("callee handled") convention passes an error or `null`
+// first; here that is a `?u32` that is always null.
+
+const ErrFirstU32 = napi.ThreadsafeFunction(fn (?u32, u32) void);
+
+fn callOnce(comptime Tsfn: type, tsfn: Tsfn, args: Tsfn.Args) void {
+    defer tsfn.release();
+    tsfn.call(args) catch {};
+}
+
+fn callOnceBlocking(comptime Tsfn: type, tsfn: Tsfn, args: Tsfn.Args) void {
+    defer tsfn.release();
+    tsfn.callBlocking(args) catch {};
+}
+
+pub fn callThreadsafeFunction(tsfn: ErrFirstU32) !void {
+    defer tsfn.release();
+    for (0..100) |n| {
+        try tsfn.acquire();
+        napi.spawnDetached(callOnce, .{ ErrFirstU32, tsfn, .{ null, @as(u32, @intCast(n)) } }) catch |err| {
+            tsfn.release();
+            return err;
+        };
+    }
+}
+
+pub fn threadsafeFunctionFatalMode(cb: napi.ThreadsafeFunction(fn (bool) void)) !void {
+    try napi.spawnDetached(callOnceBlocking, .{ @TypeOf(cb), cb, .{true} });
+}
+
+pub fn acceptThreadsafeFunction(func: ErrFirstU32) !void {
+    try napi.spawnDetached(callOnce, .{ ErrFirstU32, func, .{ null, 1 } });
+}
+
+pub fn acceptThreadsafeFunctionFatal(func: napi.ThreadsafeFunction(fn (u32) void)) !void {
+    try napi.spawnDetached(callOnce, .{ @TypeOf(func), func, .{1} });
+}
+
+const TupleArgs = napi.ThreadsafeFunction(fn (?u32, u32, bool, []const u8) void);
+
+pub fn acceptThreadsafeFunctionTupleArgs(func: TupleArgs) !void {
+    try napi.spawnDetached(callOnce, .{ TupleArgs, func, .{ null, 1, false, "NAPI-RS" } });
+}
+
+pub const ObjectOnlyFromJs = struct {
+    count: u32,
+    callback: ErrFirstU32,
+};
+
+pub fn receiveObjectOnlyFromJs(obj: napi.Typed(ObjectOnlyFromJs, "{ count: number, callback: (err: Error | null, count: number) => void }")) !void {
+    try napi.spawnDetached(callOnce, .{ ErrFirstU32, obj.value.callback, .{ null, obj.value.count } });
+}
+
+const Multiply = napi.ThreadsafeFunction(fn (u32, u32) void);
+
+/// Three calls from other threads, as napi-rs makes through three
+/// thread-safe functions built from the same callback.
+pub fn buildThreadsafeFunctionFromFunction(callback: Multiply) !void {
+    defer callback.release();
+    for (0..3) |_| {
+        try callback.acquire();
+        napi.spawnDetached(callOnce, .{ Multiply, callback, .{ 1, 2 } }) catch |err| {
+            callback.release();
+            return err;
+        };
+    }
+}
+
+pub fn buildThreadsafeFunctionFromFunctionCalleeHandle(callback: napi.ThreadsafeFunction(fn () void)) !void {
+    try napi.spawnDetached(callOnce, .{ @TypeOf(callback), callback, .{} });
+}
+
+fn spawnInner(tsfn: ErrFirstU32) void {
+    napi.spawnDetached(callOnce, .{ ErrFirstU32, tsfn, .{ null, 42 } }) catch tsfn.release();
+}
+
+pub fn spawnThreadInThread(tsfn: ErrFirstU32) !void {
+    try napi.spawnDetached(spawnInner, .{tsfn});
+}
+
+const FooBar = struct { foo: []const u8 };
+
+pub fn callbackInSpawn(env: Env, callback: napi.ThreadsafeFunction(fn (FooBar) void)) !void {
+    try napi.spawnOnPool(env, callOnce, .{ @TypeOf(callback), callback, .{FooBar{ .foo = "bar" }} });
+}
+
+// --- handle scopes -------------------------------------------------------------------------
+
+/// The length of each string, 1 for objects, 0 otherwise; each element is
+/// looked at inside a handle scope of its own.
+pub fn shorterScope(env: Env, alloc: Allocator, arr: Value) ![]const u32 {
+    const out = try alloc.alloc(u32, try arr.len());
+    for (out, 0..) |*slot, i| {
+        var scope: c.napi_handle_scope = null;
+        try env.check(c.napi_open_handle_scope(env.raw, &scope));
+        defer _ = c.napi_close_handle_scope(env.raw, scope);
+        const value = try arr.at(@intCast(i));
+        slot.* = switch (try value.typeOf()) {
+            .string => try stringLength(env, value),
+            .object => 1,
+            else => 0,
+        };
+    }
+    return out;
+}
+
+/// Calls `create_string` until it returns null and keeps the longest
+/// string, escaping it from each iteration's scope.
+pub fn shorterEscapableScope(env: Env, create_string: napi.Function(fn () napi.Value)) !Value {
+    var longest = try env.createString("");
+    var longest_len: u32 = 0;
+    while (true) {
+        var scope: c.napi_escapable_handle_scope = null;
+        try env.check(c.napi_open_escapable_handle_scope(env.raw, &scope));
+        defer _ = c.napi_close_escapable_handle_scope(env.raw, scope);
+        const elem = try create_string.call(.{});
+        if (elem.isNullish()) break;
+        const len = try stringLength(env, elem);
+        if (len > longest_len) {
+            longest_len = len;
+            try env.check(c.napi_escape_handle(env.raw, scope, elem.raw, &longest));
+        }
+    }
+    return .{ .env = env, .raw = longest };
+}
+
+// --- more classes ----------------------------------------------------------------------------
+
+pub const ComplexClass = struct {
+    _value: []u8,
+    number: i32,
+
+    pub const napi_accessors = .{ .value = .{ .get = getValue } };
+
+    /// `value` is a string or another `ComplexClass` (cloned).
+    pub fn init(env: Env, value: napi.Typed(Value, "string | ComplexClass"), number: i32) !ComplexClass {
+        var arena: std.heap.ArenaAllocator = .init(napi.allocator);
+        defer arena.deinit();
+        const text = if (try value.value.typeOf() == .string)
+            try napi.allocator.dupe(u8, try value.value.as([]const u8, arena.allocator()))
+        else
+            try std.fmt.allocPrint(napi.allocator, "cloned:{s}", .{(try napi.Class(ComplexClass).unwrap(env, value.value.raw))._value});
+        return .{ ._value = text, .number = number };
+    }
+
+    pub fn deinit(self: *ComplexClass) void {
+        napi.allocator.free(self._value);
+    }
+
+    fn getValue(self: *const ComplexClass) []const u8 {
+        return self._value;
+    }
+
+    pub fn methodOne(self: *const ComplexClass, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "method_one: {s}", .{self._value});
+    }
+
+    pub fn methodTwo(self: *const ComplexClass) i32 {
+        return self.number * 2;
+    }
+
+    pub fn methodThree(self: *const ComplexClass, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "method_three: {s} - {d}", .{ self._value, self.number });
+    }
+
+    pub fn methodFour(self: *const ComplexClass) bool {
+        return self.number > 0;
+    }
+
+    pub fn methodFive(self: *const ComplexClass, alloc: Allocator) ![]u8 {
+        return std.ascii.allocUpperString(alloc, self._value);
+    }
+};
+
+pub const Thing = struct {
+    _unused: u8 = 0,
+
+    pub fn init() Thing {
+        return .{};
+    }
+};
+
+pub const ThingList = struct {
+    _unused: u8 = 0,
+
+    pub const napi_accessors = .{ .thing = .{ .get = getThing } };
+
+    pub fn init() ThingList {
+        return .{};
+    }
+
+    fn getThing(_: *const ThingList) Thing {
+        return .{};
+    }
+};
+
+pub fn arrayParams(arr: []const napi.Value) u32 {
+    return @intCast(arr.len);
+}
+
+comptime {
+    napi.module(@This());
+}

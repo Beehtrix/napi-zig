@@ -53,6 +53,7 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi, plus the suites of `basic`, `class`, `buffer` (built for `wasm32-wasi`) and `async` (built for threaded wasm) through the wasm loaders |
 | `zig build test-browser` | both wasm examples - by hand, and through the browser entries the CLI generates for their packages - in every headless browser Playwright has (Chromium, Firefox, WebKit; `NAPI_ZIG_BROWSERS=firefox` picks); needs `npm install --no-save playwright && npx playwright install chromium firefox webkit` |
 | `zig build test-bun`, `zig build test-deno` | the example suites (native with both host bindings, and wasm) under Bun or Deno; needs the runtime on PATH or `npm install --no-save bun deno`, skipped otherwise |
+| `zig build test-napi-rs-compat` | napi-rs's example test suites against `examples/napi-rs-compat` (Node.js >= 22.6, skipped before); see its README for the results and how to update `harness/manifest.mjs` |
 | `zig build test-electron` | `examples/electron`, built with each host binding, inside a real Electron; needs `npm install --no-save electron`, and a display on Linux (`xvfb-run -a zig build test-electron`); skipped without Electron unless `NAPI_ZIG_REQUIRE_RUNTIME` is set |
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
 | `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |

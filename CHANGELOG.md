@@ -22,6 +22,9 @@ what the version number covers.
   `node_api_create_syntax_error` / `node_api_throw_syntax_error`,
   `node_api_get_module_file_name`, `node_api_symbol_for`,
   `node_api_create_property_key_*`, `node_api_create_buffer_from_arraybuffer`.
+- `examples/napi-rs-compat` and `zig build test-napi-rs-compat`: napi-rs's
+  example test suites (copied, MIT) run against a napi-zig implementation
+  of the same JS API, with the results and the gaps found in its README.
 
 ### Fixed
 

@@ -1,0 +1,166 @@
+# napi-rs compatibility suite
+
+How much of [napi-rs](https://github.com/napi-rs/napi-rs)'s own test suite
+can napi-zig pass? napi-rs tests its bindings through an example addon
+(`examples/napi` in napi-rs) and 53 ava spec files (plus fixtures) that call it; 23 of them are copied here. This
+directory holds:
+
+- `__tests__/`: napi-rs's test files, copied unchanged apart from a header
+  comment (source path and commit `dae6320222b0713312a8ad410554eae5ccad81f8`;
+  MIT license in [`__tests__/NOTICE.md`](__tests__/NOTICE.md));
+- `src/lib.zig`: napi-zig's own implementation of the same JS API (same
+  export names, same behaviour), written as an ordinary napi-zig addon. No
+  Rust code is copied; only names and observable behaviour follow napi-rs;
+- `index.cjs`: what the test files import (`../index.cjs`): loads the addon
+  and names every export of napi-rs's example, so that the files link even
+  where this addon lacks a function (those tests fail, as recorded);
+- `harness/`: the runner and the shims that let the files run unchanged and
+  offline (below);
+- `harness/manifest.mjs`: the expected outcome of every test that does not
+  pass, with the reason.
+
+```sh
+zig build test-napi-rs-compat          # from the repository root (Node.js >= 22.6)
+cd examples/napi-rs-compat && zig build && node harness/run.mjs zig-out/napi-rs-compat.node
+node harness/run.mjs --markdown --only=values.spec.ts <addon>   # the table below, one file
+```
+
+## Results
+
+Each test is one of: **pass**; **gap** - napi-zig cannot express what it
+tests yet (listed below; a gap in `values.spec.ts` runs and must fail, the
+other files' gaps are not run); **N/A** - it tests something specific to
+Rust or napi-rs (serde, tokio, Rust lifetimes and borrow tracking, napi-rs's
+error texts, its generated `.d.ts`, napi-rs-internal regression fixtures),
+skipped with the reason; **not ported** - the napi-zig side is not written
+yet (not run); **skipped upstream** - `test.skip` / `skipIf` in napi-rs.
+The runner fails if a test expected to pass fails, or if a test marked as a
+gap or not ported passes (so the manifest stays honest).
+
+| Spec file | Pass | Gap | N/A | Not ported | Skipped upstream |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `values.spec.ts` | 126 | 45 | 41 | 6 | 1 |
+| `async-arg-refs.spec.ts` | 0 | 0 | 6 | 0 | 0 |
+| `async-exit.spec.ts` | 0 | 0 | 0 | 1 | 0 |
+| `async-generator-gc.spec.ts` | 0 | 0 | 0 | 0 | 3 |
+| `async-task-settle.spec.ts` | 0 | 0 | 0 | 31 | 0 |
+| `constructor-typedef.spec.ts` | 0 | 0 | 3 | 0 | 0 |
+| `copy-from.spec.ts` | 0 | 0 | 15 | 0 | 0 |
+| `deferred-abandon-release.spec.ts` | 0 | 0 | 10 | 0 | 0 |
+| `deferred-drop.spec.ts` | 0 | 0 | 27 | 0 | 0 |
+| `define-class-closure.spec.ts` | 0 | 4 | 0 | 0 | 0 |
+| `error-msg.spec.ts` | 0 | 0 | 1 | 0 | 0 |
+| `external.spec.ts` | 0 | 11 | 0 | 0 | 0 |
+| `generator.spec.ts` | 0 | 0 | 0 | 24 | 0 |
+| `hidden-property.spec.ts` | 0 | 0 | 0 | 3 | 0 |
+| `multi-env.spec.ts` | 0 | 0 | 0 | 4 | 0 |
+| `object-attr.spec.ts` | 0 | 2 | 0 | 0 | 0 |
+| `property-names.spec.ts` | 0 | 0 | 4 | 0 | 0 |
+| `strict.spec.ts` | 0 | 0 | 0 | 18 | 0 |
+| `symbol-for.spec.mjs` | 0 | 13 | 0 | 0 | 0 |
+| `type-tag.spec.ts` | 0 | 0 | 0 | 6 | 0 |
+| `typed-array-input-gc.spec.ts` | 0 | 0 | 0 | 2 | 0 |
+| `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
+| `well-known-symbol.spec.ts` | 0 | 11 | 0 | 0 | 0 |
+| **Total** | **126** | **86** | **115** | **95** | **4** |
+
+`values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
+sets, enums, objects, classes, callbacks, promises, async tasks, abort
+signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
+handle scopes, ...): of its 177 tests that are not specific to Rust or
+napi-rs, 126 pass, 45 hit a gap and 6 are not ported yet.
+
+Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
+own WebAssembly loader and packaging), issue reproductions of napi-rs
+internals, `worker-thread`, `disposable`, `reflect-preload`, `unload`, the
+custom GC and teardown files - and `memory-testing/` (leak checks of the
+same fixtures, through napi-rs's serde and tokio examples). The `*.js`
+fixtures that copied files load are copied with them.
+
+### How the addon maps napi-rs features
+
+Mostly one to one: functions, classes (`init` = constructor, static
+functions = factories, `napi_accessors` = getters/setters), `napi.Async`
+for `AsyncTask` / `async fn`, `napi.Promise` + `napi.Deferred` for
+`PromiseRaw`, `napi.ThreadsafeFunction` for `ThreadsafeFunction`,
+`napi.AbortSignal`, `napi.TypedArray`/`Buffer`/`ArrayBuffer`/`Bytes`,
+`napi.ExternalString` for napi-rs's external Latin-1 / UTF-16 strings,
+`napi.Record` for `HashMap`, `napi.Date`, `i128` / `napi.BigInt` for
+`BigInt`. Where napi-zig has no declarative equivalent the addon does it by
+hand with `napi.Value` and `napi.c` - that is noted in the source:
+
+- **Either / untagged unions**: a `napi.Value` (typed with `napi.Typed`) the
+  function dispatches on;
+- **numeric enums** (`Kind.Dog === 0`): exported as constant objects
+  (napi-zig's enums are string unions);
+- **`Set`**, **`Uint8ClampedArray` results**, **objects without `null`
+  fields**: built through the global constructors / `napi.c`;
+- **napi-rs's err-first callbacks**: a `ThreadsafeFunction(fn (?u32, u32) void)`
+  called with `null` first;
+- **settle-time callbacks** (`AsyncTask::finally`, a callback run when a
+  task resolves): the task's result type has a `toNapi` hook, which runs on
+  the JS thread when the task settles;
+- **a Rust `panic!` caught by napi-rs**: an error return (a Zig panic is not
+  recoverable).
+
+## Gaps, by value
+
+Roadmap candidates, most valuable first (count = copied tests that hit it):
+
+1. **Awaitable / value-returning thread-safe function calls** (11): napi-rs's
+   `call_async`, `call_with_return_value`: get the JS callback's return value
+   or exception back on the calling thread (or as a future), plus passing a
+   JS `Error` (err-first "callee handled" mode) and JS values through a
+   `ThreadsafeFunction` (4 more).
+2. **Consuming a JS `ReadableStream` from Zig** (18): napi-zig produces web
+   streams (`napi.AsyncIterator`, `Sink`, `Duplex`) but cannot read one
+   handed in from JS.
+3. **Symbol-keyed class members** (24 in `well-known-symbol`, `symbol-for`):
+   methods and accessors keyed by `Symbol.toStringTag`, `Symbol.toPrimitive`,
+   `Symbol.dispose`, `Symbol.for(...)`.
+4. **`napi.External(T)`** (13): a typed `napi_create_external` payload.
+5. **Per-member property attributes** (2): non-writable / non-enumerable /
+   non-configurable fields, methods and static members.
+6. **Namespaces** (2): a pub struct of declarations exported as a nested
+   object (`xxh3.xxh3_64`), and a module-init hook to add values (`module
+   exports`, 1).
+7. **Run-time classes and accessors from closures** (6): napi-rs
+   `Env::define_class`, getters/setters defined in a constructor.
+8. **Flattened tagged unions with a custom tag name** (2): `{ type2:
+   'Birthday', name, age }` instead of `{ type, value }`.
+9. **Factory-only classes** (1): a class JS cannot `new` (napi-zig builds a
+   field-only struct from an object instead).
+10. **Async errors with the caller's stack** (1) and **rejecting a task
+    with a JS value captured on the JS thread** (1).
+
+Fixed in napi-zig along the way (with tests in the regular suites):
+
+- strings over ~250 bytes whose 256th byte fell inside a multi-byte
+  character were silently **truncated** (`[]const u8` arguments); found by
+  the `string` test;
+- `napi.createFunction(env, name, func)`: a JS function made at run time
+  from a Zig function, converted like an export (`createFunction`);
+- `napi.c` lacked 30 Node-API functions (`napi_run_script`,
+  `napi_get_value_string_latin1` / `_utf16`, escapable handle scopes,
+  `node_api_create_syntax_error`, `node_api_get_module_file_name`,
+  `napi_get_all_property_names`, `napi_add_finalizer`, data views, ...).
+
+## The harness
+
+- `harness/register.mjs` (`node --import`) maps the test-only dependencies
+  to local stand-ins: `ava` -> `harness/ava.mjs`, `sinon` (`spy`) and `rxjs`
+  (`Subject`, `take`) to tiny shims, `core-js/*` to an empty module (Node.js
+  has the polyfills). `__tests__/test.framework.js` is napi-rs's own file:
+  it imports `ava` and so gets the shim.
+- `harness/ava.mjs` implements the part of ava's API the files use on top
+  of `node:test` and `node:assert` (`test`, `.serial`, `.skip`, `.skipIf`,
+  `.failing`, hooks; `is`, `deepEqual`, `like`, `throws`, `throwsAsync`
+  with ava's expectations, `notThrows*`, `true`/`false`/`truthy`/`falsy`,
+  `regex`, `plan`, `teardown`, observables returned from a test). Tests of
+  a file run one after another (ava runs them concurrently). `t.snapshot`
+  is not compared (napi-rs's `.snap` files are not copied); only two
+  snapshot assertions exist, both in tests that are N/A.
+- TypeScript runs through Node.js's built-in type stripping (all copied
+  files strip cleanly).
+- `harness/run.mjs` runs each file in its own process (`--expose-gc`),
+  collects the outcome of every test and prints the table.

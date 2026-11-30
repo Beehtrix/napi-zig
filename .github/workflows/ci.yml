@@ -47,6 +47,11 @@ jobs:
       - name: CLI tests
         run: npm test
         working-directory: cli
+      # napi-rs's test suites against examples/napi-rs-compat (TypeScript
+      # through Node.js's type stripping, so Node.js 22 only).
+      - name: napi-rs compatibility suite
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 22
+        run: zig build test-napi-rs-compat --summary all
 
   # The Electron example inside a real Electron: main process, a renderer
   # with Node integration and a utility process each load the addon, with

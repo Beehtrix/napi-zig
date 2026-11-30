@@ -1,0 +1,12 @@
+{
+  "name": "@examples/napi",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "napi-rs example test suites run against a napi-zig implementation of the same JS API (named like the napi-rs example package: its tests read this name)",
+  "main": "index.cjs",
+  "scripts": {
+    "build": "zig build",
+    "test": "node harness/run.mjs zig-out/napi-rs-compat.node"
+  }
+}
