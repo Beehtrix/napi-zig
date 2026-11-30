@@ -2,7 +2,7 @@
 //
 //     electron app/main.cjs <path/to/electron.node>
 //
-// Loads the addon (built with dynamic host binding) in the three kinds of
+// Loads the addon (built with any host binding) in the three kinds of
 // Electron process that can run native code - main, a renderer with Node
 // integration, and a utility process - and prints one JSON line with what
 // each of them saw. Exit code 0 only if all three could call into it.
@@ -15,7 +15,7 @@ const addonPath = path.resolve(process.argv[process.argv.length - 1])
 
 function probe(addon) {
   return {
-    bindingMode: addon.bindingMode(),
+    binding: addon.binding(),
     hostSource: addon.hostSource(),
     sum: addon.add(40, 2),
     node: addon.hostInfo().major,

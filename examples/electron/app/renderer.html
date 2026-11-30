@@ -7,7 +7,7 @@
   try {
     const addon = require(new URLSearchParams(location.search).get('addon'))
     ipcRenderer.send('probe-result', {
-      bindingMode: addon.bindingMode(),
+      binding: addon.binding(),
       hostSource: addon.hostSource(),
       sum: addon.add(40, 2),
       node: addon.hostInfo().major,

@@ -4,7 +4,7 @@
 try {
   const addon = require(process.argv[process.argv.length - 1])
   process.parentPort.postMessage({
-    bindingMode: addon.bindingMode(),
+    binding: addon.binding(),
     hostSource: addon.hostSource(),
     sum: addon.add(40, 2),
     node: addon.hostInfo().major,

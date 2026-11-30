@@ -1,6 +1,8 @@
 //! An addon for hosts that are not called `node`: built with dynamic host
 //! binding (see build.zig), it finds the Node-API functions in whatever
-//! process loads it - Electron, a renamed Node.js, an embedder.
+//! process loads it - Electron, a renamed Node.js, an embedder. The
+//! repository also builds it with import binding (delay-loaded on
+//! Windows), which works in those hosts as well since 1.4.
 
 const std = @import("std");
 const napi = @import("napi");
@@ -14,6 +16,13 @@ pub fn add(a: i32, b: i32) i32 {
 /// "dynamic" when Node-API is resolved at load time, "import" otherwise.
 pub fn bindingMode() []const u8 {
     return if (napi.config.dynamic_host) "dynamic" else "import";
+}
+
+/// How the addon reaches Node-API: "import" (bound by the loader),
+/// "delay_load" (import binding on Windows: each function resolved on
+/// first use from the executable or node.dll) or "dynamic".
+pub fn binding() []const u8 {
+    return @tagName(sys.binding);
 }
 
 /// Where the addon found Node-API: "executable", "node_dll", "libnode_dll"

@@ -59,36 +59,62 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         }
     }
 
-    // The Electron example only makes sense with dynamic binding. It is
-    // built twice: normally, and finding Node-API through the module scan
-    // (the fallback for embedders, which an ordinary node never needs).
-    inline for (.{ addon_api.HostLookup.auto, addon_api.HostLookup.scan }) |lookup| {
+    // The Electron example, with every host binding: dynamic (also once
+    // finding Node-API through the module scan, the fallback for
+    // embedders, which an ordinary node never needs), import - which on
+    // Windows is delay-loaded, and so resolved from electron.exe inside
+    // Electron - and, elsewhere, the delay-loaded build of the Windows code
+    // path. Each runs the example's suite under Node.js, Bun and Deno, and
+    // all but the scan build `test-electron`.
+    const ElectronVariant = struct {
+        binding: addon_api.HostBinding,
+        lookup: addon_api.HostLookup = .auto,
+        delay_load: bool = false,
+        dir: []const u8,
+        in_electron: bool = true,
+    };
+    const electron_variants = [_]ElectronVariant{
+        .{ .binding = .dynamic, .dir = "examples-dynamic/electron" },
+        .{ .binding = .dynamic, .lookup = .scan, .dir = "examples-dynamic/electron-scan", .in_electron = false },
+        .{ .binding = .import, .dir = "examples/electron" },
+        .{ .binding = .import, .delay_load = true, .dir = "examples-delay-load/electron" },
+    };
+    // Not part of `test`: it needs the `electron` package and, on Linux,
+    // a display.
+    const electron_run = b.addSystemCommand(&.{"node"});
+    electron_run.addFileArg(b.path("tests/electron.mjs"));
+    electron_run.has_side_effects = true;
+    const electron_step = b.step("test-electron", "Load the Electron example, with every host binding, in a real Electron (npm install --no-save electron)");
+    electron_step.dependOn(&electron_run.step);
+    for (electron_variants) |variant| {
+        if (variant.delay_load and target.result.os.tag == .windows) continue;
         const electron = addAddonFrom(b, b, .{
             .name = "electron",
             .root_source_file = b.path("examples/electron/src/lib.zig"),
             .target = target,
             .optimize = optimize,
             .napi = undefined,
-            .host_binding = .dynamic,
-            .host_lookup = lookup,
+            .host_binding = variant.binding,
+            .host_lookup = variant.lookup,
+            .delay_load = variant.delay_load,
         });
-        const dir = if (lookup == .auto) "examples-dynamic/electron" else "examples-dynamic/electron-scan";
-        electron.installTo(b, dynamic_step, .{ .custom = dir });
-        node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+        // What `napi.sys.binding` will say (import is delay-loaded on Windows).
+        const expected: []const u8 = if (variant.binding == .dynamic)
+            "dynamic"
+        else if (variant.delay_load or target.result.os.tag == .windows)
+            "delay_load"
+        else
+            "import";
+        electron.installTo(b, if (variant.binding == .import) example_step else dynamic_step, .{ .custom = variant.dir });
+        const tests = nodeTests(b, "examples/electron/test", electron);
+        tests.setEnvironmentVariable("NAPI_ZIG_EXPECT_BINDING", expected);
+        (if (variant.binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
         inline for (.{ "bun", "deno" }) |runtime| {
-            @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/electron/test", electron).step);
+            const runtime_tests = runtimeTests(b, runtime, "examples/electron/test", electron);
+            runtime_tests.setEnvironmentVariable("NAPI_ZIG_EXPECT_BINDING", expected);
+            @field(runtime_steps, runtime).dependOn(&runtime_tests.step);
         }
-        if (lookup == .auto) {
-            // Inside a real Electron (main, renderer and utility process).
-            // Not part of `test`: it needs the `electron` package and, on
-            // Linux, a display.
-            const run = b.addSystemCommand(&.{"node"});
-            run.addFileArg(b.path("tests/electron.mjs"));
-            run.addFileArg(electron.node_file);
-            run.has_side_effects = true;
-            const electron_step = b.step("test-electron", "Load the Electron example in a real Electron (npm install --no-save electron)");
-            electron_step.dependOn(&run.step);
-        }
+        if (variant.in_electron) electron_run.addPrefixedFileArg(b.fmt("{s}=", .{expected}), electron.node_file);
     }
 
     const wasm_test_step = addWasm(b, runtime_steps);

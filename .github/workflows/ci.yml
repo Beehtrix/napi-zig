@@ -49,8 +49,9 @@ jobs:
         working-directory: cli
 
   # The Electron example inside a real Electron: main process, a renderer
-  # with Node integration and a utility process each load the dynamically
-  # bound addon. Electron is installed here only (it is a large download).
+  # with Node integration and a utility process each load the addon, with
+  # dynamic and with import host binding (from 1.5). Electron is installed
+  # here only (it is a large download).
   electron:
     name: electron (${{ matrix.os }})
     strategy:
@@ -67,12 +68,20 @@ jobs:
         with:
           node-version: 22
       - run: npm install --no-save electron
+      # Every build of the Electron example - dynamic, import (delay-loaded
+      # from electron.exe on Windows) and, off Windows, the delay-loaded
+      # testing build - in the main process, a renderer and a utility
+      # process. A missing Electron fails the job instead of skipping.
       - name: Load the addon in Electron (Linux, virtual display)
         if: runner.os == 'Linux'
         run: xvfb-run -a zig build test-electron --summary all
+        env:
+          NAPI_ZIG_REQUIRE_RUNTIME: 1
       - name: Load the addon in Electron
         if: runner.os != 'Linux'
         run: zig build test-electron --summary all
+        env:
+          NAPI_ZIG_REQUIRE_RUNTIME: 1
 
   # The same suites under Bun and Deno, which implement Node-API too:
   # every native example with both host bindings - on Windows the import
