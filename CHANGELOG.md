@@ -5,6 +5,13 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.1.1]
+
+### Changed
+- Releases are published with npm Trusted Publishing (OIDC) from
+  `release.yml`; no npm token is stored in the repository.
+- The Release workflow can be started by hand and creates the tag itself.
+
 ## [1.1.0]
 
 ### Added

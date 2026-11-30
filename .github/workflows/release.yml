@@ -5,7 +5,7 @@
 #     pushes the annotated tag, then continues as for a pushed tag.
 #
 # The Zig package needs no publishing step: consumers fetch the tagged source
-#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
+#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.1
 # @hunghg255/napi-zig-cli is published with npm Trusted Publishing (OIDC): the
 # package's npm settings trust this repository's release.yml, so no token or
 # secret is involved and provenance is attached automatically.
