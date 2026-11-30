@@ -56,6 +56,24 @@ fn validateClass(comptime Root: type, comptime T: type) void {
     }
 }
 
+/// `malloc`/`free` over napi-zig's allocator, with the size kept in front of
+/// each block.
+const WasmHeap = struct {
+    const header = 16;
+
+    fn malloc(size: usize) callconv(.c) ?[*]u8 {
+        const block = config.allocator.alignedAlloc(u8, .@"16", size + header) catch return null;
+        @as(*usize, @ptrCast(block.ptr)).* = block.len;
+        return block.ptr + header;
+    }
+
+    fn free(ptr: ?[*]u8) callconv(.c) void {
+        const user = ptr orelse return;
+        const base: [*]align(16) u8 = @alignCast(user - header);
+        config.allocator.free(base[0..@as(*usize, @ptrCast(base)).*]);
+    }
+};
+
 /// Registers every pub decl of `Root` as a Node.js addon. Call it once from
 /// the addon's root file:
 ///
@@ -105,5 +123,10 @@ pub fn module(comptime Root: type) void {
     // emnapi (Node-API for WebAssembly) looks for its own entry point name.
     const is_wasm = @import("builtin").cpu.arch.isWasm();
     @export(&Registration.register, .{ .name = if (is_wasm) "napi_register_wasm_v1" else "napi_register_module_v1" });
+    if (config.wasm_threads) {
+        // The threaded build has no libc; emnapi still needs an allocator.
+        @export(&WasmHeap.malloc, .{ .name = "malloc" });
+        @export(&WasmHeap.free, .{ .name = "free" });
+    }
     @export(&Registration.apiVersion, .{ .name = "node_api_module_get_api_version_v1" });
 }

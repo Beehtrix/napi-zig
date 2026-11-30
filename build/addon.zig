@@ -29,6 +29,10 @@ pub const AddonOptions = struct {
     /// Defaults to true everywhere except Windows. Threads created by an
     /// addon must be libc threads to coexist with Node.js.
     link_libc: ?bool = null,
+    /// Threaded WebAssembly only (shared memory must declare its bounds):
+    /// initial and maximum memory size in bytes, multiples of 64 KiB.
+    wasm_initial_memory: u64 = 32 << 20,
+    wasm_max_memory: u64 = 1 << 30,
     /// Defaults to stripping debug info in fast and small release modes.
     strip: ?bool = null,
 };
@@ -90,30 +94,68 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         .napi_version = options.napi_version,
         .dynamic_host = dynamic_host,
     });
+    const is_wasm = options.target.result.cpu.arch.isWasm();
+    // WebAssembly with the `atomics` feature is the threaded flavour: it
+    // uses `std.Thread` over wasi-threads, which Zig implements itself -
+    // the bundled wasi-libc only has pthread stubs, so libc must stay out.
+    const wasm_threads = is_wasm and std.Target.wasm.featureSetHas(options.target.result.cpu.features, .atomics);
+    const link_libc = if (wasm_threads)
+        false
+    else if (dynamic_host and os != .windows)
+        true // dlsym, used for dynamic binding, comes from libc
+    else
+        options.link_libc orelse (os != .windows);
+    const strip = options.strip orelse (options.optimize == .fast or options.optimize == .small);
+
+    // `module` is the addon's own root file. It normally is the root of the
+    // compilation too; the threaded wasm build wraps it (see
+    // src/wasm_threads_root.zig).
     const module = b.createModule(.{
         .root_source_file = options.root_source_file,
         .target = options.target,
         .optimize = options.optimize,
-        // (dlsym, used for dynamic binding, also comes from libc.)
-        .link_libc = if (dynamic_host and os != .windows) true else options.link_libc orelse (os != .windows),
-        .strip = options.strip orelse (options.optimize == .fast or options.optimize == .small),
+        .single_threaded = if (is_wasm) !wasm_threads else null,
+        .link_libc = link_libc,
+        .strip = strip,
         .imports = options.imports,
     });
     module.addImport("napi", napi_module);
     // The raw bindings are importable on their own as well.
     module.addImport("napi-sys", napi_module.import_table.get("napi-sys").?);
 
-    const is_wasm = options.target.result.cpu.arch.isWasm();
+    const root_module = if (wasm_threads) b.createModule(.{
+        .root_source_file = napi_builder.path("src/wasm_threads_root.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .single_threaded = false,
+        .link_libc = false,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "napi", .module = napi_module },
+            .{ .name = "addon", .module = module },
+        },
+    }) else module;
+
     const lib = if (is_wasm) wasm: {
         // Experimental: a WebAssembly module for emnapi-style runtimes. The
         // host supplies `napi_*` as imports and needs `malloc`/`free`.
-        const exe = b.addExecutable(.{ .name = options.name, .root_module = module });
+        const exe = b.addExecutable(.{ .name = options.name, .root_module = root_module });
         exe.entry = .disabled;
         exe.rdynamic = true;
         exe.wasi_exec_model = .reactor;
         // Callbacks are called through the function table.
         exe.export_table = true;
-        module.export_symbol_names = &.{ "malloc", "free" };
+        if (wasm_threads) {
+            // Every thread is another instance of the module over one
+            // shared memory, which the loader creates and passes in.
+            exe.import_memory = true;
+            exe.shared_memory = true;
+            exe.initial_memory = options.wasm_initial_memory;
+            exe.max_memory = options.wasm_max_memory;
+            root_module.export_symbol_names = &.{ "malloc", "free", "wasi_thread_start" };
+        } else {
+            root_module.export_symbol_names = &.{ "malloc", "free" };
+        }
         break :wasm exe;
     } else b.addLibrary(.{
         .linkage = .dynamic,

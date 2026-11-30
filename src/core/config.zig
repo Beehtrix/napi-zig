@@ -21,7 +21,15 @@ pub const napi_version: i32 = build_options.napi_version;
 ///     pub const napi_allocator: std.mem.Allocator = my_allocator;
 pub const allocator: std.mem.Allocator = if (@hasDecl(root, "napi_allocator"))
     root.napi_allocator
-else if (@import("builtin").cpu.arch.isWasm())
-    std.heap.wasm_allocator
+else if (is_wasm)
+    (if (wasm_threads) @import("wasm_heap.zig").allocator else std.heap.wasm_allocator)
 else
     std.heap.smp_allocator;
+
+const builtin = @import("builtin");
+
+pub const is_wasm = builtin.cpu.arch.isWasm();
+
+/// True for a WebAssembly build with threads (the `atomics` CPU feature):
+/// `std.Thread` works there, and so do `Async` and `ThreadsafeFunction`.
+pub const wasm_threads = is_wasm and !builtin.single_threaded;

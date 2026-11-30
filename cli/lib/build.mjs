@@ -61,6 +61,7 @@ export function build(options) {
       if (target.id !== hostTargetId() || options.portable) {
         args.push(`-Dtarget=${zigTriple(target, options.glibc ?? DEFAULT_GLIBC)}`)
       }
+      args.push(...(target.zigArgs ?? []))
       if (options.dynamicHost) args.push('-Ddynamic-host=true')
       args.push(...(options.zigArgs ?? []))
       console.log(`napi-zig: building ${project.addonName} for ${target.id}`)

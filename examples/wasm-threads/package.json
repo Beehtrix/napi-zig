@@ -1,0 +1,15 @@
+{
+  "name": "napi-zig-example-wasm-threads",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Async and thread-safe functions on WebAssembly with wasi-threads",
+  "scripts": {
+    "build": "zig build",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@emnapi/core": "^1.4.0",
+    "@emnapi/runtime": "^1.4.0",
+    "@emnapi/wasi-threads": "^1.0.0"
+  }
+}

@@ -18,6 +18,8 @@ pub const sys = @import("napi-sys");
 /// Alias of `sys` (its name before 1.1).
 pub const c = sys;
 pub const config = @import("core/config.zig");
+/// The allocator of threaded WebAssembly builds (internal).
+pub const wasm_heap = @import("core/wasm_heap.zig");
 
 pub const Env = @import("core/env.zig").Env;
 pub const Error = @import("core/env.zig").Error;
@@ -56,6 +58,15 @@ pub const jsName = @import("core/naming.zig").jsName;
 
 /// `.d.ts` generation (comptime); used by the build step.
 pub const typegen = @import("typegen/typegen.zig");
+
+/// Starts a thread nobody will join. Use it instead of
+/// `std.Thread.spawn(...).detach()` so the same code also works on threaded
+/// WebAssembly, where detaching is not safe (see `async/thread.zig`).
+pub const spawnDetached = @import("async/thread.zig").spawnDetached;
+
+/// Spawn options for threads you `join` yourself: threaded WebAssembly
+/// needs an allocator for the thread's stack, native targets ignore it.
+pub const thread_config: std.Thread.SpawnConfig = .{ .allocator = config.allocator };
 
 /// The allocator napi-zig uses internally. See `config.allocator`.
 pub const allocator = config.allocator;

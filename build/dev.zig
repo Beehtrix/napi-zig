@@ -125,8 +125,23 @@ fn addWasm(b: *std.Build) *std.Build.Step {
     const wasm_step = b.step("wasm", "Build the WebAssembly example into zig-out/examples/wasm");
     wasm.installTo(b, wasm_step, .{ .custom = "examples/wasm" });
 
+    // The threaded flavour: Async and ThreadsafeFunction over wasi-threads.
+    const threads = addAddonFrom(b, b, .{
+        .name = "wasm-threads",
+        .root_source_file = b.path("examples/wasm-threads/src/lib.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+            .cpu_features_add = std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }),
+        }),
+        .optimize = .small,
+        .napi = undefined,
+    });
+    threads.installTo(b, wasm_step, .{ .custom = "examples/wasm-threads" });
+
     const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
+    wasm_test_step.dependOn(&nodeTests(b, "examples/wasm-threads/test", threads).step);
     return wasm_test_step;
 }
 

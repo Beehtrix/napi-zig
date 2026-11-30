@@ -111,8 +111,8 @@ fn countdownThread(from: u32, progress: Progress) void {
 /// Calls `progress` from a background thread, `from` + 1 times.
 pub fn countdown(from: u32, progress: Progress) !void {
     errdefer progress.release();
-    const thread = try std.Thread.spawn(.{}, countdownThread, .{ from, progress });
-    thread.detach();
+    // spawn + detach, in a form that also works on threaded WebAssembly.
+    try napi.spawnDetached(countdownThread, .{ from, progress });
 }
 
 /// Like `countdown`, with the callback first.

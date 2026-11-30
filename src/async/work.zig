@@ -38,6 +38,7 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const c = @import("napi-sys");
 const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
+const thread = @import("thread.zig");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
@@ -95,6 +96,8 @@ pub const Task = struct {
     pending_signal: c.napi_value = null,
     signal_ref: c.napi_ref = null,
     listener_ref: c.napi_ref = null,
+    /// Threaded WebAssembly only: how the task's thread reports back.
+    wasm_notify: c.napi_threadsafe_function = null,
 
     pub const VTable = struct {
         /// Worker thread: run the user function and store its result.
@@ -142,7 +145,7 @@ pub const Task = struct {
         task.cancelled.store(true, .release);
         // Succeeds only while the work is still queued; a running work
         // function finds out through its CancelToken.
-        _ = c.napi_cancel_async_work(raw_env, task.work);
+        if (task.work != null) _ = c.napi_cancel_async_work(raw_env, task.work);
         return null;
     }
 
@@ -166,6 +169,35 @@ pub const Task = struct {
             a.deinit();
             config.allocator.destroy(a);
         }
+    }
+
+    // --- threaded WebAssembly ----------------------------------------------
+    // emnapi's thread pool lives in a C library that needs a libc with
+    // pthreads, which Zig's wasi-libc does not have. There each task gets a
+    // `std.Thread` of its own, and reports back through a thread-safe
+    // function - the one emnapi primitive that crosses threads without C.
+
+    fn startWasmThread(task: *Task, env: Env) Error!void {
+        const name = try env.createString("napi-zig:async");
+        try env.check(c.napi_create_threadsafe_function(env.raw, null, null, name, 0, 1, null, null, task, &wasmComplete, &task.wasm_notify));
+        thread.spawnDetached(wasmThreadMain, .{task}) catch {
+            _ = c.napi_release_threadsafe_function(task.wasm_notify, .abort);
+            task.wasm_notify = null;
+            return env.throw(.@"error", "could not start a thread for the async task", .{});
+        };
+    }
+
+    fn wasmThreadMain(task: *Task) void {
+        if (!task.cancelled.load(.acquire)) task.vtable.execute(task);
+        _ = c.napi_call_threadsafe_function(task.wasm_notify, null, .blocking);
+    }
+
+    fn wasmComplete(raw_env: c.napi_env, _: c.napi_value, context: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const task: *Task = @ptrCast(@alignCast(context.?));
+        const notify = task.wasm_notify;
+        // (raw_env is null if the env is going away: nothing to settle then.)
+        if (raw_env != null) completeCallback(raw_env, .ok, task);
+        _ = c.napi_release_threadsafe_function(notify, .release);
     }
 
     fn executeCallback(_: c.napi_env, data: ?*anyopaque) callconv(.c) void {
@@ -243,6 +275,11 @@ pub fn Async(comptime T: type) type {
                 }
             }
             const name = try env.createString("napi-zig:async");
+            if (config.wasm_threads) {
+                try task.startWasmThread(env);
+                if (task.pending_signal) |signal| try task.listen(env, signal);
+                return promise;
+            }
             try env.check(c.napi_create_async_work(env.raw, null, name, &Task.executeCallback, &Task.completeCallback, task, &task.work));
             if (task.pending_signal) |signal| try task.listen(env, signal);
             try env.check(c.napi_queue_async_work(env.raw, task.work));

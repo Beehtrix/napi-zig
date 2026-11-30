@@ -18,6 +18,15 @@ export const TARGETS = [
   { id: 'win32-arm64', os: 'win32', cpu: ['arm64'], zig: 'aarch64-windows-gnu' },
   // Experimental: runs anywhere through emnapi; single-threaded.
   { id: 'wasm32-wasi', zig: 'wasm32-wasi', ext: 'wasm', experimental: true },
+  // The same with threads (shared memory + wasi-threads): Async and
+  // ThreadsafeFunction work.
+  {
+    id: 'wasm32-wasi-threads',
+    zig: 'wasm32-wasi',
+    zigArgs: ['-Dcpu=baseline+atomics+bulk_memory'],
+    ext: 'wasm',
+    experimental: true,
+  },
 ]
 
 export function findTarget(id) {
