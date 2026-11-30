@@ -230,7 +230,7 @@ tests/
   typecheck.mjs              compiles an example's types/usage.ts against its generated index.d.ts
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
-cli/                         @napi-zig/cli: new / build / artifacts / publish (bin, lib, template, test)
+cli/                         @hunghg255/napi-zig-cli: new / build / artifacts / publish (bin, lib, template, test)
 tools/gen_c_wrappers.py      regenerates the call wrappers in src/sys/sys.zig
 docs/API.md                  public API: stable vs experimental
 vendor/node-api-headers/     upstream headers + .def files (MIT)

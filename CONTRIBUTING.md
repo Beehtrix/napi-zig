@@ -35,7 +35,7 @@ src/typegen    .d.ts generation
 build/         addon.zig = public addAddon API, dev.zig = this repo's build steps
 examples/      one focused, standalone project per feature area, with its tests
 tests/         Node.js runner, TypeScript checker, compile-error fixtures
-cli/           @napi-zig/cli
+cli/           @hunghg255/napi-zig-cli
 ```
 
 Every public name is re-exported in `src/napi.zig`; the right-hand side of
@@ -122,7 +122,7 @@ Add a `CHANGELOG.md` entry under the next version.
    `main`.
 2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.2.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
-   publishes `@napi-zig/cli` when the `NPM_TOKEN` secret is set. Pushing a
+   publishes `@hunghg255/napi-zig-cli` when the `NPM_TOKEN` secret is set. Pushing a
    `v*` tag yourself does the same minus the tag creation.
 
 ## Reporting bugs and asking for features

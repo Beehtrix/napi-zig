@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes are made for the latest minor release of napi-zig and of
-`@napi-zig/cli`.
+`@hunghg255/napi-zig-cli`.
 
 | Version | Supported |
 | --- | --- |

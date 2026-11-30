@@ -6,7 +6,7 @@
 #
 # The Zig package needs no publishing step: consumers fetch the tagged source
 #   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
-# @napi-zig/cli is published to npm when the NPM_TOKEN repository secret
+# @hunghg255/napi-zig-cli is published to npm when the NPM_TOKEN repository secret
 # holds an npm automation token; without it that step is skipped.
 name: Release
 
@@ -87,7 +87,7 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Skip without an npm token
         if: env.NODE_AUTH_TOKEN == ''
-        run: echo "::notice::NPM_TOKEN is not set, so @napi-zig/cli was not published"
+        run: echo "::notice::NPM_TOKEN is not set, so @hunghg255/napi-zig-cli was not published"
       - if: env.NODE_AUTH_TOKEN != ''
         run: npm publish --access public --provenance
         working-directory: cli
