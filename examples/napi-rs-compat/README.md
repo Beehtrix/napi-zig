@@ -132,6 +132,10 @@ Roadmap candidates, most valuable first (count = copied tests that hit it):
    field-only struct from an object instead).
 10. **Async errors with the caller's stack** (1) and **rejecting a task
     with a JS value captured on the JS thread** (1).
+11. **Static data for `napi.ExternalString`** (0 failing, worked around):
+    it always frees what it is given, so static text must be copied first
+    (napi-rs `from_static`); handing it a no-op allocator is not enough,
+    since `Allocator.free` scribbles over the memory in safe builds.
 
 Fixed in napi-zig along the way (with tests in the regular suites):
 

@@ -58,25 +58,6 @@ fn utf16String(env: Env, units: []const u16) !Value {
     return .{ .env = env, .raw = result };
 }
 
-/// An allocator whose `free` does nothing: for static data handed to
-/// `napi.ExternalString`, which frees what it was given once JS is done.
-const static_allocator: Allocator = .{ .ptr = undefined, .vtable = &.{
-    .alloc = noAlloc,
-    .resize = Allocator.noResize,
-    .remap = Allocator.noRemap,
-    .free = noFree,
-} };
-
-fn noAlloc(_: *anyopaque, _: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
-    return null;
-}
-
-fn noFree(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
-
-fn staticLatin1(text: []const u8) napi.ExternalString(u8) {
-    return .{ .data = @constCast(text), .allocator = static_allocator };
-}
-
 fn ownedLatin1(text: []const u8) !napi.ExternalString(u8) {
     return .{ .data = try napi.allocator.dupe(u8, text), .allocator = napi.allocator };
 }
@@ -183,13 +164,14 @@ pub fn createExternalLatin1String() !napi.ExternalString(u8) {
     return ownedLatin1("External Latin1");
 }
 
-pub fn createStaticLatin1String() napi.ExternalString(u8) {
-    return staticLatin1("Static Latin1 string");
+/// napi.ExternalString has no form for static data (napi-rs `from_static`):
+/// it frees what it is given, so the text is copied first.
+pub fn createStaticLatin1String() !napi.ExternalString(u8) {
+    return ownedLatin1("Static Latin1 string");
 }
 
-pub fn createStaticUtf16String() napi.ExternalString(u16) {
-    const units = comptime std.unicode.utf8ToUtf16LeStringLiteral("Static UTF16");
-    return .{ .data = @constCast(units), .allocator = static_allocator };
+pub fn createStaticUtf16String() !napi.ExternalString(u16) {
+    return ownedUtf16("Static UTF16");
 }
 
 pub fn createExternalLatin1Empty() !napi.ExternalString(u8) {
