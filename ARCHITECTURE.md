@@ -66,6 +66,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). |
+| `async/stream_reader.zig` | `ReadableStreamReader(T)` (1.9): a JS `ReadableStream` read from Zig. Two thread-safe functions whose JS callbacks are native functions bound to the JS reader (`read`, `cancel`), built on the reply machinery of `threadsafe_function.zig`; a refcounted state (spin lock) holds the read in flight and the `Waker` of the `next` waiting for it, which a cancel wakes. |
 | `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
 | `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) and `Async` work functions that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams and tasks to the JS thread). |
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
@@ -73,7 +74,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
 | `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`); `napi_members` (1.8) re-keys members (well-known / `Symbol.for` symbols, other names) and sets their attributes. `Reference(T)`. |
-| `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. |
+| `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl; a `napi_namespace` struct (1.9) is registered the same way into a nested object (or function). |
 | **`src/typegen/`** | |
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
@@ -326,6 +327,24 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     on externals from Node-API 8), so another addon's external, a raw
     `napi_create_external` or an `External(U)` is refused before its
     pointer is read.
+24. **A JS stream is read on demand, through the reply machinery (1.9).**
+    `ReadableStreamReader` issues `reader.read()` only when `next` asks,
+    as a thread-safe function call with a reply, so the JS side's queueing
+    (`highWaterMark`) is the only buffering, the result is converted and
+    a rejection captured exactly as for any other call, and a task waits
+    with a `Waker` instead of a thread. A cancel does not wait for the read
+    in flight (which may never settle): it drops that reply and wakes the
+    reader, which reports the end. `cancelNow` checks the env by a serial
+    number in `InstanceData`, unique for the process, since a new worker's
+    env can reuse the address of one that is gone. The reader's
+    thread-safe functions are unref'd: a parked task keeps the process
+    alive, not the reader.
+25. **Namespaces are opt-in (1.9).** A struct of declarations already
+    means something (an interface, or a class if it has methods), so a
+    namespace needs `napi_namespace`. Registration and the `.d.ts` both
+    recurse with the namespace as the scope; types are named from the
+    root, qualified with their namespace path, so a signature in one
+    namespace can name a class of another.
 
 ## Lifetimes
 
@@ -341,6 +360,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Ref` | `deinit(env)` |
 | `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread, while the env lives) |
 | `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
+| `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
 | `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)` |
 
 ## Type mapping
@@ -369,6 +389,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |
 | `napi.Sink(S)` | `WritableStream<Chunk>` |
 | `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` (transform or concurrent) |
+| `napi.ReadableStreamReader(T)` | `ReadableStream<T>` (parameter only; 1.9) |
 | `napi.Bytes` | `Uint8Array` (as input: string, typed array or `ArrayBuffer`, copied) |
 | `napi.Typed(T, "ts")` | `ts` (converted like `T`) |
 | `napi.Symbol` | `symbol` |

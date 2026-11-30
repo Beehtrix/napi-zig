@@ -2,7 +2,7 @@
 
 How much of [napi-rs](https://github.com/napi-rs/napi-rs)'s own test suite
 can napi-zig pass? napi-rs tests its bindings through an example addon
-(`examples/napi` in napi-rs) and 53 ava spec files (plus fixtures) that call it; 23 of them are copied here. This
+(`examples/napi` in napi-rs) and 53 ava spec files (plus fixtures) that call it; 23 of them are copied here (plus the `worker.js` fixture they run in workers). This
 directory holds:
 
 - `__tests__/`: napi-rs's test files, copied unchanged apart from a header
@@ -37,7 +37,7 @@ yet (not run); **skipped upstream** - `test.skip` / `skipIf` in napi-rs.
 The runner fails if a test expected to pass fails, or if a test marked as a
 gap or not ported passes (so the manifest stays honest).
 
-| Spec file | Pass | Gap | N/A | Not ported | Skipped upstream |
+| Spec file | Pass | Gap (fails) | N/A (skipped) | Not ported | Skipped upstream |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `async-arg-refs.spec.ts` | 0 | 0 | 6 | 0 | 0 |
 | `async-exit.spec.ts` | 0 | 0 | 0 | 1 | 0 |
@@ -60,16 +60,17 @@ gap or not ported passes (so the manifest stays honest).
 | `type-tag.spec.ts` | 0 | 0 | 0 | 6 | 0 |
 | `typed-array-input-gc.spec.ts` | 0 | 0 | 0 | 2 | 0 |
 | `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
-| `values.spec.ts` | 144 | 27 | 41 | 6 | 1 |
+| `values.spec.ts` | 164 | 6 | 43 | 5 | 1 |
 | `well-known-symbol.spec.ts` | 10 | 0 | 1 | 0 | 0 |
-| **Total** | **173** | **31** | **123** | **95** | **4** |
+| **Total** | **193** | **10** | **125** | **94** | **4** |
 
 `values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
 sets, enums, objects, classes, callbacks, promises, async tasks, abort
 signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
 handle scopes, ...): of its 177 tests that are not specific to Rust or
-napi-rs, 144 pass, 27 hit a gap and 6 are not ported yet (126, 45 and 6
-before napi-zig 1.8 closed the gaps marked below).
+napi-rs, 164 pass, 6 hit a gap and 5 are not ported yet (144, 27 and 6
+before napi-zig 1.9; 126, 45 and 6 before 1.8 - see the gaps closed
+below).
 
 Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
 own WebAssembly loader and packaging), issue reproductions of napi-rs
@@ -115,6 +116,20 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
 
 ## Gaps, by value
 
+Closed in napi-zig 1.9 (with tests in the regular suites; 20 more copied
+tests pass):
+
+- **Reading a JS `ReadableStream` from Zig** (18):
+  `napi.ReadableStreamReader(T)` - `next` with a `napi.Waker` in a
+  polling `Async` task, `cancel` (queued) and `cancelNow` (on the JS
+  thread), `share()` for napi-rs's cancel handle. `worker.js` is copied
+  for the two tests that use a handle from another env. The test that
+  counts napi-rs's Rust `Waker` clones is N/A;
+- **Namespaces** (2): `napi_namespace` (also on a function: `deep()`),
+  with `napi_members` `.name` for `xxh3_64`;
+- **Factory-only classes**: `napi_constructor = false`; the `class
+  factory` test now differs only in napi-rs's error text (N/A).
+
 Closed in napi-zig 1.8 (with tests in the regular suites; 47 more copied
 tests pass):
 
@@ -134,23 +149,18 @@ tests pass):
 Still open, roadmap candidates, most valuable first (count = copied tests
 that hit it):
 
-1. **Consuming a JS `ReadableStream` from Zig** (18): napi-zig produces web
-   streams (`napi.AsyncIterator`, `Sink`, `Duplex`) but cannot read one
-   handed in from JS.
-2. **Namespaces** (2): a pub struct of declarations exported as a nested
-   object (`xxh3.xxh3_64`), and a module-init hook to add values (`module
-   exports`, 1).
-3. **Run-time classes and accessors from closures** (6): napi-rs
+1. **Run-time classes and accessors from closures** (6): napi-rs
    `Env::define_class`, getters/setters defined in a constructor.
-4. **Flattened tagged unions with a custom tag name** (2): `{ type2:
-   'Birthday', name, age }` instead of `{ type, value }`.
-5. **Factory-only classes** (1): a class JS cannot `new` (napi-zig builds a
-   field-only struct from an object instead).
-6. **Async errors with the caller's stack** (1).
-7. **Per-member attributes for plain objects**: `napi_members` applies to
-   classes; a plain struct converted to an object always gets ordinary
-   data properties (no copied test needs it).
-8. **Static data for `napi.ExternalString`** (0 failing, worked around):
+2. **Flattened tagged unions with a custom tag name** (2): `{ type2:
+   'Birthday', name, age }` instead of `{ type, value }` (the test also
+   asserts napi-rs's conversion error texts).
+3. **A module-init hook** to add values to the exports (`module exports`,
+   1).
+4. **Async errors with the caller's stack** (1).
+5. **Per-member attributes for plain objects**: `napi_members` applies to
+   classes (and `.name` to namespaces); a plain struct converted to an
+   object always gets ordinary data properties (no copied test needs it).
+6. **Static data for `napi.ExternalString`** (0 failing, worked around):
    it always frees what it is given, so static text must be copied first
    (napi-rs `from_static`); handing it a no-op allocator is not enough,
    since `Allocator.free` scribbles over the memory in safe builds.
