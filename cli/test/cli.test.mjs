@@ -1,9 +1,9 @@
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fingerprint, zigName } from '../lib/new.mjs'
 import { optimizeMode } from '../lib/build.mjs'
@@ -51,7 +51,12 @@ describe('napi-zig', () => {
   let project
 
   before(() => {
-    tmp = mkdtempSync(join(tmpdir(), 'napi-zig-cli-'))
+    // The project depends on this checkout by relative path, which must
+    // stay on one drive on Windows (CI checks out to D:, TEMP is on C:).
+    const sameDrive = process.platform !== 'win32' || parse(tmpdir()).root.toLowerCase() === parse(repo).root.toLowerCase()
+    const base = sameDrive ? tmpdir() : join(repo, '.zig-cache')
+    mkdirSync(base, { recursive: true })
+    tmp = mkdtempSync(join(base, 'napi-zig-cli-'))
     project = join(tmp, 'hello-zig')
   })
   after(() => rmSync(tmp, { recursive: true, force: true }))

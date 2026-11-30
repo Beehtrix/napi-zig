@@ -350,7 +350,13 @@ fn lookup(name: [*:0]const u8) ?*const anyopaque {
         return null;
     }
     // RTLD_DEFAULT: search the global scope, where the host's symbols live.
-    return std.c.dlsym(null, name);
+    // It is NULL on glibc/musl but ((void *)-2) on Darwin, where a NULL
+    // handle finds nothing.
+    const rtld_default: ?*anyopaque = if (builtin.os.tag.isDarwin())
+        @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))))
+    else
+        null;
+    return std.c.dlsym(rtld_default, name);
 }
 
 // BEGIN GENERATED WRAPPERS (tools/gen_c_wrappers.py)

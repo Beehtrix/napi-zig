@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
 import { crc32 } from 'node:zlib'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const templateDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'template')
@@ -57,7 +57,14 @@ export function newProject(options) {
   const napiUrl = options.napiUrl ?? NAPI_ZIG_URL
   let dependency = `        // Added by: zig fetch --save=napi ${napiUrl}`
   if (options.napiPath) {
-    const rel = relative(dir, resolve(options.cwd ?? '.', options.napiPath)).split('\\').join('/')
+    const target = resolve(options.cwd ?? '.', options.napiPath)
+    const relPath = relative(dir, target)
+    // build.zig.zon only accepts paths relative to the project. On Windows
+    // there is none between two drives.
+    if (isAbsolute(relPath)) {
+      throw new Error(`--napi-path ${target} must be on the same drive as the project (${dir}); use --napi-url instead`)
+    }
+    const rel = relPath.split('\\').join('/')
     dependency = `        .napi = .{ .path = "${rel}" },`
   }
 
