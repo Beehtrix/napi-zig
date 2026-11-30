@@ -9,6 +9,7 @@ import { fingerprint, zigName } from '../lib/new.mjs'
 import { optimizeMode } from '../lib/build.mjs'
 import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
+import { npmCommand } from '../lib/publish.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const cli = resolve(here, '..', 'bin', 'napi-zig.mjs')
@@ -197,8 +198,12 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     assert.match(result.stderr, /exited with code 1/)
   })
 
-  test('npm pack sees the right files', { skip: spawnSync('npm', ['--version']).status !== 0 && 'npm not found' }, () => {
-    const pack = (cwd) => JSON.parse(spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd, encoding: 'utf8' }).stdout)[0]
+  const npm = (args, options = {}) => {
+    const [command, argv, spawnOptions] = npmCommand(args)
+    return spawnSync(command, argv, { ...spawnOptions, ...options, encoding: 'utf8' })
+  }
+  test('npm pack sees the right files', { skip: npm(['--version']).status !== 0 && 'npm not found' }, () => {
+    const pack = (cwd) => JSON.parse(npm(['pack', '--dry-run', '--json'], { cwd }).stdout)[0]
     const host = hostTargetId()
     const platform = pack(join(project, 'npm', host))
     assert.equal(platform.name, `@acme/hello-zig-${host}`)
