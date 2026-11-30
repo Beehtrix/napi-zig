@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>napi-zig: a wasm32-wasi package's browser entry</title>
+<script type="module">
+  // What an application does with the package (here served as it is laid
+  // out by `napi-zig artifacts`; a bundler would resolve the same import).
+  window.__result = null
+  try {
+    const { default: addon, load } = await import('/pkg/wasm32-wasi/wasm.wasm32-wasi.browser.mjs')
+    const counter = new addon.Counter(41)
+    let thrown = null
+    try {
+      addon.greet('')
+    } catch (err) {
+      thrown = { name: err.name, code: err.code }
+    }
+    const another = await load()
+    window.__result = {
+      ok: true,
+      sum: addon.sum(2, 3),
+      greet: addon.greet('package'),
+      counter: [counter.inc(), counter instanceof addon.Counter],
+      thrown,
+      another: another.sum(3, 4),
+      separate: another !== addon && !(new another.Counter(1) instanceof addon.Counter),
+    }
+  } catch (err) {
+    window.__result = { ok: false, error: String((err && err.stack) || err) }
+  }
+</script>

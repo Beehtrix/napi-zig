@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>napi-zig: a wasm32-wasi-threads package's browser entry</title>
+<script>
+  // The threaded build is loaded in a (module) worker, as its browser entry
+  // recommends; this page only relays the worker's report.
+  window.__result = null
+  const app = new Worker('/tests/browser/package-threads-app.mjs', { type: 'module' })
+  app.onmessage = (event) => {
+    window.__result = event.data
+  }
+  app.onerror = (event) => {
+    window.__result = { ok: false, error: `worker error: ${event.message}` }
+  }
+</script>

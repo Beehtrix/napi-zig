@@ -1,0 +1,12 @@
+// Browsers and bundlers (the "browser" export of package.json): the
+// WebAssembly build of the addon, instantiated on import. Node.js, Bun and
+// Deno load index.js instead (native binary first, WebAssembly as the
+// fallback).
+//
+//   import addon from '{{PACKAGE_NAME}}'
+//
+// This needs "wasm32-wasi" in "napi.targets" (built and published with the
+// rest). The threaded build, "wasm32-wasi-threads", needs a cross-origin
+// isolated page and is best loaded in a worker: import
+// '{{PACKAGE_NAME}}-wasm32-wasi-threads' there (or point this file at it).
+export { default, load } from '{{PACKAGE_NAME}}-wasm32-wasi'

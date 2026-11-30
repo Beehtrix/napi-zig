@@ -214,6 +214,9 @@ pub const InstanceData = struct {
     /// Stream steps parked on a waker; while there are any, `wake_tsfn`
     /// keeps the event loop alive.
     parked_steps: u32 = 0,
+    /// The wakers of `Async` tasks that poll, reused from task to task
+    /// (see `async/work.zig`).
+    task_hubs: @import("../async/work.zig").TaskHub.Pool = .{},
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };
@@ -237,6 +240,7 @@ pub const InstanceData = struct {
         for (data.constructors.items) |entry| _ = c.napi_delete_reference(raw_env, entry.ref);
         data.constructors.deinit(config.allocator);
         data.instances.deinit(config.allocator);
+        data.task_hubs.deinit(.{ .raw = raw_env });
         config.allocator.destroy(data);
     }
 };

@@ -51,7 +51,7 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs`; off Windows also against a delay-loaded build (the code path Windows import binding takes) |
 | `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi, plus the suites of `basic`, `class`, `buffer` (built for `wasm32-wasi`) and `async` (built for threaded wasm) through the wasm loaders |
-| `zig build test-browser` | both wasm examples in every headless browser Playwright has (Chromium, Firefox, WebKit; `NAPI_ZIG_BROWSERS=firefox` picks); needs `npm install --no-save playwright && npx playwright install chromium firefox webkit` |
+| `zig build test-browser` | both wasm examples - by hand, and through the browser entries the CLI generates for their packages - in every headless browser Playwright has (Chromium, Firefox, WebKit; `NAPI_ZIG_BROWSERS=firefox` picks); needs `npm install --no-save playwright && npx playwright install chromium firefox webkit` |
 | `zig build test-bun`, `zig build test-deno` | the example suites (native with both host bindings, and wasm) under Bun or Deno; needs the runtime on PATH or `npm install --no-save bun deno`, skipped otherwise |
 | `zig build test-electron` | `examples/electron`, built with each host binding, inside a real Electron; needs `npm install --no-save electron`, and a display on Linux (`xvfb-run -a zig build test-electron`); skipped without Electron unless `NAPI_ZIG_REQUIRE_RUNTIME` is set |
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
@@ -128,7 +128,7 @@ Add a `CHANGELOG.md` entry under the next version.
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
    and move the `CHANGELOG.md` entries under the new version; merge that to
    `main`.
-2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.6.0`). It
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.7.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
    token: the package's npm settings trust `release.yml` of this repository).

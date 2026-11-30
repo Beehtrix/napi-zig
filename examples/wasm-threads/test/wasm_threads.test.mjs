@@ -172,6 +172,24 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     assert.ok((await Promise.all(iterators.slice(1).map((it) => it.next()))).every((r) => r.done))
   })
 
+  await t.test('Async tasks that wait without a thread', async () => {
+    // Eight tasks whose work returns .pending until the gate opens, on a
+    // pool of two threads; two more are aborted while they wait.
+    const controller = new AbortController()
+    const tasks = Array.from({ length: 8 }, () => addon.gateWait())
+    const aborted = Array.from({ length: 2 }, () => addon.gateWait(controller.signal))
+    for (let i = 0; i < 5000 && addon.gateWaiting() < 10; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+    assert.equal(addon.gateWaiting(), 10, 'every task is parked')
+    assert.equal(await addon.fibAsync(20), 6765, 'the pool is free while they wait')
+    const reason = new Error('stop')
+    controller.abort(reason)
+    for (const result of await Promise.allSettled(aborted)) assert.equal(result.reason, reason)
+    addon.gateSet(4)
+    assert.deepEqual(await Promise.all(tasks), Array(8).fill(4))
+    assert.equal(await addon.gateWait(), 4, 'an open gate: ready at once')
+    addon.gateSet(null)
+  })
+
   await t.test('ThreadsafeFunction called from jobs on the pool', async () => {
     // Twelve jobs at once share the pool's two threads instead of starting
     // twelve threads of their own.

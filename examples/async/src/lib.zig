@@ -3,7 +3,52 @@
 //! streams.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const napi = @import("napi");
+
+// --- leak checks -----------------------------------------------------------------
+
+/// napi-zig's allocator (task arenas, wakers, stream state...), counting
+/// its live allocations so that the tests can check that nothing leaks.
+pub const napi_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &CountingAllocator.vtable };
+
+const CountingAllocator = struct {
+    /// What napi-zig would use otherwise.
+    const backing: std.mem.Allocator = if (!builtin.cpu.arch.isWasm())
+        std.heap.smp_allocator
+    else if (builtin.single_threaded)
+        std.heap.wasm_allocator
+    else
+        napi.wasm_heap.allocator;
+
+    var live = std.atomic.Value(isize).init(0);
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const memory = backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+        _ = live.fetchAdd(1, .monotonic);
+        return memory;
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        return backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        return backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        backing.rawFree(memory, alignment, ret_addr);
+        _ = live.fetchSub(1, .monotonic);
+    }
+};
+
+/// How many blocks napi-zig's allocator has handed out and not got back.
+pub fn liveAllocations() f64 {
+    return @floatFromInt(CountingAllocator.live.load(.monotonic));
+}
 
 // --- async ---------------------------------------------------------------------
 
@@ -1009,6 +1054,168 @@ pub fn outboxStats() OutboxStats {
         .waiting_closes = outbox_waiting_closes.load(.monotonic),
         .aborts = outbox_aborts.load(.monotonic),
     };
+}
+
+// --- Async tasks that wait without a thread (napi.Poll) -------------------------
+
+/// A one-shot event: `Async` tasks wait for it without holding a pool
+/// thread (their work function returns `.pending` until it opens). The
+/// latches are static, so a task's work function - which may run again
+/// late, after a wake that comes after the task was aborted - never finds
+/// one gone.
+const Latch = struct {
+    mutex: std.Io.Mutex = .init,
+    state: union(enum) { closed, open: u32, failed } = .closed,
+    /// The wakers of the tasks that wait, each once.
+    wakers: std.ArrayList(napi.Waker) = .empty,
+    /// How many times work functions ran against it.
+    runs: u32 = 0,
+
+    fn set(latch: *Latch, state: @FieldType(Latch, "state")) void {
+        latch.mutex.lockUncancelable(io);
+        defer latch.mutex.unlock(io);
+        latch.state = state;
+        // (Waking under the lock is fine: `wake` never runs the task.)
+        for (latch.wakers.items) |waker| waker.wake();
+        latch.wakers.clearRetainingCapacity();
+    }
+
+    /// With the lock held: what a waiting work function returns.
+    fn poll(latch: *Latch, waker: napi.Waker) !napi.Poll(u32) {
+        latch.runs += 1;
+        switch (latch.state) {
+            .open => |value| return .{ .ready = value },
+            .failed => return error.LatchFailed,
+            .closed => {},
+        }
+        for (latch.wakers.items) |registered| {
+            if (registered.hub == waker.hub) break;
+        } else try latch.wakers.append(napi.allocator, waker);
+        return .pending;
+    }
+};
+
+var latches: [8]Latch = @splat(.{});
+
+fn latchAt(id: u32) !*Latch {
+    if (id >= latches.len) return error.NoSuchLatch;
+    return &latches[id];
+}
+
+fn latchWaitWork(token: napi.CancelToken, waker: napi.Waker, latch: *Latch) !napi.Poll(u32) {
+    // (Not reached for a parked task that is aborted: it is never run
+    // again. A run that is under way when the abort comes can stop early.)
+    if (token.isCancelled()) return error.Cancelled;
+    latch.mutex.lockUncancelable(io);
+    defer latch.mutex.unlock(io);
+    return latch.poll(waker);
+}
+
+/// Resolves with the latch's value once it opens; waits without a thread.
+pub fn latchWait(id: u32, signal: ?napi.AbortSignal) !napi.Async(u32) {
+    return napi.Async(u32).spawn(latchWaitWork, .{try latchAt(id)}).cancelOn(signal);
+}
+
+fn latchTextWork(alloc: std.mem.Allocator, waker: napi.Waker, latch: *Latch, prefix: []const u8) !napi.Poll([]const u8) {
+    const value = value: {
+        latch.mutex.lockUncancelable(io);
+        defer latch.mutex.unlock(io);
+        break :value switch (try latch.poll(waker)) {
+            .pending => return .pending,
+            .ready => |value| value,
+        };
+    };
+    // The argument and the result live in the task's arena, across runs.
+    return .{ .ready = try std.fmt.allocPrint(alloc, "{s}{d}", .{ prefix, value }) };
+}
+
+/// `prefix` followed by the latch's value, once it opens.
+pub fn latchText(id: u32, prefix: []const u8) !napi.Async([]const u8) {
+    return .spawn(latchTextWork, .{ try latchAt(id), prefix });
+}
+
+/// Opens the latch: every task waiting on it resolves with `value`.
+pub fn latchOpen(id: u32, value: u32) !void {
+    (try latchAt(id)).set(.{ .open = value });
+}
+
+fn openLatch(latch: *Latch, value: u32) void {
+    latch.set(.{ .open = value });
+}
+
+/// Opens the latch from a thread of its own: the wakes come from there.
+pub fn latchOpenFromThread(id: u32, value: u32) !void {
+    try napi.spawnDetached(openLatch, .{ try latchAt(id), value });
+}
+
+/// Fails the latch: every task waiting on it rejects with `LatchFailed`.
+pub fn latchFail(id: u32) !void {
+    (try latchAt(id)).set(.failed);
+}
+
+/// Closes the latch again and forgets its waiters.
+pub fn latchReset(id: u32) !void {
+    const latch = try latchAt(id);
+    latch.mutex.lockUncancelable(io);
+    defer latch.mutex.unlock(io);
+    latch.state = .closed;
+    latch.wakers.clearRetainingCapacity();
+    latch.runs = 0;
+}
+
+/// Tasks registered on the latch since it was last opened or reset.
+pub fn latchWaiting(id: u32) !u32 {
+    const latch = try latchAt(id);
+    latch.mutex.lockUncancelable(io);
+    defer latch.mutex.unlock(io);
+    return @intCast(latch.wakers.items.len);
+}
+
+/// Runs of the work functions waiting on the latch since its last reset.
+pub fn latchRuns(id: u32) !u32 {
+    const latch = try latchAt(id);
+    latch.mutex.lockUncancelable(io);
+    defer latch.mutex.unlock(io);
+    return latch.runs;
+}
+
+fn selfWakeWork(waker: napi.Waker, runs: *u32, times: u32) napi.Poll(u32) {
+    runs.* += 1;
+    if (runs.* >= times) return .{ .ready = runs.* };
+    // A wake that comes before the run has even returned `.pending`.
+    waker.wake();
+    return .pending;
+}
+
+/// Runs `times` times, each run waking itself before it returns
+/// `.pending`: the wake must not be lost. Resolves with the number of runs.
+pub fn selfWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
+    // (State across runs, in the task's arena.)
+    const runs = try alloc.create(u32);
+    runs.* = 0;
+    return .spawn(selfWakeWork, .{ runs, times });
+}
+
+fn wakeAndSignal(waker: napi.Waker, done: *std.atomic.Value(bool)) void {
+    waker.wake();
+    done.store(true, .release);
+}
+
+fn threadWakeWork(waker: napi.Waker, runs: *u32, times: u32) !napi.Poll(u32) {
+    runs.* += 1;
+    if (runs.* >= times) return .{ .ready = runs.* };
+    // The same, the wake coming from another thread.
+    var done = std.atomic.Value(bool).init(false);
+    try napi.spawnDetached(wakeAndSignal, .{ waker, &done });
+    while (!done.load(.acquire)) std.atomic.spinLoopHint();
+    return .pending;
+}
+
+/// Like `selfWakeAsync`, each wake coming from a thread of its own.
+pub fn threadWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
+    const runs = try alloc.create(u32);
+    runs.* = 0;
+    return .spawn(threadWakeWork, .{ runs, times });
 }
 
 comptime {

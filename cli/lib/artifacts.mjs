@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
-import { EMNAPI_DEPENDENCIES, EMNAPI_THREADS_DEPENDENCIES, loaderName, wasmLoaderFiles } from './wasm.mjs'
+import { EMNAPI_DEPENDENCIES, EMNAPI_THREADS_DEPENDENCIES, wasmLoaderFiles, wasmPackageEntries } from './wasm.mjs'
 
 /** The npm package that carries the binary of one target. */
 export function platformPackageName(pkg, id) {
@@ -26,13 +26,17 @@ export function packageFiles(project, target) {
  * `npm install` downloads only the binary matching the user's machine.
  *
  * A WebAssembly target's package fits every machine (no `os` or `cpu`):
- * it holds the `.wasm`, the loader that is its `main` (and, threaded, the
- * worker script), and depends on emnapi. The generated index.js falls
- * back to it where no native package fits.
+ * it holds the `.wasm`, the Node.js loader that is its `main` and its
+ * "node" export, the browser loader (an ES module) that is its "browser"
+ * export (and, threaded, the worker script of each), and depends on
+ * emnapi. The generated index.js falls back to it where no native package
+ * fits; the generated browser.mjs imports it.
  *
- *   npm/wasm32-wasi/package.json     { main: "<name>.wasm32-wasi.cjs", dependencies: { "@emnapi/core", ... } }
+ *   npm/wasm32-wasi/package.json     { main: "<name>.wasm32-wasi.cjs", exports: { node, browser, ... },
+ *                                      dependencies: { "@emnapi/core", ... } }
  *   npm/wasm32-wasi/<name>.wasm32-wasi.wasm
  *   npm/wasm32-wasi/<name>.wasm32-wasi.cjs
+ *   npm/wasm32-wasi/<name>.wasm32-wasi.browser.mjs
  */
 export function artifacts(options) {
   const project = loadProject(resolve(options.cwd ?? '.'))
@@ -55,7 +59,7 @@ export function artifacts(options) {
       ...(target.os ? { os: [target.os] } : {}),
       ...(target.cpu ? { cpu: target.cpu } : {}),
       ...(target.libc ? { libc: [target.libc] } : {}),
-      main: target.wasm ? loaderName(addonName, target) : binary,
+      ...(target.wasm ? wasmPackageEntries(addonName, target) : { main: binary }),
       files: packageFiles(project, target),
       ...(target.wasm ? { dependencies: target.threads ? EMNAPI_THREADS_DEPENDENCIES : EMNAPI_DEPENDENCIES } : {}),
       license: pkg.license,

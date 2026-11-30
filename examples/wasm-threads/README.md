@@ -23,11 +23,15 @@ What works, with the same source as a native build:
 | `napi.Sink`, `napi.Duplex`, `AsyncIterator` | every step on the pool (`upperStream`) |
 | concurrent `napi.Duplex` (`napi_duplex = .concurrent`) | a read and a write step at the same time on two pool threads, blocking on `memory.atomic.wait32` (`loopback`); `abort` runs on the JS thread, where the example only takes a spin lock, never waits. With `napi.Poll` / `napi.Waker` (1.5) steps wait without a thread: six `mailbox()` reads park at once on the pool's two threads |
 | `napi.AsyncIterator` with `napi.Poll` (1.6) | `Bell.rings(n)`: `next` waits for `ring()` without a thread; six iterators park at once on the pool's two threads, and `return()` ends a parked step |
+| `napi.Async` with `napi.Poll` (1.7) | `gateWait(signal)`: the work function returns `.pending` until `gateSet(value)`; ten tasks park at once on the pool's two threads, and aborting a parked one rejects it with the reason |
 | `std.Thread.spawn(napi.thread_config, f, args)` + `join()` | threads you manage yourself |
 
 `load.cjs` and `worker.cjs` are a complete loader: the first creates the
-shared memory and starts a `worker_threads` worker (running the second) for
-every wasm thread.
+shared memory - with the bounds it reads from the module's import of
+`env.memory` - and starts a `worker_threads` worker (running the second) for
+every wasm thread. The CLI generates the same loader for a
+`wasm32-wasi-threads` package, plus an ES module and a module-worker script
+for browsers and bundlers.
 
 ## Things to know
 
@@ -41,7 +45,10 @@ every wasm thread.
   worker with its own module instance.
 - **Memory bounds are fixed at link time** (`wasm_initial_memory`,
   `wasm_max_memory` in `addAddon`, 32 MiB / 1 GiB by default); the loader
-  must create the shared memory with matching bounds.
+  must create the shared memory with compatible bounds. `load.cjs` reads
+  them from the module (from 1.7; `WebAssembly.Module.imports()` does not
+  report limits, so it parses the import section) and takes
+  `{ initialMemory, maxMemory }` in bytes as overrides.
 - The standard library has no allocator for threaded wasm, so napi-zig
   ships one (`src/core/wasm_heap.zig`) and installs it as the page allocator.
 - Each `load()` is an instance of its own, with its own memory: a worker

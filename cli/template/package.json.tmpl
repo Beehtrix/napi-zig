@@ -4,9 +4,20 @@
   "description": "A Node.js addon written in Zig",
   "main": "index.js",
   "types": "index.d.ts",
+  "browser": "browser.mjs",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "node": "./index.js",
+      "browser": "./browser.mjs",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
     "index.js",
-    "index.d.ts"
+    "index.d.ts",
+    "browser.mjs"
   ],
   "napi": {
     "name": "{{ADDON_NAME}}",
@@ -21,7 +32,7 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "@hunghg255/napi-zig-cli": "^1.6.0"
+    "@hunghg255/napi-zig-cli": "^1.7.0"
   },
   "license": "MIT"
 }

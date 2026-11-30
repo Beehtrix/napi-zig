@@ -6,6 +6,13 @@
 // threaded build needs SharedArrayBuffer), opens the pages in this directory
 // in headless browsers through Playwright, and checks what they report.
 //
+// Besides the hand-written pages, the same two modules are loaded through
+// the browser entries that the CLI generates for its wasm packages
+// (`<name>.<target>.browser.mjs`, served under /pkg/<target>/ the way the
+// package lays them out). Those import emnapi by package name, as a bundler
+// would resolve it; the server rewrites the bare specifiers to the files in
+// node_modules, as a bundler's dev server does.
+//
 // Every browser engine Playwright has installed is tested: Chromium,
 // Firefox and WebKit. NAPI_ZIG_BROWSERS=firefox,webkit picks some, and
 // then a missing one is a failure rather than a skip.
@@ -16,10 +23,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { wasmLoaderFiles } from '../../cli/lib/wasm.mjs'
+import { findTarget } from '../../cli/lib/targets.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../..', import.meta.url))
@@ -58,10 +67,42 @@ function unavailable(name) {
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' }
 
+// The CLI's loaders for the two modules, as `napi-zig build` writes them
+// next to `<name>.<target>.wasm`: { '/pkg/<target>/<file>': text }.
+const generated = {}
+for (const [addonName, id] of [['wasm', 'wasm32-wasi'], ['wasm-threads', 'wasm32-wasi-threads']]) {
+  for (const [file, text] of Object.entries(wasmLoaderFiles({ addonName, wasm: {} }, findTarget(id)))) generated[`/pkg/${id}/${file}`] = text
+}
+
+// Bare specifiers -> files, for ES modules served as they are.
+const BARE = {
+  '@emnapi/core': '/node_modules/@emnapi/core/dist/emnapi-core.mjs',
+  '@emnapi/runtime': '/node_modules/@emnapi/runtime/dist/emnapi.mjs',
+  '@emnapi/wasi-threads': '/node_modules/@emnapi/wasi-threads/dist/wasi-threads.mjs',
+}
+const resolveBare = (text) =>
+  text.replace(/(\bfrom\s*|\bimport\s*\(?\s*)(['"])(@emnapi\/(?:core|runtime|wasi-threads))\2/g, (_, keyword, quote, name) => `${keyword}${quote}${BARE[name]}${quote}`)
+
 function startServer() {
-  const addons = { '/addon/wasm.wasm': wasmPath, '/addon/wasm-threads.wasm': threadsPath }
+  const addons = {
+    '/addon/wasm.wasm': wasmPath,
+    '/addon/wasm-threads.wasm': threadsPath,
+    '/pkg/wasm32-wasi/wasm.wasm32-wasi.wasm': wasmPath,
+    '/pkg/wasm32-wasi-threads/wasm-threads.wasm32-wasi-threads.wasm': threadsPath,
+  }
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://localhost')
+    const headers = (file) => ({
+      'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream',
+      // Cross-origin isolation: required for SharedArrayBuffer.
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cache-Control': 'no-store',
+    })
+    if (generated[url.pathname] !== undefined) {
+      response.writeHead(200, headers(url.pathname)).end(resolveBare(generated[url.pathname]))
+      return
+    }
     // Only files inside the repository (and the two built modules) are served.
     const candidate = normalize(join(root, decodeURIComponent(url.pathname)))
     const file = addons[url.pathname] ?? (candidate.startsWith(root.endsWith(sep) ? root : root + sep) ? candidate : null)
@@ -69,14 +110,9 @@ function startServer() {
       response.writeHead(404).end('not found')
       return
     }
-    response.writeHead(200, {
-      'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream',
-      // Cross-origin isolation: required for SharedArrayBuffer.
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-      'Cache-Control': 'no-store',
-    })
-    createReadStream(file).pipe(response)
+    response.writeHead(200, headers(file))
+    if (extname(file) === '.mjs') response.end(resolveBare(readFileSync(file, 'utf8')))
+    else createReadStream(file).pipe(response)
   })
   return new Promise((done) => server.listen(0, '127.0.0.1', () => done(server)))
 }
@@ -121,7 +157,7 @@ for (const name of engines) {
         assert.ok(result.exports.includes('Counter'))
       })
 
-      await t.test('threaded module in a worker: Async, pool, cancellation, ThreadsafeFunction, streams', async () => {
+      await t.test('threaded module in a worker: Async (also polling), pool, cancellation, ThreadsafeFunction, streams', async () => {
         const result = await reportFrom(browser, origin, '/tests/browser/threads.html')
         assert.equal(result.isolated, true, 'the page must be cross-origin isolated')
         assert.equal(result.sum, 5)
@@ -142,6 +178,34 @@ for (const name of engines) {
         assert.deepEqual(result.mailboxes, ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'])
         assert.equal(result.bells_parked, 6, 'six iterator steps parked on a pool of two threads')
         assert.deepEqual(result.bells, [1, 1, 1, 1, 1, 1])
+        assert.equal(result.gate_parked, 7, 'seven Async tasks parked on a pool of two threads')
+        assert.equal(result.fib_while_gated, 6765, 'the pool is free while they wait')
+        assert.equal(result.gate_aborted, 'closed')
+        assert.deepEqual(result.gate, [3, 3, 3, 3, 3, 3])
+      })
+
+      await t.test('the CLI\'s browser entry of a wasm32-wasi package, on the page', async () => {
+        const result = await reportFrom(browser, origin, '/tests/browser/package.html')
+        assert.equal(result.sum, 5)
+        assert.equal(result.greet, 'Hello, package!')
+        assert.deepEqual(result.counter, [42, true])
+        assert.deepEqual(result.thrown, { name: 'Error', code: 'EmptyName' })
+        assert.equal(result.another, 7, 'load() makes another instance')
+        assert.equal(result.separate, true)
+      })
+
+      await t.test('the CLI\'s browser entry of a wasm32-wasi-threads package, in a module worker', async () => {
+        const result = await reportFrom(browser, origin, '/tests/browser/package-threads.html')
+        assert.equal(result.isolated, true, 'the page must be cross-origin isolated')
+        assert.equal(result.sum, 5)
+        assert.equal(result.fib, 6765)
+        assert.deepEqual(result.pooled, Array(6).fill(50000))
+        assert.ok(result.peak >= 1 && result.peak <= 2, `peak ${result.peak}`)
+        assert.equal(result.aborted, 'AbortError')
+        assert.deepEqual(result.countdown, [2, 1, 0])
+        assert.equal(result.stream, 'BUNDLED')
+        assert.equal(result.gate_parked, 4)
+        assert.deepEqual(result.gate, [8, 8, 8, 8])
       })
     } finally {
       await browser?.close()
