@@ -1,6 +1,6 @@
 {
   "name": "@napi-zig/cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Command line tool for napi-zig: scaffold, build, cross-compile and publish Node.js native addons written in Zig",
   "keywords": [
     "napi",

@@ -5,6 +5,48 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.1.0]
+
+### Added
+- **Threads on WebAssembly.** Targeting `wasm32-wasi` with the `atomics`
+  feature (CLI target `wasm32-wasi-threads`) builds a threaded module in
+  which `napi.Async`, `napi.ThreadsafeFunction` and `std.Thread` work, with
+  an emnapi loader in `examples/wasm-threads`. Experimental.
+- `napi.spawnDetached(func, args)`: fire-and-forget threads that are also
+  safe on wasi-threads, and `napi.thread_config` for threads you join.
+- **`napi-sys` module**: the raw Node-API declarations, importable on their
+  own (`@import("napi-sys")`) and exposed as `napi.sys`.
+- Dynamic host binding finds Node-API in any loaded module of the process
+  (`K32EnumProcessModules` fallback), reports where it was found
+  (`sys.hostSource()`), and turns a function the host lacks into an error
+  that names it instead of a crash.
+- `examples/buffer` shows explicit SIMD for hot loops over large buffers;
+  the benchmark's 64 KiB buffer workload is now 1.5x faster than
+  auto-vectorized C.
+- Community files: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`,
+  issue and pull request templates, `CODEOWNERS`, `.editorconfig`.
+
+### Changed
+- **Repository layout.** The library is organised in layers under `src/`
+  (`sys`, `core`, `convert`, `types`, `async`, `binding`, `typegen`); the
+  build helper moved to `build/addon.zig`; the single showcase example was
+  split into `basic`, `class`, `async`, `buffer`, `electron`, `wasm` and
+  `wasm-threads`; shared test tooling lives in `tests/`. Nothing changes for
+  users: `@import("napi")`, `napi.addAddon` and the CLI are as in 1.0.
+- `host_binding = .dynamic` is now part of the stable API.
+- `napi.Buffer` parameters cost one Node-API call instead of two.
+
+### Deprecated
+- `napi.c` is now an alias of `napi.sys`. It keeps working.
+
+### Migration notes
+- Code that imported napi-zig's source files by path (never part of the
+  public API) must follow the new paths, e.g. `src/c.zig` is now
+  `src/sys/sys.zig`.
+- The optional development dependencies moved from `examples/basic` and
+  `test/wasm` to one `package.json` at the repository root: run
+  `npm install` there.
+
 ## [1.0.0]
 
 First stable release. The 0.x entries below were development milestones on

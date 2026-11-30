@@ -19,9 +19,9 @@ errors, callbacks, buffers, classes.
 
 Limitations:
 
-- single-threaded: no `std.Thread`, so `napi.Async` and
-  `napi.ThreadsafeFunction` are not usable (emnapi needs a threaded build
-  and its C support library for those);
+- single-threaded: no `std.Thread`, `napi.Async` or
+  `napi.ThreadsafeFunction`. For those, build the threaded flavour - see
+  [../wasm-threads](../wasm-threads/README.md);
 - the two Node-API functions emnapi implements in C
   (`napi_get_last_error_info`, `napi_get_node_version`) are unavailable, so
   failed Node-API calls report a generic message;

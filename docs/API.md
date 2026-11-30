@@ -6,7 +6,7 @@ major release) or **experimental** (may change in a minor release; pin the
 exact version if you depend on it).
 
 Anything not listed here - in particular everything reachable only through
-file imports such as `@import("class.zig")`, the layout of instance boxes,
+file imports such as `@import("binding/class.zig")`, the layout of instance boxes,
 and the `napi.config`/`napi.typegen`/`napi.convert` namespaces beyond the
 functions named below - is internal.
 
@@ -60,6 +60,7 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
+| `napi.spawnDetached(f, args)`, `napi.thread_config` | Portable fire-and-forget threads; spawn options for threads you join yourself (1.1) |
 | `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
 | custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
 
@@ -69,7 +70,8 @@ numbers, `err.code` = Zig error name for error unions).
 | --- | --- |
 | `napi.addAddon(b, options)` | Options: `name`, `root_source_file`, `target`, `optimize`, `napi`, `imports`, `dts`, `napi_version`, `host_binding`, `link_libc`, `strip` |
 | `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`; `install(b)`, `installTo(b, step, dir)` |
-| `HostBinding` | `.import` (default), `.dynamic` |
+| `HostBinding` | `.import` (default), `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in this mode on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. (Electron itself is not part of CI.) |
+| Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix |
 | Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu` |
 
@@ -86,9 +88,10 @@ environment variables.
 
 | API | Why |
 | --- | --- |
-| `wasm32-wasi` target (`addAddon` and the CLI's `wasm32-wasi` id) | Depends on emnapi's contract; single-threaded, so no `Async`/`ThreadsafeFunction`. See [test/wasm/README.md](../test/wasm/README.md). |
-| `host_binding = .dynamic` on Windows | Implemented and cross-compiled, and the same mechanism passes the full test suite on Linux, but it has not been run on a Windows host or under Electron yet. |
-| `napi.c` (raw Node-API declarations) and `napi.c.sig` | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
+| Threaded WebAssembly: `wasm32-wasi` with `atomics` (`wasm32-wasi-threads` in the CLI), `wasm_initial_memory` / `wasm_max_memory` | New in 1.1. `Async`, `ThreadsafeFunction` and `spawnDetached` work; one thread per task, no pool. See [examples/wasm-threads](../examples/wasm-threads/README.md). |
+| `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
+| `wasm32-wasi` target (`addAddon` and the CLI's `wasm32-wasi` id) | Depends on emnapi's contract; single-threaded, so no `Async`/`ThreadsafeFunction`. See [examples/wasm/README.md](../examples/wasm/README.md). |
+| `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
 | `napi.Class(T)` (`define`, `unwrap`, `wrapNew`, `existing`) | Escape hatch for manual class handling; the automatic path is the stable one. |
 | `napi.typegen` (`describe`, `render`, `declarations`, `SourceInfo`) | The generated `.d.ts` *content* for stable features is stable; this Zig API for producing it is not. |
 | `napi.convert` (`canConvert`, `problem`, `isSupported`, ...) | Introspection helpers used by the framework itself. |

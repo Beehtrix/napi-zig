@@ -5,44 +5,81 @@ layer and no code generator for bindings: every binding is derived at compile
 time from `@typeInfo` of the user's root module.
 
 ```
-user code (plain Zig)            napi-zig (comptime)                Node.js
----------------------            ---------------------------        ----------------
-pub fn sum(a: i32, b: i32) i32   module.zig   walk pub decls   -->  napi_register_module_v1
-pub const Counter = struct {..}  function.zig fn  -> napi_callback
-pub fn heavy() napi.Async(u64)   class.zig    struct -> napi_define_class + napi_wrap
-                                 convert.zig  Zig <-> JS values
-                                 async.zig    Async(T) -> Promise (libuv pool)
-                                 tsfn.zig     ThreadsafeFunction(Args)
-                                 typegen.zig  same reflection -> index.d.ts
+user code (plain Zig)            napi-zig (comptime)                          Node.js
+---------------------            ------------------------------------         ----------------
+pub fn sum(a: i32, b: i32) i32   binding/module.zig   walk pub decls     -->  napi_register_module_v1
+pub const Counter = struct {..}  binding/function.zig fn -> napi_callback
+pub fn heavy() napi.Async(u64)   binding/class.zig    struct -> class
+                                 convert/convert.zig  Zig <-> JS values
+                                 async/work.zig       Async(T) -> Promise
+                                 typegen/typegen.zig  same reflection -> index.d.ts
+```
+
+## Layers
+
+The library is a stack of layers; a file only imports from its own layer or
+the ones below it. (Two deliberate exceptions, both comptime-only: the
+conversion engine asks `binding/class.zig` whether a struct is a class, and
+function wrapping asks `async/work.zig` whether a return type is a task.)
+
+```
+            typegen/        .d.ts model, source parser, host executable
+               |
+            binding/        function wrapping, classes, module registration
+           /        \
+      async/        types/  Async, promises, thread-safe functions | Buffer, Date, Map, ...
+           \        /
+            convert/        the type-directed conversion engine
+               |
+            core/           Env, Value, config, naming, wasm heap
+               |
+            sys/            the raw Node-API C ABI          (also the standalone `napi-sys` module)
 ```
 
 ## Module boundaries
 
-| File | Responsibility | Depends on |
-| --- | --- | --- |
-| `src/c.zig` | The Node-API C ABI, declared by hand as a table of function types (`c.sig`) with generated call wrappers (no `@cImport`, so no C toolchain/header is needed). Also the dynamic host binding (`bindHost`). | config |
-| `src/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, per-env instance data. | c |
-| `src/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref` for persistent references. `This` marker. | c, env |
-| `src/config.zig` | Build options (`typegen`, `napi_version`) and the root-overridable `allocator`. | - |
-| `src/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `isSupported(T)`. Pure comptime dispatch on `@typeInfo`. | c, env, value, types, class |
-| `src/types.zig` | Wrapper types with custom conversions: `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `BigInt(T)`, `Date`, `Record(T)`, `Map(K, V)`, `Function(Signature)`. | c, env, value, convert |
-| `src/function.zig` | `callback(fn, Self)` turns any Zig function or method into a `napi_callback`: argument decoding, injected parameters (`Env`, `Allocator`, `This`), per-call arena, error union -> JS exception. | convert, async |
-| `src/class.zig` | `Class(T)`: struct -> JS class. Constructor from `init`, methods from pub fns, accessors from fields and `napi_accessors`, `napi_extends`, finalizer -> `deinit`. `Reference(T)`. | function, convert |
-| `src/async.zig` | `Async(T)`: a task run on the libuv thread pool, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken` cancellation. | convert |
-| `src/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). | convert, value |
-| `src/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. | convert |
-| `src/tsfn.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. | convert |
-| `src/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. | function, class, convert |
-| `src/naming.zig` | Comptime `snake_case` -> `camelCase` mapping shared by runtime binding and typegen. | - |
-| `src/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses (`module.declKind`, `class.memberKind`, `function.paramKind`). `render`: prints it as `.d.ts`. | naming, convert, class, function, module |
-| `src/typegen_source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast` (reflection does not expose them). | - |
-| `src/typegen_main.zig` | Host executable run by the build: `typegen <out.d.ts> [root.zig]`. | typegen |
-| `build.zig` | Exposes the `napi` module and the public build helper `addAddon`. | - |
+| File | Responsibility |
+| --- | --- |
+| **`src/sys/`** | **Module `napi-sys`: no dependencies, usable on its own.** |
+| `sys/sys.zig` | The Node-API C ABI, declared by hand: types, a table of function types (`sig`), and generated call wrappers (`tools/gen_c_wrappers.py`). No `@cImport`, so no C toolchain or header is needed. Also `bindHost()` for dynamic host binding. |
+| `sys/host.zig` | Finds the module of the running process that provides Node-API (executable, `node.dll`/`libnode.dll`, module scan; `dlsym` on POSIX). |
+| **`src/core/`** | |
+| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data. |
+| `core/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref`, `This`. |
+| `core/config.zig` | Build options (`typegen`, `napi_version`, `dynamic_host`) and the root-overridable `allocator`. |
+| `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
+| `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
+| **`src/convert/`** | |
+| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. |
+| **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
+| `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`. |
+| `types/bigint.zig`, `types/date.zig`, `types/collections.zig` | `BigInt(T)`; `Date`; `Record(T)`, `Map(K, V)`. |
+| `types/js_function.zig` | `Function(Signature)`: a typed handle to a JS function. |
+| `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
+| **`src/async/`** | |
+| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`. libuv pool natively, one thread per task on threaded wasm. |
+| `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
+| `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
+| `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads. |
+| **`src/binding/`** | |
+| `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
+| `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field and `napi_accessors` properties, `napi_extends`, `deinit`). `Reference(T)`. |
+| `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. |
+| **`src/typegen/`** | |
+| `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
+| `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
+| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> [root.zig]`. |
+| **Roots** | |
+| `src/napi.zig` | The public API: re-exports of everything above. |
+| `src/wasm_threads_root.zig` | Root file placed in front of an addon in threaded wasm builds (installs the page allocator). |
+| **`build/`** | **Build-time code, not part of the library.** |
+| `build/addon.zig` | `addAddon`, `Addon`, `AddonOptions`: `.node` / `.wasm` output, typegen step, Windows import library. Re-exported by `build.zig`. |
+| `build/dev.zig` | Steps for developing napi-zig: unit tests, compile-error fixtures, examples and their Node.js suites, wasm, benchmarks. |
 
 ### Key interfaces
 
 ```zig
-// convert.zig
+// convert/convert.zig
 pub fn fromJs(comptime T: type, env: Env, v: c.napi_value, arena: Allocator) Error!T
 pub fn toJs(env: Env, value: anytype) Error!c.napi_value
 pub fn isSupported(comptime T: type) bool
@@ -51,21 +88,21 @@ pub fn isSupported(comptime T: type) bool
 pub fn fromNapi(env: Env, v: c.napi_value, arena: Allocator) Error!@This()
 pub fn toNapi(self: @This(), env: Env) Error!c.napi_value
 pub const napi_ts = .{ .literal = "..." };     // what typegen prints; also .promise = T, .function = fn (...) R
-pub fn napiAbandon(self: @This()) void         // optional: release a resource if the call is aborted
+pub fn napiAbandon(self: @This(), env: Env) void        // optional: release a resource if the call is aborted
 
-// function.zig
+// binding/function.zig
 pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback
 pub fn invoke(comptime func, comptime Self: ?type, env, info, arena) !Payload(func)
 pub fn paramKind(comptime P: type, index, Self) ParamKind   // .js | .env | .allocator | .this | .self
 
-// class.zig
+// binding/class.zig
 pub fn isClass(comptime T: type) bool          // struct with fields (or init) and at least one pub fn
 pub fn Class(comptime T: type) type            // .define(env), .unwrap(env, v), .wrapNew(env, T)
 
-// module.zig
+// binding/module.zig
 pub fn module(comptime Root: type) void        // call inside `comptime { ... }`
 
-// typegen.zig
+// typegen/typegen.zig
 pub fn describe(comptime Root: type) []const Decl
 pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo) !void
 pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
@@ -90,10 +127,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 5. **Late symbol binding.** `.node` files leave `napi_*` undefined on ELF/Mach-O
    (resolved from the host process). On Windows an import library is generated
    from the vendored `.def` files with `zig dlltool`. With
-   `host_binding = .dynamic` nothing is imported at all: `c.bindHost()` looks
-   every function up in the running process (`GetProcAddress` on the host
-   executable / `dlsym`), which is what makes an addon independent of the
-   host's file name (Electron).
+   `host_binding = .dynamic` nothing is imported at all: `sys.bindHost()`
+   locates the module that provides Node-API (`sys/host.zig`) and resolves
+   every function from it, which is what makes an addon independent of the
+   host's file name (Electron). Functions the host lacks get a stub that
+   fails with a status, so a missing function is an error message, not a
+   crash.
 6. **Typegen runs the same reflection on the host.** The addon root is compiled
    into a small host executable with the `napi` module in `typegen` mode (no
    exported symbols, no `napi_*` references); it prints the `.d.ts`.
@@ -116,6 +155,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 11. **Identity of instances.** A per-env map from native address to a weak
     reference makes `return self;` (a `*T`) resolve to the JS object that
     already wraps it.
+12. **Threads on WebAssembly without libc.** Zig's wasi-libc only stubs
+    pthreads, so the threaded wasm build links no libc and cannot use
+    emnapi's C thread pool. `Async` gives each task a `std.Thread` and
+    reports back through a thread-safe function; `spawnDetached` joins
+    finished threads lazily because a detached wasi thread frees its own
+    stack; the allocator and the page allocator are napi-zig's own.
 
 ## Lifetimes
 
@@ -168,14 +213,37 @@ type names and `ALL_CAPS` constants are kept.
 ## Repository layout
 
 ```
-build.zig, build.zig.zon     package + addAddon() build helper
-src/                         the napi module
-vendor/node-api-headers/     upstream headers + .def files (MIT)
-examples/basic/              example addon + node:test suite (all features)
-test/compile_errors/         addons that must fail to compile, with expected messages
-test/wasm/                   WebAssembly fixture, emnapi loader and test
+build.zig, build.zig.zon     package entry point: modules `napi`, `napi-sys`; re-exports build/addon.zig
+build/                       addon.zig (public build API), dev.zig (this repository's own steps)
+src/                         the library, in layers (see above)
+examples/
+  basic/                     functions, strings, structs, enums, unions, errors, callbacks, Date/Record/Map, iterators
+  class/                     classes, computed properties, inheritance, references
+  async/                     Async, cancellation, promises, thread-safe functions, cleanup hooks
+  buffer/                    Buffer, typed arrays, zero-copy results, SIMD
+  electron/                  dynamic host binding (Electron, renamed hosts)
+  wasm/                      WebAssembly through emnapi
+  wasm-threads/              threads on WebAssembly (wasi-threads)
+    each: build.zig + build.zig.zon (standalone project), src/lib.zig, test/*.test.mjs, load.mjs, types/usage.ts
+tests/
+  run.mjs                    Node.js test runner used by `zig build test-node`
+  typecheck.mjs              compiles an example's types/usage.ts against its generated index.d.ts
+  compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
-cli/                         @napi-zig/cli: new / build / artifacts / publish
-tools/gen_c_wrappers.py      regenerates the call wrappers in src/c.zig
+cli/                         @napi-zig/cli: new / build / artifacts / publish (bin, lib, template, test)
+tools/gen_c_wrappers.py      regenerates the call wrappers in src/sys/sys.zig
 docs/API.md                  public API: stable vs experimental
+vendor/node-api-headers/     upstream headers + .def files (MIT)
+package.json                 optional dev dependencies (TypeScript, emnapi); not a published package
 ```
+
+Where do tests live?
+
+| What | Where | Run with |
+| --- | --- | --- |
+| Unit tests of pure Zig logic | next to the code (`test` blocks in `src/`) | `zig build test-unit` |
+| Expected compile errors | `tests/compile_errors/` | `zig build test-unit` |
+| End-to-end behaviour | `examples/<name>/test/` | `zig build test-node`, `test-node-dynamic` |
+| Generated `.d.ts` | `examples/<name>/types/usage.ts` | part of the suites above |
+| WebAssembly | `examples/wasm*/test/` | `zig build test-wasm` |
+| CLI | `cli/test/` | `cd cli && npm test` |
