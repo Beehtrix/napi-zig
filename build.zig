@@ -230,6 +230,11 @@ pub fn build(b: *std.Build) void {
     });
     napi_module.addOptions("napi_build_options", build_options);
 
+    // Everything below is for developing napi-zig itself. When the package
+    // is fetched as a dependency it ships without examples, tests and
+    // benchmarks (see `.paths` in build.zig.zon), so stop here.
+    if (b.pkg_hash.len != 0) return;
+
     // Unit tests (pure Zig: naming, typegen, cloning; no node required).
     const unit_tests = b.addTest(.{ .root_module = napi_module });
     const run_unit_tests = b.addRunArtifact(unit_tests);

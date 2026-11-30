@@ -1,0 +1,104 @@
+# API reference and stability
+
+napi-zig follows semantic versioning from 1.0.0. This page lists the public
+surface and says, for each part, whether it is **stable** (changes only in a
+major release) or **experimental** (may change in a minor release; pin the
+exact version if you depend on it).
+
+Anything not listed here - in particular everything reachable only through
+file imports such as `@import("class.zig")`, the layout of instance boxes,
+and the `napi.config`/`napi.typegen`/`napi.convert` namespaces beyond the
+functions named below - is internal.
+
+## Stable
+
+### Registration and conventions
+
+| API | Notes |
+| --- | --- |
+| `napi.module(@This())` | Registers the pub declarations of the root file. Call once, in a `comptime` block. |
+| pub `fn` | Exported as a JS function. `snake_case` names become `camelCase`. |
+| pub `struct` with fields and a pub fn | Exported as a class: `init` is the constructor, `deinit(self)` / `deinit(self, env)` the finalizer, pub fns are methods (static when they take no `self`), fields are properties (read-only if the type holds pointers, hidden if the name starts with `_`). |
+| pub plain `struct`, `enum`, `union(enum)` | Type-only: appear in the `.d.ts` as `interface` / string union / discriminated union. |
+| other pub values | Exported as constants. |
+| `pub const napi_kind = .object` / `.class` | Overrides the class heuristic for a struct. |
+| `pub const napi_accessors = .{ .name = .{ .get = f, .set = g } }` | Computed properties of a class. |
+| `pub const napi_extends = Base` | Inheritance by composition (the struct must embed exactly one `Base` field). |
+| `pub const napi_allocator: std.mem.Allocator` (root file) | Replaces the allocator napi-zig uses internally. |
+| declarations named `napi_*` | Reserved for napi-zig; never exported. |
+
+### Injected parameters
+
+`napi.Env`, `std.mem.Allocator` (per-call arena), `napi.This`, and a method's
+`self` (`T`, `*T`, `*const T`). They consume no JS argument.
+
+### Type mapping
+
+The table in [ARCHITECTURE.md](../ARCHITECTURE.md#type-mapping) is the
+contract: the JS/TypeScript type each Zig type maps to, including the error
+behaviour (`TypeError` for wrong types, `RangeError` for out-of-range
+numbers, `err.code` = Zig error name for error unions).
+
+### Types and functions
+
+| API | Notes |
+| --- | --- |
+| `napi.Env` | `throw(kind, fmt, args)`, `throwValue`, `throwZigError`, `createZigError`, `takeException`, `isExceptionPending`, `check(status)`, `getUndefined/getNull/getGlobal`, `createString/createObject/createArray`, `typeOf`, `addCleanupHook/removeCleanupHook`, `raw` |
+| `napi.Error`, `napi.ErrorKind` | `error{ PendingException, OutOfMemory }`; `.@"error"`, `.type_error`, `.range_error` |
+| `napi.Value` | `from`, `as`, `typeOf`, `isNullish`, `isArray`, `get/set/has`, `at/setAt/len`, `call`, `ref`; fields `env`, `raw` |
+| `napi.Ref` | `get(env)`, `deinit(env)` |
+| `napi.This` | field `value` |
+| `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | field `data`; zero-copy as input, copied as output |
+| `napi.OwnedBuffer` | fields `data`, `allocator`; zero-copy output |
+| `napi.BigInt(i64 \| u64)` | field `value` |
+| `napi.Date` | field `ms`; `seconds()`, `fromSeconds()` |
+| `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)` |
+| `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()` |
+| `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters |
+| `napi.AbortSignal`, `napi.CancelToken` | `isAborted()`; `isCancelled()` |
+| `napi.Promise(T)`, `napi.Deferred(T)` | `then(ctx, on_resolved, on_rejected)`; `init(env)`, `promise()`, `resolve`, `reject`, `rejectValue` |
+| `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
+| `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
+| `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
+| `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
+| custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
+
+### Build API (`build.zig`)
+
+| API | Notes |
+| --- | --- |
+| `napi.addAddon(b, options)` | Options: `name`, `root_source_file`, `target`, `optimize`, `napi`, `imports`, `dts`, `napi_version`, `host_binding`, `link_libc`, `strip` |
+| `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`; `install(b)`, `installTo(b, step, dir)` |
+| `HostBinding` | `.import` (default), `.dynamic` |
+| Outputs | `<name>.node` and `index.d.ts` in the install prefix |
+| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu` |
+
+### CLI (`@napi-zig/cli`)
+
+Commands `new`, `build`, `artifacts`, `publish`, `targets` and their flags as
+printed by `napi-zig help`; the `napi` section of `package.json` (`name`,
+`targets`, `dts`); output naming `<name>.<target>.node`; the target ids
+listed by `napi-zig targets` (except those marked experimental); the
+`npm/<target>/` package layout; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
+environment variables.
+
+## Experimental
+
+| API | Why |
+| --- | --- |
+| `wasm32-wasi` target (`addAddon` and the CLI's `wasm32-wasi` id) | Depends on emnapi's contract; single-threaded, so no `Async`/`ThreadsafeFunction`. See [test/wasm/README.md](../test/wasm/README.md). |
+| `host_binding = .dynamic` on Windows | Implemented and cross-compiled, and the same mechanism passes the full test suite on Linux, but it has not been run on a Windows host or under Electron yet. |
+| `napi.c` (raw Node-API declarations) and `napi.c.sig` | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
+| `napi.Class(T)` (`define`, `unwrap`, `wrapNew`, `existing`) | Escape hatch for manual class handling; the automatic path is the stable one. |
+| `napi.typegen` (`describe`, `render`, `declarations`, `SourceInfo`) | The generated `.d.ts` *content* for stable features is stable; this Zig API for producing it is not. |
+| `napi.convert` (`canConvert`, `problem`, `isSupported`, ...) | Introspection helpers used by the framework itself. |
+| `napiAbandon(self, env)` hook | Resource release for arguments of aborted calls. |
+| Programmatic CLI API (`import { build } from '@napi-zig/cli'`) | Provided for build scripts; option names may be refined. |
+| `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
+
+## Supported versions
+
+- Zig 0.17.x. Zig's reflection and build APIs changed substantially in 0.17
+  and may change again; each napi-zig minor release names the Zig version it
+  targets.
+- Node.js 18.17 and later (Node-API version 8).

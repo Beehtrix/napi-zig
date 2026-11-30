@@ -1,15 +1,43 @@
 {
   "name": "@napi-zig/cli",
-  "version": "0.1.0",
-  "description": "Command line tool for napi-zig: scaffold, build and package Node.js addons written in Zig",
+  "version": "1.0.0",
+  "description": "Command line tool for napi-zig: scaffold, build, cross-compile and publish Node.js native addons written in Zig",
+  "keywords": [
+    "napi",
+    "node-api",
+    "n-api",
+    "zig",
+    "native",
+    "addon",
+    "node-addon",
+    "cross-compile",
+    "cli"
+  ],
+  "homepage": "https://github.com/hunghg255/napi-zig#readme",
+  "bugs": {
+    "url": "https://github.com/hunghg255/napi-zig/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hunghg255/napi-zig.git",
+    "directory": "cli"
+  },
+  "license": "MIT",
   "type": "module",
   "bin": {
     "napi-zig": "bin/napi-zig.mjs"
   },
+  "main": "./lib/index.mjs",
+  "exports": {
+    ".": "./lib/index.mjs",
+    "./package.json": "./package.json"
+  },
   "files": [
     "bin",
     "lib",
-    "template"
+    "template",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs"
@@ -17,5 +45,7 @@
   "engines": {
     "node": ">=18.17"
   },
-  "license": "MIT"
+  "publishConfig": {
+    "access": "public"
+  }
 }

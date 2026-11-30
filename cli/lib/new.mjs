@@ -6,7 +6,10 @@ import { fileURLToPath } from 'node:url'
 
 const templateDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'template')
 
-export const NAPI_ZIG_URL = 'git+https://github.com/hunghg255/napi-zig'
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+/** The napi-zig Zig package matching this CLI release. */
+export const NAPI_ZIG_URL = `git+https://github.com/hunghg255/napi-zig#v${version}`
 
 const DEFAULT_TARGETS = [
   'linux-x64-gnu',
