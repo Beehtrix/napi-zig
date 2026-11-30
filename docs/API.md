@@ -12,15 +12,26 @@ functions named below - is internal.
 
 ## Stable
 
-1.7 promotes what 1.6 added - `napi.Poll` / `napi.Waker` for the steps of
+1.8 promotes what 1.7 added - `napi.Poll` / `napi.Waker` for the work
+function of a `napi.Async` task, and the browser/bundler entries of the
+CLI's wasm packages (with the `exports` maps and memory bounds read from
+the module) - after a release of green CI on every system, runtime and
+browser; their contract is unchanged in 1.8 (the CLI now also points a
+generated `browser.mjs` at the flavour in `napi.targets`). What 1.8 adds -
+results of thread-safe function calls, `napi.Outcome`, `napi.Captured`,
+`napi_members`, `napi.External`, a `napi.Waker` for `spawnOnPool` - is
+[experimental](#experimental) for a release.
+
+1.7 promoted what 1.6 added - `napi.Poll` / `napi.Waker` for the steps of
 an `AsyncIterator` (`next`) and of a `Sink` (`write`), and a `close` that
 waits, in a `Sink` and in a concurrent duplex - after a release of green CI
 on every system, runtime and browser. Their contract is unchanged in 1.7:
-`Poll` for `napi.Async` (new in 1.7, [experimental](#experimental)) reuses
+`Poll` for `napi.Async` (new in 1.7, stable from 1.8) reuses
 the same wake machinery (`waker.zig`'s hub: epoch, parked bits, one wake
 function per env) without changing it, and adds its own task-side state.
 The 1.7 additions to the CLI's wasm packages - the browser entry, the
-`exports` maps, memory bounds read from the module - are experimental too.
+`exports` maps, memory bounds read from the module - were experimental too
+(stable from 1.8).
 
 1.6 promoted what 1.5 added - steps of a concurrent duplex that wait
 without a thread, `napi.Poll` / `napi.Waker` - after a release of green CI
@@ -90,10 +101,11 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.Date` | field `ms`; `seconds()`, `fromSeconds()` |
 | `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)` |
 | `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()` |
-| `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters (and, from 1.7, a `napi.Waker` with a `napi.Poll(T)` result: see [Experimental](#experimental)) |
+| `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters, and a `napi.Waker` with a `napi.Poll(T)` result (below) |
+| `napi.Poll` for `napi.Async` | A work function may take a `napi.Waker` (injected, like the allocator and `napi.CancelToken`) and return `napi.Poll(T)` / `!napi.Poll(T)`: `.pending` gives its pool thread back and the work function runs again (same arguments, same arena) after `waker.wake()` - from any thread; a wake during the run is not lost, spurious wakes are harmless. A parked task keeps the process alive; aborting its `cancelOn` signal rejects it at once with `signal.reason`, without running it again. The waker may be called at any time while the process lives, even after the task settled (a late wake is ignored), so it can stay registered. Misuse (`Poll` without a `Waker`, the reverse, `napi.Async(napi.Poll(T))`) is a compile error. (1.7; stable from 1.8) |
 | `napi.AbortSignal`, `napi.CancelToken` | `isAborted()`; `isCancelled()` |
 | `napi.Promise(T)`, `napi.Deferred(T)` | `then(ctx, on_resolved, on_rejected)`; `init(env)`, `promise()`, `resolve`, `reject`, `rejectValue` |
-| `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
+| `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` (results of calls: [experimental](#experimental), 1.8) |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
 | `napi.AsyncIterator(Iter)` | fields `state`, `read_ahead` (1.3, default 0); same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration; `deinit` runs on the JS thread (from 1.3). With `read_ahead = n` the producer runs up to `n` items ahead of the consumer and pauses when the buffer is full. (1.2; `next` may also wait without a thread, see `napi.Poll` below) |
@@ -111,7 +123,7 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.spawnDetached(f, args)`, `napi.thread_config` | Portable fire-and-forget threads; spawn options for threads you join yourself (1.1) |
 | `napi.spawnOnPool(env, func, args)` | A fire-and-forget job on the `Async` pool (libuv natively, napi-zig's pool on threaded wasm). (1.3) |
 | `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
-| `napi.createFunction(env, name, func)` | A JS function made at run time from a Zig function, converted like an export (unreleased) |
+| `napi.createFunction(env, name, func)` | A JS function made at run time from a Zig function, converted like an export (1.8) |
 | custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
 
 ### Build API (`build.zig`)
@@ -137,7 +149,18 @@ listed by `napi-zig targets`, including `wasm32-wasi` and `wasm32-wasi-threads`
 and `@emnapi/runtime` (and `@emnapi/wasi-threads`), and no `os`/`cpu`, so
 it installs everywhere; the generated `index.js` loading order: the local
 or prebuilt native binary for the platform, then `wasm32-wasi-threads`,
-then `wasm32-wasi`; `napi.wasm` (`initialMemory`, `maxMemory`) in
+then `wasm32-wasi`; the browser entries of the wasm packages (1.7, stable
+from 1.8): `<name>.<target>.browser.mjs` (plus
+`<name>.<target>.browser-worker.mjs` when threaded), an ES module that
+fetches the `.wasm` via `new URL(..., import.meta.url)`, instantiates on
+import (`export default`, top-level await) and exports `load(options)`
+(`wasm`, `wasi`, `context`; threaded also `memory`, `reuseWorker`,
+`onCreateWorker`), with a minimal browser WASI; the wasm packages'
+`browser` field and `exports` map (`node` -> the CommonJS loader,
+`browser` / `import` -> the ES module); new projects' `browser.mjs` and
+`exports` map - `artifacts` points a generated `browser.mjs` at
+`wasm32-wasi` if it is in `napi.targets`, else `wasm32-wasi-threads`
+(1.8); `napi.wasm` (`initialMemory`, `maxMemory`) in
 `package.json` - from 1.7 an override that is no longer needed: the
 loaders read the bounds from the module; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
 environment variables.
@@ -179,8 +202,11 @@ browser entries the CLI generates for them.
 
 | API | Why |
 | --- | --- |
-| `napi.Poll` for `napi.Async` (1.7) | A work function may take a `napi.Waker` (injected, like the allocator and `napi.CancelToken`) and return `napi.Poll(T)` / `!napi.Poll(T)`: `.pending` gives its pool thread back and the work function runs again (same arguments, same arena) after `waker.wake()` - from any thread; a wake during the run is not lost, spurious wakes are harmless. A parked task keeps the process alive; aborting its `cancelOn` signal rejects it at once with `signal.reason`, without running it again. The waker may be called at any time while the process lives, even after the task settled (a late wake is ignored), so it can stay registered. Misuse (`Poll` without a `Waker`, the reverse, `napi.Async(napi.Poll(T))`) is a compile error. New: the lifetime rules of the waker. |
-| CLI: browser entries of the wasm packages (1.7) | `<name>.<target>.browser.mjs` (plus `<name>.<target>.browser-worker.mjs` when threaded): an ES module that fetches the `.wasm` via `new URL(..., import.meta.url)`, instantiates on import (`export default`, top-level await) and exports `load(options)` (`wasm`, `wasi`, `context`; threaded also `memory`, `reuseWorker`, `onCreateWorker`); a minimal browser WASI. The wasm packages' `browser` field and `exports` map (`node` -> the CommonJS loader, `browser` / `import` -> the ES module); new projects' `browser.mjs` and `exports` map. Tested in Chromium (unbundled); no bundler is tested yet. |
+| `ThreadsafeFunction` results (1.8) | With a non-void return type `R` in the signature (`.d.ts`: `(...) => R \| Promise<R>`): `callWait(alloc, args) CallError!napi.Outcome(R)` blocks the calling thread until the callback returned - or a promise / thenable it returned settled - with `R` converted on the JS thread into `alloc` (a value that does not convert counts as a throw of the conversion's `TypeError`); `start(args) CallError!Pending` queues it, and `Pending` has `wait(alloc)`, `timedWait(alloc, ns)` (`error.Timeout`, the call stays pending), `poll(alloc, waker) Poll(CallError!Outcome(R))` for steps and tasks that take a `napi.Waker`, `isDone()`, `deinit()` (any thread; the result is discarded). Waiting on the JS thread returns `error.WouldDeadlock`. `call` / `callBlocking` ignore the result. Arguments may also be Zig errors (`anyerror`, `?anyerror`: `Error` objects with `message` and `code` = the name) and `napi_sendable` handles (`napi.Captured`, consumed when handed to JS). New: the waiting and ownership rules. |
+| `napi.Outcome(T)`, `napi.Captured` (1.8) | `Outcome(T)`: `union(enum) { returned: T, threw: Captured }`, `unwrap()` (`error.JsException`, releasing the value), `deinit()`; as a result (of a function or a `napi.Async` task) `.returned` converts as `T` and `.threw` is thrown again, so a promise rejects with the very value JS threw; `.d.ts`: `T`. `Captured`: any JS value held by a reference (primitives too, below Node-API 10), `capture(env, value)`, `takePending(env)`, `value(env)`, `rethrow(env)`, `deinit()` from any thread while the env lives (released on the JS thread later), `deinitOnJsThread(env)`; as a parameter it captures the argument (`unknown`); handed to JS (returned, passed to a JS function) it is released. |
+| `napi_members` (1.8) | `pub const napi_members = .{ .member = .{ ... } }` in a class, by Zig member name (field, accessor, static accessor, pub fn): `.symbol = .iterator` (a `napi.Symbol.WellKnown`, now with `.dispose` / `.async_dispose`), `.symbol_for = "key"`, `.name = "jsName"`, `.writable`, `.enumerable`, `.configurable`. A missing well-known symbol fails the class definition (`Symbol.<name> is not available in this runtime`). `.d.ts`: `[Symbol.x]` members, `readonly` for `.writable = false` fields and accessors, `Symbol.for` members left out. Unknown members and options are compile errors. Deno ignores `.writable` on methods. Plain objects (non-class structs) do not read it. |
+| `napi.External(T)` (1.8) | Fields `ptr`, `raw`; `init(value)`, `create(value)`, `deinit(env)` (a value never handed to JS), `tag`; as a result a Node-API external owning the value, type-tagged with `T` (finalizer: `T.deinit`, which may take an `Env`); as a parameter only an external with `T`'s tag (`TypeError` `expected an External(T)` otherwise). `.d.ts`: `ExternalObject<'T'>`, declared at the top of the file when used. |
+| `napi.Waker` for `napi.spawnOnPool` (1.8) | A job that takes a `napi.Waker` and returns `napi.Poll(void)` / `!napi.Poll(void)` parks instead of holding a pool thread, like an `Async` work function; a parked job keeps the process alive. |
 | `AddonOptions.delay_load` | A testing aid: the Windows delay-load path on other platforms. |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
 | `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |

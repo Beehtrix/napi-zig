@@ -39,7 +39,6 @@ gap or not ported passes (so the manifest stays honest).
 
 | Spec file | Pass | Gap | N/A | Not ported | Skipped upstream |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `values.spec.ts` | 126 | 45 | 41 | 6 | 1 |
 | `async-arg-refs.spec.ts` | 0 | 0 | 6 | 0 | 0 |
 | `async-exit.spec.ts` | 0 | 0 | 0 | 1 | 0 |
 | `async-generator-gc.spec.ts` | 0 | 0 | 0 | 0 | 3 |
@@ -50,25 +49,27 @@ gap or not ported passes (so the manifest stays honest).
 | `deferred-drop.spec.ts` | 0 | 0 | 27 | 0 | 0 |
 | `define-class-closure.spec.ts` | 0 | 4 | 0 | 0 | 0 |
 | `error-msg.spec.ts` | 0 | 0 | 1 | 0 | 0 |
-| `external.spec.ts` | 0 | 11 | 0 | 0 | 0 |
+| `external.spec.ts` | 5 | 0 | 6 | 0 | 0 |
 | `generator.spec.ts` | 0 | 0 | 0 | 24 | 0 |
 | `hidden-property.spec.ts` | 0 | 0 | 0 | 3 | 0 |
 | `multi-env.spec.ts` | 0 | 0 | 0 | 4 | 0 |
-| `object-attr.spec.ts` | 0 | 2 | 0 | 0 | 0 |
+| `object-attr.spec.ts` | 2 | 0 | 0 | 0 | 0 |
 | `property-names.spec.ts` | 0 | 0 | 4 | 0 | 0 |
 | `strict.spec.ts` | 0 | 0 | 0 | 18 | 0 |
-| `symbol-for.spec.mjs` | 0 | 13 | 0 | 0 | 0 |
+| `symbol-for.spec.mjs` | 12 | 0 | 1 | 0 | 0 |
 | `type-tag.spec.ts` | 0 | 0 | 0 | 6 | 0 |
 | `typed-array-input-gc.spec.ts` | 0 | 0 | 0 | 2 | 0 |
 | `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
-| `well-known-symbol.spec.ts` | 0 | 11 | 0 | 0 | 0 |
-| **Total** | **126** | **86** | **115** | **95** | **4** |
+| `values.spec.ts` | 144 | 27 | 41 | 6 | 1 |
+| `well-known-symbol.spec.ts` | 10 | 0 | 1 | 0 | 0 |
+| **Total** | **173** | **31** | **123** | **95** | **4** |
 
 `values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
 sets, enums, objects, classes, callbacks, promises, async tasks, abort
 signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
 handle scopes, ...): of its 177 tests that are not specific to Rust or
-napi-rs, 126 pass, 45 hit a gap and 6 are not ported yet.
+napi-rs, 144 pass, 27 hit a gap and 6 are not ported yet (126, 45 and 6
+before napi-zig 1.8 closed the gaps marked below).
 
 Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
 own WebAssembly loader and packaging), issue reproductions of napi-rs
@@ -89,14 +90,23 @@ for `AsyncTask` / `async fn`, `napi.Promise` + `napi.Deferred` for
 `BigInt`. Where napi-zig has no declarative equivalent the addon does it by
 hand with `napi.Value` and `napi.c` - that is noted in the source:
 
+- **napi-rs `ThreadsafeFunction::call_async` / `call_with_return_value`**:
+  `Pending.poll` in an `Async` task, or `callWait` on a thread, with
+  `napi.Outcome` as the result;
+- **napi-rs `External<T>`**: `napi.External(T)`; the type error is
+  rethrown with napi-rs's code (`InvalidArg`) and text;
+- **napi-rs `#[napi(js_name = ...)]`, symbol keys, `writable = false`**:
+  `napi_members`; napi-rs's static members default to no attributes,
+  napi-zig's to writable and configurable, so the compat classes spell
+  them out;
 - **Either / untagged unions**: a `napi.Value` (typed with `napi.Typed`) the
   function dispatches on;
 - **numeric enums** (`Kind.Dog === 0`): exported as constant objects
   (napi-zig's enums are string unions);
 - **`Set`**, **`Uint8ClampedArray` results**, **objects without `null`
   fields**: built through the global constructors / `napi.c`;
-- **napi-rs's err-first callbacks**: a `ThreadsafeFunction(fn (?u32, u32) void)`
-  called with `null` first;
+- **napi-rs's err-first callbacks**: a `ThreadsafeFunction(fn (?anyerror, u32) void)`
+  (or `?u32` where no error is ever passed) called with `null` first;
 - **settle-time callbacks** (`AsyncTask::finally`, a callback run when a
   task resolves): the task's result type has a `toNapi` hook, which runs on
   the JS thread when the task settles;
@@ -105,37 +115,45 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
 
 ## Gaps, by value
 
-Roadmap candidates, most valuable first (count = copied tests that hit it):
+Closed in napi-zig 1.8 (with tests in the regular suites; 47 more copied
+tests pass):
 
-1. **Awaitable / value-returning thread-safe function calls** (11): napi-rs's
-   `call_async`, `call_with_return_value`: get the JS callback's return value
-   or exception back on the calling thread (or as a future), plus passing a
-   JS `Error` (err-first "callee handled" mode) and JS values through a
-   `ThreadsafeFunction` (4 more).
-2. **Consuming a JS `ReadableStream` from Zig** (18): napi-zig produces web
+- **Awaitable / value-returning thread-safe function calls** (16):
+  `ThreadsafeFunction.callWait` / `start` + `Pending` (wait, timed wait,
+  poll with a `napi.Waker`), `napi.Outcome` / `napi.Captured` so that what
+  the callback threw comes back as itself, Zig errors as `Error` objects
+  for err-first callbacks, any JS value through a thread-safe function;
+- **Symbol-keyed class members** (22 in `well-known-symbol`,
+  `symbol-for`): `napi_members` with `.symbol` / `.symbol_for` (the two
+  tests that read napi-rs's generated `index.d.cts` are N/A);
+- **`napi.External(T)`** (7; the 6 `external.spec` tests about napi-rs's
+  run-time borrow tracking are N/A);
+- **Per-member property attributes** (2): `napi_members` with
+  `.writable` / `.enumerable` / `.configurable`.
+
+Still open, roadmap candidates, most valuable first (count = copied tests
+that hit it):
+
+1. **Consuming a JS `ReadableStream` from Zig** (18): napi-zig produces web
    streams (`napi.AsyncIterator`, `Sink`, `Duplex`) but cannot read one
    handed in from JS.
-3. **Symbol-keyed class members** (24 in `well-known-symbol`, `symbol-for`):
-   methods and accessors keyed by `Symbol.toStringTag`, `Symbol.toPrimitive`,
-   `Symbol.dispose`, `Symbol.for(...)`.
-4. **`napi.External(T)`** (13): a typed `napi_create_external` payload.
-5. **Per-member property attributes** (2): non-writable / non-enumerable /
-   non-configurable fields, methods and static members.
-6. **Namespaces** (2): a pub struct of declarations exported as a nested
+2. **Namespaces** (2): a pub struct of declarations exported as a nested
    object (`xxh3.xxh3_64`), and a module-init hook to add values (`module
    exports`, 1).
-7. **Run-time classes and accessors from closures** (6): napi-rs
+3. **Run-time classes and accessors from closures** (6): napi-rs
    `Env::define_class`, getters/setters defined in a constructor.
-8. **Flattened tagged unions with a custom tag name** (2): `{ type2:
+4. **Flattened tagged unions with a custom tag name** (2): `{ type2:
    'Birthday', name, age }` instead of `{ type, value }`.
-9. **Factory-only classes** (1): a class JS cannot `new` (napi-zig builds a
+5. **Factory-only classes** (1): a class JS cannot `new` (napi-zig builds a
    field-only struct from an object instead).
-10. **Async errors with the caller's stack** (1) and **rejecting a task
-    with a JS value captured on the JS thread** (1).
-11. **Static data for `napi.ExternalString`** (0 failing, worked around):
-    it always frees what it is given, so static text must be copied first
-    (napi-rs `from_static`); handing it a no-op allocator is not enough,
-    since `Allocator.free` scribbles over the memory in safe builds.
+6. **Async errors with the caller's stack** (1).
+7. **Per-member attributes for plain objects**: `napi_members` applies to
+   classes; a plain struct converted to an object always gets ordinary
+   data properties (no copied test needs it).
+8. **Static data for `napi.ExternalString`** (0 failing, worked around):
+   it always frees what it is given, so static text must be copied first
+   (napi-rs `from_static`); handing it a no-op allocator is not enough,
+   since `Allocator.free` scribbles over the memory in safe builds.
 
 Fixed in napi-zig along the way (with tests in the regular suites):
 
@@ -167,4 +185,6 @@ Fixed in napi-zig along the way (with tests in the regular suites):
 - TypeScript runs through Node.js's built-in type stripping (all copied
   files strip cleanly).
 - `harness/run.mjs` runs each file in its own process (`--expose-gc`),
-  collects the outcome of every test and prints the table.
+  collects the outcome of every test and prints the table. The tests load
+  a copy of the addon named like napi-rs's (`example.napi-zig.node`):
+  some files find the loaded addon by that name.

@@ -40,7 +40,7 @@ binary for the platform first, then `wasm32-wasi-threads`, then
 itself; `"napi": { "wasm": { "initialMemory": ..., "maxMemory": ... } }`
 (bytes) still overrides them, but is no longer needed (1.7).
 
-Browsers and bundlers (1.7, experimental): each wasm package also carries
+Browsers and bundlers (1.7; stable from 1.8): each wasm package also carries
 `<name>.<target>.browser.mjs`, an ES module that fetches the `.wasm` with
 `new URL('./<file>.wasm', import.meta.url)` (which webpack, Vite, Rollup and
 Parcel turn into an asset), instantiates it on import and exports
@@ -54,8 +54,10 @@ a module worker (`<name>.<target>.browser-worker.mjs`), needs
 `SharedArrayBuffer` - serve the page with `Cross-Origin-Opener-Policy:
 same-origin` and `Cross-Origin-Embedder-Policy: require-corp` - and should
 be imported in a worker, as the page's main thread may not block. New
-projects get a `browser.mjs` that re-exports the `wasm32-wasi` package and
-an `exports` map that keeps Node.js on `index.js`. Tested in Chromium
+projects get a `browser.mjs` that re-exports a wasm package and an
+`exports` map that keeps Node.js on `index.js`; from 1.8 `artifacts` points
+it at `wasm32-wasi` if that is in `napi.targets`, else at
+`wasm32-wasi-threads` (a line edited by hand is left alone). Tested in Chromium
 without a bundler; no bundler is tested yet (esbuild does not handle
 `new Worker(new URL(...))`, so the threaded flavour needs a bundler that
 does, or `load({ onCreateWorker })`).

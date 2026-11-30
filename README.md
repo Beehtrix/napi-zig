@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.8.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.8.0
 ```
 
 `build.zig`:
@@ -172,6 +172,11 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `*T`, `napi.Reference(T)` (T là class) | instance của class (trả về `*T` = chính object JS đang bọc nó) |
 | `napi.Function(fn (A) R)` | `(arg0: A) => R` |
 | `napi.ThreadsafeFunction(fn (A) void)` | `(arg0: A) => void`, gọi được từ mọi thread |
+| `napi.ThreadsafeFunction(fn (A) R)` | `(arg0: A) => R \| Promise<R>`: thread gọi chờ được kết quả (1.8) |
+| `napi.External(T)` | `ExternalObject<'T'>` — handle mờ tới giá trị native, gắn type tag (1.8) |
+| `napi.Captured` | `unknown` — giữ một giá trị JS bất kỳ, chuyển được sang thread khác (1.8) |
+| `napi.Outcome(T)` | `T` — kết quả hoặc exception của một lời gọi JS; `.threw` được ném lại nguyên vẹn (1.8) |
+| lỗi Zig (`anyerror`, `?anyerror`) | `Error` (`message` và `code` là tên lỗi; chỉ chiều trả về, 1.8) |
 | `napi.Async(T)` | `Promise<T>` |
 | `napi.Value` | `unknown` (không chuyển đổi) |
 | `napi.Typed(T, "kiểu TS")` | chuyển đổi như `T`, nhưng `.d.ts` ghi `kiểu TS` |
@@ -211,6 +216,35 @@ pub const Counter = struct {
 - Truyền nhầm object sẽ ra `TypeError`, không bao giờ cast sai con trỏ.
 - `napi.Reference(T)` giữ một instance sống từ phía Zig (ví dụ làm field của class khác).
 - Ghi đè cách phân loại bằng `pub const napi_kind = .object;` hoặc `.class`.
+
+**Khoá symbol và thuộc tính của từng member (1.8).** `napi_members` gọi tên
+member theo tên Zig (field, accessor, accessor tĩnh, `pub fn`) và đổi cách
+định nghĩa nó:
+
+```zig
+pub const Ticket = struct {
+    id: u32,
+    pub const napi_members = .{
+        .id = .{ .writable = false },                    // chỉ đọc (không setter)
+        .tag = .{ .symbol = .to_string_tag },            // [Symbol.toStringTag]
+        .punches = .{ .symbol = .iterator },             // for (const n of ticket)
+        .owner = .{ .symbol_for = "app.owner" },         // [Symbol.for('app.owner')]
+        .useOnce = .{ .name = "punch" },                 // tên JS khác
+        .describe = .{ .writable = false, .enumerable = true },
+        .isTicket = .{ .symbol = .has_instance },        // static: `x instanceof Ticket`
+    };
+    ...
+};
+```
+
+Mặc định: field/accessor enumerable + configurable; method writable +
+configurable. Well-known symbol xuất hiện trong `.d.ts` dạng
+`[Symbol.iterator](): ...`; khoá `Symbol.for` không viết được trong
+TypeScript nên bị bỏ khỏi `.d.ts`. Gọi tên member không tồn tại hoặc tuỳ
+chọn lạ là lỗi biên dịch; runtime thiếu một well-known symbol (ví dụ
+`Symbol.dispose`) thì class báo lỗi `Symbol.dispose is not available in
+this runtime` thay vì lặng lẽ dùng khoá chuỗi. Ví dụ: `Ticket` trong
+`examples/class`.
 
 **Generic class.** Hàm trả về kiểu (`fn Stack(comptime T: type) type`) được
 export theo từng bản cụ thể; mỗi bản là một class riêng mang tên khai báo:
@@ -435,6 +469,38 @@ fn worker(cb: Progress) void {
 }
 ```
 
+**Lấy kết quả của callback JS (1.8).** Khi chữ ký có kiểu trả về, thread gọi
+có thể chờ giá trị JS trả về - hoặc exception nó ném:
+
+```zig
+const Ask = napi.ThreadsafeFunction(fn (u32) i64);   // JS: (n) => number | Promise<number>
+
+fn sumWork(alloc: Allocator, ask: Ask, count: u32) !napi.Outcome(i64) {
+    defer ask.release();
+    var sum: i64 = 0;
+    for (0..count) |i| switch (try ask.callWait(alloc, .{@intCast(i)})) {   // chặn thread này
+        .returned => |n| sum += n,
+        .threw => |thrown| return .{ .threw = thrown },   // Promise reject đúng giá trị JS đã ném
+    };
+    return .{ .returned = sum };
+}
+
+pub fn sumAnswers(count: u32, ask: Ask) napi.Async(napi.Outcome(i64)) {
+    return .spawn(sumWork, .{ ask, count });
+}
+```
+
+Callback trả Promise (hay thenable) thì lời gọi chờ nó settle; kết quả được
+chuyển đổi trên thread JS (sai kiểu thì thành exception `TypeError`).
+`start(args)` trả về `Pending` để `wait`, `timedWait(alloc, ns)` hoặc
+`poll(alloc, waker)` - trong hàm work có `napi.Waker` thì không thread nào
+bị giữ trong lúc JS chạy. Đừng chờ trên chính thread JS (sẽ deadlock: trả
+`error.WouldDeadlock`). Đối số có thể là lỗi Zig (`?anyerror` cho callback
+kiểu err-first: `null` hoặc một `Error`) và `napi.Captured` - một giá trị JS
+bất kỳ, giữ lại trên thread JS và trả về JS nguyên vẹn (exception giữ class,
+`cause`, thuộc tính riêng). Ví dụ: `sumAnswers`, `rewriteAsync`,
+`reportFrom`, `echoLater` trong `examples/async`.
+
 **Huỷ bằng `AbortSignal`:**
 
 ```zig
@@ -452,7 +518,7 @@ pub fn search(data: []const u8, signal: ?napi.AbortSignal) napi.Async(usize) {
 
 Khi signal abort, Promise reject với `signal.reason`; task còn trong hàng đợi sẽ không chạy.
 
-**Task chờ mà không giữ thread (1.7, thử nghiệm).** Hàm work nhận thêm
+**Task chờ mà không giữ thread (1.7; ổn định từ 1.8).** Hàm work nhận thêm
 `napi.Waker` và trả `napi.Poll(T)` có thể trả `.pending` khi phải chờ một
 sự kiện bên ngoài (tin nhắn, thiết bị, thread khác): thread của pool được
 trả lại, và hàm work chạy lại (cùng đối số, cùng arena) khi có ai gọi
@@ -486,7 +552,10 @@ hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Def
 fire-and-forget trên chính thread pool của `Async` thay vì một thread riêng —
 hợp với việc ngắn báo kết quả qua `ThreadsafeFunction`. Trên WebAssembly đa
 luồng mỗi thread là một Web Worker, nên tiết kiệm đáng kể. Việc chạy lâu hoặc
-chờ JS (vòng lặp sự kiện, watcher) vẫn nên dùng `spawnDetached`.
+chờ JS (vòng lặp sự kiện, watcher) vẫn nên dùng `spawnDetached`. Từ 1.8
+việc phải chờ có thể nhận `napi.Waker` và trả `napi.Poll(void)` như hàm work
+của `Async`: `.pending` trả thread về pool, `waker.wake()` chạy lại nó
+(`waitAtPoolGate` trong `examples/async`).
 
 **Thread tự tạo:** dùng `napi.spawnDetached(func, args)` thay cho
 `std.Thread.spawn(...).detach()` — giống nhau trên native, và an toàn trên
@@ -510,6 +579,17 @@ pub fn checkedSqrt(env: napi.Env, x: f64) !f64 {
 pub fn inspect(v: napi.Value) ![]const u8 {   // truy cập thẳng Node-API khi cần
     return @tagName(try v.typeOf());
 }
+```
+
+**Handle tới giá trị native (1.8):** `napi.External(T)` đưa cho JS một handle
+mờ (không thuộc tính, không prototype) tới một `T` trên heap; JS chỉ có thể
+truyền lại nó. Handle gắn type tag theo `T`, nên external của kiểu khác (hay
+của addon khác) bị từ chối bằng `TypeError`; khi bị thu gom thì `T.deinit`
+chạy. `.d.ts` ghi `ExternalObject<'T'>`.
+
+```zig
+pub fn cursorOpen(text: []const u8) !napi.External(Cursor) { return .create(.{ .text = ... }); }
+pub fn cursorNext(cursor: napi.External(Cursor)) ?[]const u8 { cursor.ptr.pos += 1; ... }
 ```
 
 **Hàm tạo lúc chạy:** `napi.createFunction(env, "name", func)` trả về một
@@ -575,7 +655,7 @@ trước, gói chính sau cùng.
 | `wasm32-wasi` | chạy qua emnapi trên mọi nền tảng — xem [examples/wasm](examples/wasm/README.md). Ổn định (trong CLI từ 1.6) |
 | `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
-**Trình duyệt và bundler (1.7, thử nghiệm).** Gói wasm còn có
+**Trình duyệt và bundler (1.7; ổn định từ 1.8).** Gói wasm còn có
 `<name>.<target>.browser.mjs`: một ES module tải `.wasm` qua
 `new URL('./<file>.wasm', import.meta.url)` (mẫu mà webpack, Vite, Rollup
 hiểu), khởi tạo khi import (`import addon from '<gói>'`, top-level await)
@@ -583,8 +663,10 @@ và export `load(options)` để tạo instance khác; kèm một WASI tối gi�
 trình duyệt (console, đồng hồ, số ngẫu nhiên; không có file). `exports` của
 gói chọn loader CommonJS cho Node.js, Bun, Deno (điều kiện `node`) và ES
 module cho trình duyệt/bundler (`browser`, `import`). Project mới có thêm
-`browser.mjs` (re-export gói `wasm32-wasi`) và `exports` tương ứng: Node.js
-vẫn dùng `index.js` (native trước, wasm sau). Bản threads trên trình duyệt:
+`browser.mjs` (re-export một gói wasm) và `exports` tương ứng: Node.js
+vẫn dùng `index.js` (native trước, wasm sau). Từ 1.8 `napi-zig artifacts`
+trỏ `browser.mjs` tới `wasm32-wasi` nếu có trong `napi.targets`, không thì
+`wasm32-wasi-threads` (dòng đã sửa tay thì giữ nguyên). Bản threads trên trình duyệt:
 thread là Web Worker dạng module (`<name>.<target>.browser-worker.mjs`),
 trang phải cross-origin isolated (header `Cross-Origin-Opener-Policy:
 same-origin` và `Cross-Origin-Embedder-Policy: require-corp`, để có
@@ -690,10 +772,13 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (`napi.Poll` cho `napi.Async` và bản trình duyệt của gói
-wasm - 1.7; `napi-sys`, API typegen). Từ 1.6 `napi.Poll`/`napi.Waker` của
-duplex đồng thời và target wasm trong CLI (đóng gói `.wasm`) là ổn định; từ
-1.7 cả `napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ. Lịch sử thay đổi:
+**thử nghiệm** (của 1.8: kết quả của `ThreadsafeFunction` - `callWait`,
+`start`/`Pending`, `napi.Outcome`, `napi.Captured` -, `napi_members`,
+`napi.External`, `napi.Waker` cho `spawnOnPool`; `napi-sys`, API typegen).
+Từ 1.6 `napi.Poll`/`napi.Waker` của duplex đồng thời và target wasm trong
+CLI (đóng gói `.wasm`) là ổn định; từ 1.7 cả `napi.Poll` cho
+`AsyncIterator`/`Sink` và `close` chờ; từ 1.8 `napi.Poll` cho `napi.Async`
+và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
@@ -725,6 +810,11 @@ duplex đồng thời và target wasm trong CLI (đóng gói `.wasm`) là ổn �
   và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
 - WebAssembly đa luồng: không được `detach()` thread — dùng `napi.spawnDetached`;
   trên trình duyệt addon phải chạy trong Web Worker của trang cross-origin isolated.
+- Deno định nghĩa mọi method của class là writable, bất kể `napi_members` (`.writable = false`
+  của method chỉ có tác dụng trên Node.js, Electron, Bun). Khoá `Symbol.for` không có trong `.d.ts`.
+- `ThreadsafeFunction.callWait`/`Pending.wait` chặn thread gọi: đừng gọi trên thread JS, và
+  một Promise không bao giờ settle sẽ giữ thread đó mãi (dùng `timedWait` hoặc `poll`).
+  `napi.Captured` phải được trả về JS hoặc `deinit` (nếu không, giá trị bị giữ tới khi env tắt).
 - Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
   thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
   `new Worker(new URL(...))`, nên bản threads cần bundler có hỗ trợ). WASI trên trình duyệt chỉ
@@ -739,6 +829,17 @@ duplex đồng thời và target wasm trong CLI (đóng gói `.wasm`) là ổn �
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.8: `ThreadsafeFunction` trả kết quả JS về thread gọi
+(`callWait`, `start`/`Pending` với `wait`/`timedWait`/`poll`, chờ cả Promise),
+`napi.Outcome`/`napi.Captured` để exception và giá trị JS bất kỳ qua lại giữa
+các thread nguyên vẹn, lỗi Zig thành `Error` (callback err-first); member của
+class khoá bằng symbol (well-known, `Symbol.for`), đổi tên, và thuộc tính
+writable/enumerable/configurable từng member (`napi_members`);
+`napi.External(T)` có type tag; `napi.Waker` cho `napi.spawnOnPool`; chọn bản
+wasm cho `browser.mjs` theo `napi.targets`; `napi.Poll` cho `napi.Async` và
+bản trình duyệt của gói wasm lên mức ổn định. Bộ test của napi-rs
+(`examples/napi-rs-compat`) qua từ 126 lên 173 test.
 
 Đã xong trong 1.7: `napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ lên
 mức ổn định; `napi.Async` có thể chờ mà không giữ thread (hàm work nhận
@@ -781,13 +882,18 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa `napi.Poll` cho `napi.Async` và bản trình duyệt của gói wasm lên mức ổn
-  định sau một chu kỳ release CI xanh (Firefox, WebKit, macOS, Windows).
+- Đưa phần mới của 1.8 (kết quả `ThreadsafeFunction`, `napi_members`,
+  `napi.External`) lên mức ổn định sau một chu kỳ release CI xanh.
+- Các khoảng trống còn lại mà bộ test napi-rs tìm ra (xem
+  [examples/napi-rs-compat](examples/napi-rs-compat/README.md)): đọc một
+  `ReadableStream` của JS từ Zig; namespace (struct lồng nhau thành object) và
+  hook thêm giá trị vào exports; class/accessor định nghĩa lúc chạy từ closure;
+  union có tag phẳng với tên tag tuỳ chọn; class chỉ tạo bằng factory; stack của
+  nơi gọi trong lỗi async; thuộc tính từng member cho object thường (không phải class).
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
-- `napi.Waker` cho `napi.spawnOnPool` và một tiện ích "chờ một sự kiện" sẵn có
-  (kiểu latch/channel) để không phải tự viết phần đăng ký waker.
-- Chọn bản wasm cho `browser.mjs` theo `napi.targets` (hiện mặc định `wasm32-wasi`).
+- Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
+  viết phần đăng ký waker.
 
 ---
 
@@ -817,12 +923,22 @@ reflects over the root file's `pub` declarations at comptime:
   writes run at the same time - and, returning `napi.Poll` with a
   `napi.Waker` (1.5; stable from 1.6), wait without holding a pool thread,
   as can an async iterator's `next` and a sink's `write` and `close`
-  (1.6; stable from 1.7) and, from 1.7 (experimental), the work function
-  of a `napi.Async` task; a write or close cut short by an error, abort or
+  (1.6; stable from 1.7) and, from 1.7 (stable from 1.8), the work
+  function of a `napi.Async` task or (1.8) a `napi.spawnOnPool` job; a
+  thread-safe function whose signature returns a value can be called and
+  waited for (1.8: `callWait`, or `start` and then `wait` / `timedWait` /
+  `poll` with a waker), awaiting a returned promise, with what JS threw
+  coming back as an `napi.Outcome(T)` whose `.threw` rethrows the very
+  value (`napi.Captured` carries any JS value across threads, and Zig
+  errors become `Error` objects for err-first callbacks); a write or close cut short by an error, abort or
   cancel rejects with its reason; `napi.Symbol`, `napi.WeakRef` and
-  zero-copy `napi.ExternalString` cover the rest of the value model,
+  zero-copy `napi.ExternalString` cover the rest of the value model, and
+  `napi.External(T)` (1.8) hands JS an opaque, type-tagged handle to a
+  native value (`ExternalObject<'T'>` in the `.d.ts`),
 - classes support computed and static properties (`napi_accessors`,
-  `napi_static_accessors`), inheritance by composition (`napi_extends`),
+  `napi_static_accessors`), members keyed by well-known or `Symbol.for`
+  symbols, renamed, or with their own writable / enumerable / configurable
+  attributes (`napi_members`, 1.8), inheritance by composition (`napi_extends`),
   strong references (`napi.Reference`), and generic classes: each exported
   instantiation of a type function (`pub const IntStack = Stack(i32);`) is
   a concrete class of that name, and the `.d.ts` adds the
@@ -834,7 +950,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.8.0
 npm install && npm run build && npm test
 ```
 
@@ -852,7 +968,8 @@ every target, lays out per-platform npm packages - from 1.6 also a
 loader, which the generated `index.js` falls back to where no native binary
 fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
 `.wasm` through `new URL(..., import.meta.url)`, Web Workers for threads,
-a minimal browser WASI; experimental) selected by the package's `exports`
+a minimal browser WASI; stable from 1.8, and `napi-zig artifacts` points
+`browser.mjs` at the flavour in `napi.targets`) selected by the package's `exports`
 for browsers while Node.js keeps the native-then-wasm loader - and
 publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
@@ -889,12 +1006,26 @@ the browser entry of the wasm packages (1.7) is tested in Chromium (and
 Firefox/WebKit in CI) without a bundler - no bundler is tested yet, esbuild
 does not understand `new Worker(new URL(...))` for the threaded flavour,
 and its WASI has no files (pass a full one to `load({ wasi })`);
+Deno defines every class method as writable whatever `napi_members` says,
+and `Symbol.for` keys cannot be named in the `.d.ts`; waiting for a
+thread-safe function's result blocks the calling thread (never wait on the
+JS thread; use `timedWait` or `poll` when the promise may never settle),
+and a `napi.Captured` must be handed back to JS or released;
 on WebAssembly single-threaded builds have no threads, buffer arguments
 are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.7: the 1.6 `napi.Poll` additions (`AsyncIterator`
+**Roadmap.** Done in 1.8: thread-safe function calls that return the JS
+result to the calling thread (`callWait`; `start` and a `Pending` to wait
+for, time out on or poll with a waker; returned promises are awaited),
+`napi.Outcome` / `napi.Captured` so that exceptions and any JS value cross
+threads as themselves, Zig errors as `Error` objects; class members keyed
+by well-known and `Symbol.for` symbols, renamed, and with per-member
+attributes (`napi_members`); a type-tagged `napi.External(T)`; a
+`napi.Waker` for `napi.spawnOnPool`; `browser.mjs` follows `napi.targets`;
+`napi.Poll` for `napi.Async` and the browser entry are stable. napi-rs's
+own tests (`examples/napi-rs-compat`) now pass 173 (from 126). Done in 1.7: the 1.6 `napi.Poll` additions (`AsyncIterator`
 `next`, `Sink` `write`/`close`, a concurrent duplex's `close`) are stable;
 `napi.Async` work functions can wait without a pool thread (`napi.Waker`
 in, `napi.Poll(T)` out; abort while parked; libuv and wasm pools); a
@@ -923,13 +1054,16 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote `napi.Poll`
-for `napi.Async` and the browser entry after a release of green CI;
-bundler tests (Vite, webpack, Rollup) in CI and a way to use the threaded
-flavour with esbuild; a `napi.Waker` for `napi.spawnOnPool` and a ready-made
-"wait for an event" helper (latch/channel) so addons need not write the
-waker bookkeeping; picking `browser.mjs`'s wasm flavour from
-`napi.targets`.
+`napi.Typed`, generic classes, static accessors. Next: promote the 1.8
+additions after a release of green CI; the remaining gaps the napi-rs
+suite found (see [its README](examples/napi-rs-compat/README.md)):
+reading a JS `ReadableStream` from Zig, namespaces and a module-exports
+hook, classes and accessors defined at run time from closures, flattened
+tagged unions with a custom tag, factory-only classes, the caller's stack
+in async errors, per-member attributes for plain objects; bundler tests
+(Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
+esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
+need not write the waker bookkeeping.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).

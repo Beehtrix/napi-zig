@@ -58,11 +58,13 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/js_function.zig` | `Function(Signature)`: a typed handle to a JS function. |
 | `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
 | `types/symbol.zig`, `types/weak_ref.zig`, `types/external_string.zig` | `Symbol`; `WeakRef`; `ExternalString(u8 \| u16)` (Node-API 10, with a copying fallback). |
+| `types/external.zig` | `External(T)`: a heap value behind a Node-API external, type-tagged with `T` (1.8). |
+| `types/captured.zig` | `Captured` (any JS value held by a reference, sendable to other threads, released from any thread through a per-env queue) and `Outcome(T)` (returned or threw; rethrows as a result) (1.8). |
 | **`src/async/`** | |
 | `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
-| `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
-| `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool. |
+| `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
+| `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). |
 | `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
 | `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) and `Async` work functions that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams and tasks to the JS thread). |
@@ -70,7 +72,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
-| `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`). `Reference(T)`. |
+| `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`); `napi_members` (1.8) re-keys members (well-known / `Symbol.for` symbols, other names) and sets their attributes. `Reference(T)`. |
 | `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl. |
 | **`src/typegen/`** | |
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
@@ -295,6 +297,36 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     and checks method receivers itself. The repository runs the native
     examples' own suites against wasm builds to find such differences.
 
+21. **Symbol keys go through `napi_define_class` (1.8).** A member keyed
+    by a symbol could have been added to the prototype afterwards with
+    `napi_define_properties`, but then V8 would not check its receiver
+    (only `napi_define_class`'s templates get a signature), and napi-zig
+    skips that check under Node.js. So the comptime descriptor table
+    carries each member's key, and `define` copies it to the stack and
+    fills in the symbols (`Symbol[name]`, `Symbol.for(key)`) for the env
+    before one `napi_define_class` call. A well-known symbol the runtime
+    lacks fails the definition rather than silently keying the member by
+    a string. Static and instance members are deduplicated separately (a
+    class may have both an instance and a static `[Symbol.toPrimitive]`).
+22. **A thread-safe call's result is converted on the JS thread (1.8).**
+    The JS value cannot leave the JS thread, so the reply carries the
+    signature's return type, converted (`fromJs`) where the callback ran,
+    into an arena owned by the reply; the caller copies it into its own
+    allocator with the same deep copy as the arguments (`clone`). An
+    exception - or a rejection, or a value that does not convert - is
+    held as a `Captured`: a reference to a one-element array holding the
+    value (references to primitives need Node-API 10), which converts back
+    to the same value, so `Outcome(T)` can rethrow exactly what JS threw.
+    A `Captured` dropped on another thread is released through one
+    unref'd thread-safe function per env. Waiting uses `std.Io.Event` (the
+    process-wide `Io`'s futex, which works on wasm threads too); polling
+    registers a `Waker` under a spin lock that `complete` reads.
+23. **External handles are tagged per type (1.8).** `External(T)` tags
+    its external with `T`'s type-name hash (`napi_type_tag_object` works
+    on externals from Node-API 8), so another addon's external, a raw
+    `napi_create_external` or an `External(U)` is refused before its
+    pointer is read.
+
 ## Lifetimes
 
 | Thing | Lives until |
@@ -307,6 +339,9 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored) |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
+| `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread, while the env lives) |
+| `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
+| `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)` |
 
 ## Type mapping
 
@@ -345,6 +380,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Reference(T)` | the class |
 | `napi.Function(fn (A, B) R)` | `(arg0: A, arg1: B) => R` |
 | `napi.ThreadsafeFunction(fn (A, B) void)` | `(arg0: A, arg1: B) => void` |
+| `napi.ThreadsafeFunction(fn (A) R)` | `(arg0: A) => R \| Promise<R>` (the result can be waited for, 1.8) |
+| `napi.External(T)` | `ExternalObject<'T'>` (opaque, type-tagged, 1.8) |
+| `napi.Captured` / `napi.Outcome(T)` | `unknown` / `T` (1.8) |
+| error value (`anyerror`, `?anyerror`), as a result or argument to JS | `Error` (`message`, `code`: the error name; 1.8) |
 | `napi.Async(T)` | `Promise<T>` |
 | `napi.Value` | `unknown` |
 | `E!T` | `T`, throws (`err.code` is the Zig error name) |
