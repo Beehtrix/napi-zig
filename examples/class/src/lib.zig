@@ -229,8 +229,9 @@ pub const Leash = struct {
 
 // --- generic classes ---------------------------------------------------------
 
-/// A type function: each instantiation that the root file exports is a
-/// class of its own, named after the declaration that exports it.
+/// A stack of `T`. Each instantiation the root file exports is a class
+/// of its own, named after the declaration that exports it; this
+/// interface is what they all implement.
 fn Stack(comptime T: type) type {
     return struct {
         items: std.ArrayList(T) = .empty,

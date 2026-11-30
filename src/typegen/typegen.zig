@@ -58,6 +58,28 @@ pub const ClassDecl = struct {
     /// Static properties (`napi_static_accessors`).
     statics: []const Field = &.{},
     methods: []const Func,
+    /// For an instantiation of a type function: the generic interface it
+    /// implements, with this instantiation's type arguments.
+    generic: ?GenericRef = null,
+};
+
+pub const GenericRef = struct {
+    /// The interface, named after the type function (`Stack`).
+    name: []const u8,
+    /// The TypeScript type of each argument of the type function, or null
+    /// where the members never mention it (a value argument, say).
+    args: []const ?[]const u8,
+};
+
+/// What every exported instantiation of a type function has in common,
+/// with the type arguments as type parameters: `interface Stack<T>`.
+/// Member types refer to argument `i` as `"\x01" ++ i ++ "\x04"` and to the
+/// interface itself as `"\x03"`; `render` spells them out.
+pub const GenericInterface = struct {
+    name: []const u8,
+    arity: usize,
+    fields: []const Field,
+    methods: []const Func,
 };
 
 pub const Decl = union(enum) {
@@ -67,6 +89,7 @@ pub const Decl = union(enum) {
     alias: struct { name: []const u8, ts: []const u8 },
     /// A second export of a class already declared under `target`.
     class_alias: struct { name: []const u8, target: []const u8 },
+    generic_interface: GenericInterface,
     constant: struct { name: []const u8, ts: []const u8 },
 };
 
@@ -75,19 +98,34 @@ pub fn describe(comptime Root: type) []const Decl {
     comptime {
         @setEvalBranchQuota(200_000);
         const names = @typeInfo(Root).@"struct".decl_names;
-        var list: [names.len]Decl = undefined;
+        // (Room for a generic interface in front of every class.)
+        var list: [2 * names.len]Decl = undefined;
         var n: usize = 0;
+        var families: []const []const u8 = &.{};
         for (names) |name| {
             switch (module.declKind(Root, name)) {
                 .skip => continue,
-                .function => list[n] = .{ .function = describeFn(Root, name, @field(Root, name), null) },
+                .function => list[n] = .{ .function = describeFn(Root, name, @field(Root, name), null, null) },
                 .class => {
                     const T = @field(Root, name);
                     const first = class.exportName(Root, T).?;
-                    list[n] = if (std.mem.eql(u8, first, name))
-                        .{ .class = describeClass(Root, T) }
-                    else
-                        .{ .class_alias = .{ .name = name, .target = first } };
+                    if (!std.mem.eql(u8, first, name)) {
+                        list[n] = .{ .class_alias = .{ .name = name, .target = first } };
+                    } else {
+                        var decl = describeClass(Root, T, null);
+                        if (genericFamily(Root, T)) |family| {
+                            const seen = for (families) |prefix| {
+                                if (std.mem.eql(u8, prefix, family.prefix)) break true;
+                            } else false;
+                            if (!seen) {
+                                families = families ++ .{family.prefix};
+                                list[n] = .{ .generic_interface = genericInterface(Root, family) };
+                                n += 1;
+                            }
+                            decl.generic = .{ .name = family.name, .args = genericArgs(Root, T) };
+                        }
+                        list[n] = .{ .class = decl };
+                    }
                 },
                 .type_only => {
                     const T = @field(Root, name);
@@ -95,8 +133,8 @@ pub fn describe(comptime Root: type) []const Decl {
                         .@"struct" => if (@hasDecl(T, "napi_typed"))
                             .{ .alias = .{ .name = name, .ts = T.napi_ts.literal } }
                         else
-                            .{ .interface = .{ .name = name, .fields = objectFields(Root, T) } },
-                        else => .{ .alias = .{ .name = name, .ts = structuralType(Root, T) } },
+                            .{ .interface = .{ .name = name, .fields = objectFields(Root, T, null) } },
+                        else => .{ .alias = .{ .name = name, .ts = structuralType(Root, T, null) } },
                     };
                 },
                 .constant => list[n] = .{ .constant = .{ .name = name, .ts = tsType(Root, @TypeOf(@field(Root, name))) } },
@@ -108,24 +146,24 @@ pub fn describe(comptime Root: type) []const Decl {
     }
 }
 
-fn describeFn(comptime Root: type, comptime name: []const u8, comptime func: anytype, comptime Self: ?type) Func {
+fn describeFn(comptime Root: type, comptime name: []const u8, comptime func: anytype, comptime Self: ?type, comptime subst: ?Subst) Func {
     const F = @TypeOf(func);
     return .{
         .zig_name = name,
         .js_name = naming.jsName(name),
-        .params = params(Root, F, Self),
-        .ret = tsType(Root, function.Payload(F)),
+        .params = params(Root, F, Self, subst),
+        .ret = tsTypeIn(Root, function.Payload(F), subst),
     };
 }
 
-fn params(comptime Root: type, comptime F: type, comptime Self: ?type) []const Param {
+fn params(comptime Root: type, comptime F: type, comptime Self: ?type, comptime subst: ?Subst) []const Param {
     const info = @typeInfo(F).@"fn";
     var list: [info.param_types.len]Param = undefined;
     var n: usize = 0;
     for (info.param_types, 0..) |maybe, i| {
         const P = maybe.?;
         if (function.paramKind(P, i, Self) != .js) continue;
-        list[n] = .{ .index = i, .ts = tsType(Root, P), .optional = false };
+        list[n] = .{ .index = i, .ts = tsTypeIn(Root, P, subst), .optional = false };
         n += 1;
     }
     // Trailing nullable parameters may be omitted by the caller.
@@ -139,7 +177,7 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type) []const P
     return &final;
 }
 
-fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
+fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) ClassDecl {
     const s = @typeInfo(T).@"struct";
 
     var fields: [s.field_names.len + class.accessorNames(T).len]Field = undefined;
@@ -150,7 +188,7 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
         fields[field_count] = .{
             .zig_name = name,
             .js_name = naming.jsName(name),
-            .ts = tsType(Root, F),
+            .ts = tsTypeIn(Root, F, subst),
             .readonly = access == .read_only,
         };
         field_count += 1;
@@ -161,7 +199,7 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
         fields[field_count] = .{
             .zig_name = name,
             .js_name = naming.jsName(name),
-            .ts = tsType(Root, A.Type),
+            .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
         field_count += 1;
@@ -173,7 +211,7 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
         slot.* = .{
             .zig_name = name,
             .js_name = naming.jsName(name),
-            .ts = tsType(Root, A.Type),
+            .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
     }
@@ -184,7 +222,7 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
     for (s.decl_names) |name| {
         const kind = class.memberKind(T, name);
         if (kind == .skip) continue;
-        methods[method_count] = describeFn(Root, name, @field(T, name), T);
+        methods[method_count] = describeFn(Root, name, @field(T, name), T, subst);
         methods[method_count].static = kind == .static_method;
         method_count += 1;
     }
@@ -197,8 +235,8 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
         .source_name = sourceName(T),
         .statics = &final_statics,
         .extends = if (class.baseOf(T)) |B| (exportedName(Root, B) orelse convert.shortName(B)) else null,
-        .init = if (has_init) params(Root, @TypeOf(T.init), null) else null,
-        .shape = if (has_init) &.{} else objectFields(Root, T),
+        .init = if (has_init) params(Root, @TypeOf(T.init), null, subst) else null,
+        .shape = if (has_init) &.{} else objectFields(Root, T, subst),
         .fields = &final_fields,
         .methods = &final_methods,
     };
@@ -210,7 +248,229 @@ fn sourceName(comptime T: type) []const u8 {
     return short[0 .. std.mem.indexOfScalar(u8, short, '(') orelse short.len];
 }
 
-fn objectFields(comptime Root: type, comptime T: type) []const Field {
+// ---------------------------------------------------------------------------
+// Generic classes: one interface for the instantiations of a type function
+// ---------------------------------------------------------------------------
+//
+// `pub const NumberStack = Stack(f64);` and `pub const StringStack =
+// Stack([]const u8);` are two classes at runtime, so they stay two classes
+// in the `.d.ts`. What they have in common is `interface Stack<T>`, which
+// each `implements`. Reflection does not reveal the type function or its
+// arguments as types, only the instantiation's name, `lib.Stack(f64)`: the
+// arguments are matched by name against the types in member signatures
+// (`push(item: f64)` -> `push(item: T)`), and a member is part of the
+// interface only if every instantiation agrees on its generic form - so
+// a member whose types depend on `T` in some other way, or that cannot be
+// told apart from a type argument, is left out rather than mistyped.
+
+/// What a member type is generalized over: the instantiation and the
+/// spelling of its arguments.
+const Subst = struct {
+    self: type,
+    args: []const []const u8,
+};
+
+const self_placeholder = "\x03";
+
+const Family = struct {
+    /// `lib.Stack`: identifies the type function.
+    prefix: []const u8,
+    /// `Stack`: the interface.
+    name: []const u8,
+};
+
+/// `lib.Stack(f64)` -> `{ "lib.Stack", { "f64" } }`; null unless the name
+/// is a call of a type function and nothing else (`lib.Outer(i32).Inner`).
+fn typeArguments(comptime full: []const u8) ?struct { prefix: []const u8, args: []const []const u8 } {
+    const open = std.mem.indexOfScalar(u8, full, '(') orelse return null;
+    if (open == 0 or full[full.len - 1] != ')') return null;
+    var args: []const []const u8 = &.{};
+    var depth: usize = 0;
+    var in_string = false;
+    var start = open + 1;
+    var i = open;
+    while (i < full.len) : (i += 1) {
+        const ch = full[i];
+        if (in_string) {
+            if (ch == '\\') i += 1 else if (ch == '"') in_string = false;
+            continue;
+        }
+        switch (ch) {
+            '"' => in_string = true,
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => {
+                depth -= 1;
+                if (depth == 0 and i != full.len - 1) return null;
+            },
+            ',' => if (depth == 1) {
+                args = args ++ .{std.mem.trim(u8, full[start..i], " ")};
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    const last = std.mem.trim(u8, full[start .. full.len - 1], " ");
+    if (last.len != 0) args = args ++ .{last};
+    return .{ .prefix = full[0..open], .args = args };
+}
+
+/// Names a generic interface must not take: the globals the declarations
+/// themselves refer to.
+const reserved_names = [_][]const u8{
+    "AbortSignal", "Array",       "ArrayBuffer",    "AsyncIterableIterator", "BigInt64Array",    "BigUint64Array",
+    "Buffer",      "Date",        "Error",          "Float16Array",          "Float32Array",     "Float64Array",
+    "Function",    "Int16Array",  "Int32Array",     "Int8Array",             "IterableIterator", "Map",
+    "Object",      "Promise",     "ReadableStream", "Record",                "Set",              "Symbol",
+    "Uint16Array", "Uint32Array", "Uint8Array",     "Uint8ClampedArray",     "WeakRef",          "WritableStream",
+};
+
+/// The type function `T` was made by, if it gets an interface: a class
+/// whose name is that of a call, with no export or global of that name.
+fn genericFamily(comptime Root: type, comptime T: type) ?Family {
+    const parsed = typeArguments(@typeName(T)) orelse return null;
+    if (parsed.args.len == 0) return null;
+    const dot = std.mem.lastIndexOfScalar(u8, parsed.prefix, '.');
+    const name = parsed.prefix[if (dot) |d| d + 1 else 0..];
+    if (name.len == 0) return null;
+    for (reserved_names) |reserved| {
+        if (std.mem.eql(u8, reserved, name)) return null;
+    }
+    for (@typeInfo(Root).@"struct".decl_names) |decl| {
+        if (std.mem.eql(u8, decl, name)) return null;
+    }
+    // Another type function of the same name (in another file) got there
+    // first: only the first family that claims a name has an interface.
+    for (@typeInfo(Root).@"struct".decl_names) |decl| {
+        if (module.declKind(Root, decl) != .class) continue;
+        const other = typeArguments(@typeName(@field(Root, decl))) orelse continue;
+        if (other.args.len == 0) continue;
+        const other_dot = std.mem.lastIndexOfScalar(u8, other.prefix, '.');
+        if (!std.mem.eql(u8, other.prefix[if (other_dot) |d| d + 1 else 0..], name)) continue;
+        if (!std.mem.eql(u8, other.prefix, parsed.prefix)) return null;
+        break;
+    }
+    return .{ .prefix = parsed.prefix, .name = name };
+}
+
+/// The instance side of `T`, generalized over its type arguments.
+fn genericMembers(comptime Root: type, comptime T: type) ClassDecl {
+    return describeClass(Root, T, .{ .self = T, .args = typeArguments(@typeName(T)).?.args });
+}
+
+/// The classes of `family` exported by `Root` (each once).
+fn familyMembers(comptime Root: type, comptime family: Family) []const type {
+    var list: []const type = &.{};
+    for (@typeInfo(Root).@"struct".decl_names) |decl| {
+        if (module.declKind(Root, decl) != .class) continue;
+        const T = @field(Root, decl);
+        if (!std.mem.eql(u8, class.exportName(Root, T).?, decl)) continue;
+        const parsed = typeArguments(@typeName(T)) orelse continue;
+        if (std.mem.eql(u8, parsed.prefix, family.prefix)) list = list ++ .{T};
+    }
+    return list;
+}
+
+/// `ts` without the concrete types inside argument placeholders.
+fn generalized(comptime ts: []const u8) []const u8 {
+    var out: []const u8 = "";
+    var i: usize = 0;
+    while (i < ts.len) : (i += 1) {
+        if (ts[i] == '\x02') {
+            i = std.mem.indexOfScalarPos(u8, ts, i, '\x04').? - 1;
+            continue;
+        }
+        out = out ++ ts[i .. i + 1];
+    }
+    return out;
+}
+
+fn fieldSignature(comptime f: Field) []const u8 {
+    return (if (f.readonly) "readonly " else "") ++ generalized(f.ts);
+}
+
+fn methodSignature(comptime m: Func) []const u8 {
+    var out: []const u8 = "(";
+    for (m.params) |p| out = out ++ generalized(p.ts) ++ (if (p.optional) "?" else "") ++ ",";
+    return out ++ ")" ++ generalized(m.ret);
+}
+
+fn generalizeField(comptime f: Field) Field {
+    var out = f;
+    out.ts = generalized(f.ts);
+    return out;
+}
+
+fn generalizeMethod(comptime m: Func) Func {
+    var list: [m.params.len]Param = undefined;
+    for (m.params, &list) |p, *slot| {
+        slot.* = p;
+        slot.ts = generalized(p.ts);
+    }
+    const final = list;
+    var out = m;
+    out.params = &final;
+    out.ret = generalized(m.ret);
+    return out;
+}
+
+/// The members every instantiation of `family` has, with the same
+/// generic signature.
+fn genericInterface(comptime Root: type, comptime family: Family) GenericInterface {
+    const members = familyMembers(Root, family);
+    const first = genericMembers(Root, members[0]);
+    var fields: []const Field = &.{};
+    for (first.fields) |f| {
+        const shared = for (members[1..]) |Other| {
+            const match = for (genericMembers(Root, Other).fields) |g| {
+                if (std.mem.eql(u8, g.js_name, f.js_name)) break std.mem.eql(u8, fieldSignature(g), fieldSignature(f));
+            } else false;
+            if (!match) break false;
+        } else true;
+        if (shared) fields = fields ++ .{generalizeField(f)};
+    }
+    var methods: []const Func = &.{};
+    for (first.methods) |m| {
+        if (m.static) continue;
+        const shared = for (members[1..]) |Other| {
+            const match = for (genericMembers(Root, Other).methods) |g| {
+                if (std.mem.eql(u8, g.js_name, m.js_name)) break !g.static and std.mem.eql(u8, methodSignature(g), methodSignature(m));
+            } else false;
+            if (!match) break false;
+        } else true;
+        if (shared) methods = methods ++ .{generalizeMethod(m)};
+    }
+    return .{
+        .name = family.name,
+        .arity = typeArguments(@typeName(members[0])).?.args.len,
+        .fields = fields,
+        .methods = methods,
+    };
+}
+
+/// The TypeScript type of each of `T`'s type arguments, read back from
+/// the placeholders in its members.
+fn genericArgs(comptime Root: type, comptime T: type) []const ?[]const u8 {
+    const decl = genericMembers(Root, T);
+    var all: []const u8 = "";
+    for (decl.fields) |f| all = all ++ f.ts;
+    for (decl.methods) |m| {
+        for (m.params) |p| all = all ++ p.ts;
+        all = all ++ m.ret;
+    }
+    const arity = typeArguments(@typeName(T)).?.args.len;
+    var args: [arity]?[]const u8 = undefined;
+    for (&args, 0..) |*slot, i| {
+        const open = std.fmt.comptimePrint("\x01{d}\x02", .{i});
+        slot.* = if (std.mem.indexOf(u8, all, open)) |at| blk: {
+            const start = at + open.len;
+            break :blk all[start..std.mem.indexOfScalarPos(u8, all, start, '\x04').?];
+        } else null;
+    }
+    const final = args;
+    return &final;
+}
+
+fn objectFields(comptime Root: type, comptime T: type, comptime subst: ?Subst) []const Field {
     const s = @typeInfo(T).@"struct";
     var list: [s.field_names.len]Field = undefined;
     var n: usize = 0;
@@ -219,7 +479,7 @@ fn objectFields(comptime Root: type, comptime T: type) []const Field {
         list[n] = .{
             .zig_name = name,
             .js_name = naming.jsName(name),
-            .ts = tsType(Root, F),
+            .ts = tsTypeIn(Root, F, subst),
             .optional = attrs.default_value_ptr != null or @typeInfo(F) == .optional,
         };
         n += 1;
@@ -258,6 +518,20 @@ fn fixedArray(comptime element: []const u8, comptime len: usize) []const u8 {
 
 /// The TypeScript spelling of a Zig type as seen from JS.
 pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
+    return tsTypeIn(Root, T, null);
+}
+
+/// `tsType`, with the type arguments of an instantiation (and the
+/// instantiation itself) replaced by placeholders: see `GenericInterface`.
+fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []const u8 {
+    if (subst) |sub| {
+        if (T == sub.self) return self_placeholder;
+        for (sub.args, 0..) |arg, i| {
+            if (std.mem.eql(u8, @typeName(T), arg)) {
+                return std.fmt.comptimePrint("\x01{d}\x02", .{i}) ++ tsType(Root, T) ++ "\x04";
+            }
+        }
+    }
     if (convert.hasHook(T, "napi_typed")) {
         if (exportedName(Root, T)) |name| return name;
     }
@@ -265,15 +539,15 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         const d = T.napi_ts;
         const D = @TypeOf(d);
         if (@hasField(D, "literal")) return d.literal;
-        if (@hasField(D, "type")) return tsType(Root, d.type);
-        if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
-        if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
-        if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsType(Root, d.writable_stream) ++ ">";
-        if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsType(Root, d.duplex[1]) ++ ">; writable: WritableStream<" ++ tsType(Root, d.duplex[0]) ++ "> }";
-        if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsType(Root, d.async_iterator) ++ ">";
-        if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
-        if (@hasField(D, "promise")) return "Promise<" ++ tsType(Root, d.promise) ++ ">";
-        if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"));
+        if (@hasField(D, "type")) return tsTypeIn(Root, d.type, subst);
+        if (@hasField(D, "record")) return "Record<string, " ++ tsTypeIn(Root, d.record, subst) ++ ">";
+        if (@hasField(D, "map")) return "Map<" ++ tsTypeIn(Root, d.map[0], subst) ++ ", " ++ tsTypeIn(Root, d.map[1], subst) ++ ">";
+        if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsTypeIn(Root, d.writable_stream, subst) ++ ">";
+        if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsTypeIn(Root, d.duplex[1], subst) ++ ">; writable: WritableStream<" ++ tsTypeIn(Root, d.duplex[0], subst) ++ "> }";
+        if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsTypeIn(Root, d.async_iterator, subst) ++ ">";
+        if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsTypeIn(Root, d.iterator, subst) ++ ">";
+        if (@hasField(D, "promise")) return "Promise<" ++ tsTypeIn(Root, d.promise, subst) ++ ">";
+        if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"), subst);
         @compileError("napi: unknown napi_ts descriptor on '" ++ @typeName(T) ++ "'");
     }
     if (convert.hasHook(T, "fromNapi") or convert.hasHook(T, "toNapi")) return "unknown";
@@ -284,35 +558,35 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         .bool => "boolean",
         .int => |i| if (i.bits > 64) "bigint" else "number",
         .float, .comptime_int, .comptime_float => "number",
-        .optional => |o| tsType(Root, o.child) ++ " | null",
-        .error_union => |eu| tsType(Root, eu.payload),
-        .array => |a| fixedArray(tsType(Root, a.child), a.len),
+        .optional => |o| tsTypeIn(Root, o.child, subst) ++ " | null",
+        .error_union => |eu| tsTypeIn(Root, eu.payload, subst),
+        .array => |a| fixedArray(tsTypeIn(Root, a.child, subst), a.len),
         .pointer => |p| switch (p.size) {
-            .slice => if (p.child == u8) "string" else arrayOf(tsType(Root, p.child)),
+            .slice => if (p.child == u8) "string" else arrayOf(tsTypeIn(Root, p.child, subst)),
             .one => switch (@typeInfo(p.child)) {
-                .array => |a| if (a.child == u8) "string" else fixedArray(tsType(Root, a.child), a.len),
-                .@"struct" => tsType(Root, p.child),
+                .array => |a| if (a.child == u8) "string" else fixedArray(tsTypeIn(Root, a.child, subst), a.len),
+                .@"struct" => tsTypeIn(Root, p.child, subst),
                 else => "unknown",
             },
             else => "unknown",
         },
-        .@"enum", .@"union" => exportedName(Root, T) orelse structuralType(Root, T),
+        .@"enum", .@"union" => exportedName(Root, T) orelse structuralType(Root, T, subst),
         .@"struct" => |s| blk: {
             if (s.is_tuple) {
                 var out: []const u8 = "[";
-                for (s.field_types, 0..) |F, i| out = out ++ (if (i == 0) "" else ", ") ++ tsType(Root, F);
+                for (s.field_types, 0..) |F, i| out = out ++ (if (i == 0) "" else ", ") ++ tsTypeIn(Root, F, subst);
                 break :blk out ++ "]";
             }
             if (exportedName(Root, T)) |name| break :blk name;
             if (class.isClass(T)) break :blk convert.shortName(T);
-            break :blk structuralType(Root, T);
+            break :blk structuralType(Root, T, subst);
         },
         else => "unknown",
     };
 }
 
 /// The inline (unnamed) TypeScript shape of an enum, union or plain struct.
-fn structuralType(comptime Root: type, comptime T: type) []const u8 {
+fn structuralType(comptime Root: type, comptime T: type, comptime subst: ?Subst) []const u8 {
     switch (@typeInfo(T)) {
         .@"enum" => |e| {
             var out: []const u8 = "";
@@ -323,14 +597,14 @@ fn structuralType(comptime Root: type, comptime T: type) []const u8 {
             var out: []const u8 = "";
             for (u.field_names, u.field_types, 0..) |name, F, i| {
                 out = out ++ (if (i == 0) "" else " | ") ++ "{ type: '" ++ name ++ "'";
-                if (F != void) out = out ++ "; value: " ++ tsType(Root, F);
+                if (F != void) out = out ++ "; value: " ++ tsTypeIn(Root, F, subst);
                 out = out ++ " }";
             }
             return if (out.len == 0) "never" else out;
         },
         .@"struct" => {
             var out: []const u8 = "{ ";
-            for (objectFields(Root, T), 0..) |f, i| {
+            for (objectFields(Root, T, subst), 0..) |f, i| {
                 out = out ++ (if (i == 0) "" else "; ") ++ f.js_name ++ (if (f.optional) "?: " else ": ") ++ f.ts;
             }
             return out ++ " }";
@@ -339,13 +613,13 @@ fn structuralType(comptime Root: type, comptime T: type) []const u8 {
     }
 }
 
-fn functionType(comptime Root: type, comptime Signature: type, comptime returns_void: bool) []const u8 {
+fn functionType(comptime Root: type, comptime Signature: type, comptime returns_void: bool, comptime subst: ?Subst) []const u8 {
     const info = @typeInfo(Signature).@"fn";
     var out: []const u8 = "(";
     for (info.param_types, 0..) |P, i| {
-        out = out ++ (if (i == 0) "" else ", ") ++ std.fmt.comptimePrint("arg{d}: ", .{i}) ++ tsType(Root, P.?);
+        out = out ++ (if (i == 0) "" else ", ") ++ std.fmt.comptimePrint("arg{d}: ", .{i}) ++ tsTypeIn(Root, P.?, subst);
     }
-    return out ++ ") => " ++ (if (returns_void) "void" else tsType(Root, info.return_type.?));
+    return out ++ ") => " ++ (if (returns_void) "void" else tsTypeIn(Root, info.return_type.?, subst));
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +649,17 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
             const members = if (cls.source_name.len != 0) cls.source_name else cls.name;
             try w.print("export declare class {s}", .{cls.name});
             if (cls.extends) |base| try w.print(" extends {s}", .{base});
+            if (cls.generic) |generic| {
+                try w.print(" implements {s}<", .{generic.name});
+                const type_params = typeParamsOf(source, generic.name, generic.args.len);
+                var first = true;
+                for (generic.args, 0..) |arg, i| {
+                    if (!type_params.isType(i)) continue;
+                    try w.print("{s}{s}", .{ if (first) "" else ", ", arg orelse "unknown" });
+                    first = false;
+                }
+                try w.writeAll(">");
+            }
             try w.writeAll(" {\n");
             if (cls.init) |init_params| {
                 try renderDoc(w, source, members, "init", "  ");
@@ -418,6 +703,35 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
             }
             try w.writeAll("}\n");
         },
+        .generic_interface => |iface| {
+            const type_params = typeParamsOf(source, iface.name, iface.arity);
+            const spell: Spelling = .{ .name = iface.name, .type_params = type_params };
+            try renderDoc(w, source, null, iface.name, "");
+            try w.writeAll("export interface ");
+            try spell.writeSelf(w);
+            try w.writeAll(" {\n");
+            for (iface.fields) |f| {
+                try renderDoc(w, source, iface.name, f.zig_name, "  ");
+                try w.print("  {s}{s}: ", .{ if (f.readonly) "readonly " else "", f.js_name });
+                try spell.write(w, f.ts);
+                try w.writeAll("\n");
+            }
+            for (iface.methods) |m| {
+                try renderDoc(w, source, iface.name, m.zig_name, "  ");
+                try w.print("  {s}(", .{m.js_name});
+                const names: []const []const u8 = if (source) |src| src.paramNames(iface.name, m.zig_name) else &.{};
+                for (m.params, 0..) |param, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try writeParamName(w, names, param, i);
+                    try w.writeAll(if (param.optional) "?: " else ": ");
+                    try spell.write(w, param.ts);
+                }
+                try w.writeAll("): ");
+                try spell.write(w, m.ret);
+                try w.writeAll("\n");
+            }
+            try w.writeAll("}\n");
+        },
         .class_alias => |alias| {
             try renderDoc(w, source, null, alias.name, "");
             try w.print("export declare const {s}: typeof {s}\nexport type {s} = {s}\n", .{ alias.name, alias.target, alias.name, alias.target });
@@ -443,14 +757,80 @@ fn renderParams(
     const names: []const []const u8 = if (source) |s| s.paramNames(container, func) else &.{};
     for (list, 0..) |p, i| {
         if (i != 0) try w.writeAll(", ");
-        if (p.index < names.len and names[p.index].len != 0 and !std.mem.eql(u8, names[p.index], "_")) {
-            try w.writeAll(names[p.index]);
-        } else {
-            try w.print("arg{d}", .{i});
-        }
+        try writeParamName(w, names, p, i);
         try w.print("{s}{s}", .{ if (p.optional) "?: " else ": ", p.ts });
     }
 }
+
+fn writeParamName(w: *std.Io.Writer, names: []const []const u8, p: Param, i: usize) std.Io.Writer.Error!void {
+    if (p.index < names.len and names[p.index].len != 0 and !std.mem.eql(u8, names[p.index], "_")) {
+        try w.writeAll(names[p.index]);
+    } else {
+        try w.print("arg{d}", .{i});
+    }
+}
+
+/// The type parameters of a type function: which of its arguments are
+/// types, and their names - from the source when it has the function
+/// (`fn Ring(comptime T: type, comptime n: usize)` has one), otherwise
+/// every argument, as `T` or `T0`, `T1`, ...
+const TypeParams = struct {
+    names: []const []const u8 = &.{},
+    types: []const bool = &.{},
+    arity: usize,
+
+    fn fromSource(self: TypeParams) bool {
+        return self.types.len == self.arity and self.names.len == self.arity;
+    }
+
+    fn isType(self: TypeParams, i: usize) bool {
+        return if (self.fromSource()) self.types[i] else true;
+    }
+
+    fn write(self: TypeParams, w: *std.Io.Writer, i: usize) std.Io.Writer.Error!void {
+        if (self.fromSource() and self.names[i].len != 0) return w.writeAll(self.names[i]);
+        if (self.arity == 1) return w.writeAll("T");
+        try w.print("T{d}", .{i});
+    }
+};
+
+fn typeParamsOf(source: ?*const SourceInfo, name: []const u8, arity: usize) TypeParams {
+    const src = source orelse return .{ .arity = arity };
+    return .{ .names = src.paramNames(null, name), .types = src.typeParams(null, name), .arity = arity };
+}
+
+/// Prints the member types of a generic interface (see `GenericInterface`).
+const Spelling = struct {
+    name: []const u8,
+    type_params: TypeParams,
+
+    /// `Stack<T>`
+    fn writeSelf(self: Spelling, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{s}<", .{self.name});
+        var first = true;
+        for (0..self.type_params.arity) |i| {
+            if (!self.type_params.isType(i)) continue;
+            if (!first) try w.writeAll(", ");
+            try self.type_params.write(w, i);
+            first = false;
+        }
+        try w.writeAll(">");
+    }
+
+    fn write(self: Spelling, w: *std.Io.Writer, ts: []const u8) std.Io.Writer.Error!void {
+        var i: usize = 0;
+        while (i < ts.len) : (i += 1) switch (ts[i]) {
+            '\x03' => try self.writeSelf(w),
+            '\x01' => {
+                const end = std.mem.indexOfScalarPos(u8, ts, i, '\x04') orelse ts.len;
+                const index = std.fmt.parseInt(usize, ts[i + 1 .. end], 10) catch 0;
+                if (index < self.type_params.arity) try self.type_params.write(w, index) else try w.writeAll("unknown");
+                i = end;
+            },
+            else => try w.writeByte(ts[i]),
+        };
+    }
+};
 
 fn renderDoc(
     w: *std.Io.Writer,
@@ -700,4 +1080,133 @@ test "declarations" {
         \\export declare function snakeCaseName(arg0: unknown): void
         \\
     , text);
+}
+
+test "generic interfaces" {
+    const Fixture = struct {
+        fn Pair(comptime A: type, comptime B: type) type {
+            return struct {
+                first: A,
+                second: B,
+                /// Depends on `A` other than by being `A`.
+                width: if (A == i32) u8 else bool,
+
+                pub fn init(first: A, second: B) @This() {
+                    return .{ .first = first, .second = second, .width = undefined };
+                }
+                pub fn swap(self: *const @This()) struct { B, A } {
+                    return .{ self.second, self.first };
+                }
+                pub fn count(self: *const @This()) u32 {
+                    _ = self;
+                    return 2;
+                }
+                /// `bool` is also `B` of FloatPair: no telling them apart.
+                pub fn same(self: *const @This(), other: *const @This()) bool {
+                    _ = .{ self, other };
+                    return false;
+                }
+                pub fn copyFrom(self: *@This(), other: *const @This()) void {
+                    self.first = other.first;
+                }
+                pub fn make(first: A) @This() {
+                    return .{ .first = first, .second = undefined, .width = undefined };
+                }
+            };
+        }
+        /// Named like a global the declarations use: no interface.
+        fn Map(comptime T: type) type {
+            return struct {
+                value: T,
+                pub fn get(self: *const @This()) T {
+                    return self.value;
+                }
+            };
+        }
+        pub const IntPair = Pair(i32, []const u8);
+        pub const FloatPair = Pair(f64, bool);
+        pub const IntMap = Map(i32);
+    };
+
+    // Without the source, type parameters are numbered.
+    const text = try declarations(std.testing.allocator, Fixture, null);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(header ++
+        \\export interface Pair<T0, T1> {
+        \\  first: T0
+        \\  swap(): [T1, T0]
+        \\  count(): number
+        \\  copyFrom(arg0: Pair<T0, T1>): void
+        \\}
+        \\export declare class IntPair implements Pair<number, string> {
+        \\  constructor(arg0: number, arg1: string)
+        \\  first: number
+        \\  readonly second: string
+        \\  width: number
+        \\  swap(): [string, number]
+        \\  count(): number
+        \\  same(arg0: IntPair): boolean
+        \\  copyFrom(arg0: IntPair): void
+        \\  static make(arg0: number): IntPair
+        \\}
+        \\export declare class FloatPair implements Pair<number, boolean> {
+        \\  constructor(arg0: number, arg1: boolean)
+        \\  first: number
+        \\  second: boolean
+        \\  width: boolean
+        \\  swap(): [boolean, number]
+        \\  count(): number
+        \\  same(arg0: FloatPair): boolean
+        \\  copyFrom(arg0: FloatPair): void
+        \\  static make(arg0: number): FloatPair
+        \\}
+        \\export declare class IntMap {
+        \\  constructor(fields: { value: number })
+        \\  value: number
+        \\  get(): number
+        \\}
+        \\
+    , text);
+
+    // With it, they are named after the type function's parameters, and
+    // only those that take a type count.
+    var source = try SourceInfo.parse(std.testing.allocator,
+        \\/// Two values.
+        \\fn Pair(comptime A: type, comptime B: type) type {
+        \\    return struct {
+        \\        /// The first.
+        \\        first: A,
+        \\        pub fn copyFrom(self: *@This(), other: *const @This()) void {}
+        \\    };
+        \\}
+        \\fn Ring(comptime T: type, comptime size: usize) type {
+        \\    return struct { items: [size]T };
+        \\}
+    );
+    defer source.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try render(&out.writer, comptime describe(Fixture), &source);
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), header ++
+        \\/** Two values. */
+        \\export interface Pair<A, B> {
+        \\  /** The first. */
+        \\  first: A
+        \\  swap(): [B, A]
+        \\  count(): number
+        \\  copyFrom(other: Pair<A, B>): void
+        \\}
+        \\export declare class IntPair implements Pair<number, string> {
+        \\
+    ));
+
+    // A value parameter is no type parameter.
+    const ring: TypeParams = .{ .names = source.paramNames(null, "Ring"), .types = source.typeParams(null, "Ring"), .arity = 2 };
+    try std.testing.expect(ring.isType(0) and !ring.isType(1));
+    try std.testing.expect(comptime typeArguments("lib.Ring(u8, 16)").?.args.len == 2);
+    try std.testing.expectEqualStrings("lib.Ring", comptime typeArguments("lib.Ring(u8, 16)").?.prefix);
+    try std.testing.expectEqualStrings("struct { i32, u8 }", comptime typeArguments("lib.Box(struct { i32, u8 })").?.args[0]);
+    try std.testing.expectEqualStrings("\"a,b\"", comptime typeArguments("lib.Tag(\"a,b\", u8)").?.args[0]);
+    try std.testing.expect(comptime typeArguments("lib.Outer(i32).Inner") == null);
+    try std.testing.expect(comptime typeArguments("lib.Counter") == null);
 }
