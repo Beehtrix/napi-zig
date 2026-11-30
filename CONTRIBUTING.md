@@ -47,8 +47,8 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | Command | What it runs |
 | --- | --- |
 | `zig build test` | all of the rows below except the CLI |
-| `zig build test-unit` | Zig unit tests (`test` blocks in `src/`) and `tests/compile_errors/` (addons that must fail to compile with a specific message) |
-| `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs` |
+| `zig build test-unit` | Zig unit tests (`test` blocks in `src/`), `tests/compile_errors/` (addons that must fail to compile with a specific message), and `tests/pe_imports/` (addons cross-compiled for Windows must import nothing from `node.exe`) |
+| `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs`; off Windows also against a delay-loaded build (the code path Windows import binding takes) |
 | `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi |
 | `zig build test-browser` | both wasm examples in every headless browser Playwright has (Chromium, Firefox, WebKit; `NAPI_ZIG_BROWSERS=firefox` picks); needs `npm install --no-save playwright && npx playwright install chromium firefox webkit` |
@@ -64,7 +64,9 @@ To work on one example in isolation: `cd examples/class && zig build && node --t
 
 CI runs the test suites on Linux, macOS and Windows. If your change touches
 paths, process spawning, linking or threads, think about all three - and say
-in the pull request what you could not test locally.
+in the pull request what you could not test locally. For Windows linking,
+`zig build test-unit` at least checks the import directories of
+cross-compiled builds, and the delay-load code path runs everywhere.
 
 ## Common tasks
 
@@ -123,7 +125,7 @@ Add a `CHANGELOG.md` entry under the next version.
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
    and move the `CHANGELOG.md` entries under the new version; merge that to
    `main`.
-2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.3.0`). It
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.4.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
    token: the package's npm settings trust `release.yml` of this repository).

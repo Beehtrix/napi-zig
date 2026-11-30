@@ -5,6 +5,59 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.4.0]
+
+### Added
+- **Concurrent, socket-style `napi.Duplex`**: `pub const napi_duplex =
+  .concurrent;` in the value type runs a read step and a write (or close)
+  step at the same time, so `next` may block until input arrives and
+  `write` may block for room; `null` from `next` ends the readable side,
+  `close` is a half-close, backpressure is per side (the readable side
+  reads on demand by default), and on an error, abort or cancel `abort`
+  runs at once on the JS thread to wake blocked steps. `napi.DuplexMode`
+  names the two modes. Examples: `pipe()` in `examples/async`,
+  `loopback()` in `examples/wasm-threads` (also run in the browsers).
+  (Experimental.)
+- **A shared interface for generic classes**: the exported instantiations
+  of a type function also get `export interface Stack<T>` in the `.d.ts`
+  - the instance members every instantiation agrees on, in terms of the
+  type parameters (named as in the type function) - and each class
+  `implements Stack<number>` etc. (Experimental.)
+- `AddonOptions.delay_load`: builds the Windows delay-load path on other
+  platforms (a testing aid; the example suites run against it).
+- `napi.sys.binding` (`.import`, `.delay_load`, `.dynamic`).
+- `zig build test-unit` cross-compiles addons for x86_64, aarch64 and x86
+  Windows and checks that their PE images import nothing from `node.exe`
+  (`tests/pe_imports`, with a control that does).
+- The basic example loads its addon from a renamed copy of the host
+  executable, under every binding and runtime.
+
+### Changed
+- **Import binding on Windows is delay-loaded**: the addon no longer links
+  an import library naming `node.exe`; each Node-API function is resolved
+  on its first call from the executable that loads it (`node.exe`,
+  `bun.exe`, `deno.exe`, ...) or `node.dll` / `libnode.dll`, the effect of
+  node-gyp's delay-load hook. Import-bound addons now load under Bun, Deno
+  and renamed hosts on Windows; a function the host lacks fails when
+  called, with an error naming it, instead of failing the load.
+  (Experimental; the mechanism, not the `.import` option.)
+- **Stable**: `napi.Sink`, `napi.Duplex` (transform mode),
+  `AsyncIterator.read_ahead`, `napi.Bytes`, `napi.spawnOnPool`,
+  `napi.Typed`, generic classes, `napi_static_accessors`, and Bun and Deno
+  as runtimes, after a release of green CI.
+- CI requires the Bun and Deno jobs on macOS and Windows and the Firefox
+  and WebKit browser jobs (no more `continue-on-error`); `test-bun` and
+  `test-deno` run the import-bound builds on Windows too.
+- `napi.ExternalString` with `.napi_version = 10` checks the host for the
+  function under delay loading instead of assuming it.
+
+### Fixed
+- A stream step in flight held its stream only weakly, so code awaiting
+  a `Sink`, `Duplex` or one of their sides - reachable only through the
+  stream - could be garbage collected mid-step, leaving its promise
+  pending forever. The side a step will settle is now held until the step
+  is over; an abandoned stream with no step in flight is still collected.
+
 ## [1.3.0]
 
 ### Added

@@ -192,7 +192,7 @@ pub fn TypedArray(comptime T: type) type {
 /// call's arena, so `data` lives as long as the arena: until the call - or
 /// the `Async` task, or the stream write - is over. As a result, `data` is
 /// copied into a new `Uint8Array` (a plain one: also on hosts without
-/// `Buffer`, such as a browser). (1.3, experimental)
+/// `Buffer`, such as a browser). (1.3)
 pub const Bytes = struct {
     data: []const u8,
 

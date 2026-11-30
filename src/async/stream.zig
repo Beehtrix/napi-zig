@@ -102,7 +102,7 @@ const Value = @import("../core/value.zig").Value;
 const step = @import("step.zig");
 
 /// A Zig value consuming chunks: a `WritableStream<Chunk>` in JS.
-/// (1.3, experimental)
+/// (1.3)
 pub fn Sink(comptime S: type) type {
     const E = Engine(S, false);
     return struct {
@@ -135,7 +135,7 @@ pub const DuplexMode = enum {
 
 /// A Zig value with a writable and a readable side: `{ readable:
 /// ReadableStream<Out>, writable: WritableStream<In> }` in JS.
-/// (1.3; `napi_duplex = .concurrent` 1.4, experimental)
+/// (1.3; the concurrent mode, `napi_duplex = .concurrent`, is 1.4 and experimental)
 pub fn Duplex(comptime D: type) type {
     const E = Engine(D, true);
     return struct {
