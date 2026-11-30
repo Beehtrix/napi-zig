@@ -98,6 +98,10 @@ pub const Task = struct {
     listener_ref: c.napi_ref = null,
     /// Threaded WebAssembly only: how the task's thread reports back.
     wasm_notify: c.napi_threadsafe_function = null,
+    /// Set by `startNative`: native code receives the outcome instead of a
+    /// promise (internal; see `step.zig`).
+    native_done: ?*const fn (context: *anyopaque, env: Env, settlement: Settlement) void = null,
+    native_context: *anyopaque = undefined,
     pool_node: wasm_pool.Node = .{ .run = undefined },
 
     pub const VTable = struct {
@@ -223,14 +227,17 @@ pub const Task = struct {
         const task: *Task = @ptrCast(@alignCast(data.?));
         defer task.deinit(env);
 
+        // (A null rejection: not even the error object could be created.)
         const settlement: Task.Settlement = if (task.cancelled.load(.acquire))
-            .{ .rejected = task.abortReason(env) catch return }
+            .{ .rejected = task.abortReason(env) catch null }
         else if (status != .ok)
-            .{ .rejected = env.createZigError(error.AsyncWorkCancelled) catch return }
+            .{ .rejected = env.createZigError(error.AsyncWorkCancelled) catch null }
         else
             task.vtable.settle(task, env) catch |err| .{
-                .rejected = env.takeException() orelse (env.createZigError(err) catch return),
+                .rejected = env.takeException() orelse (env.createZigError(err) catch null),
             };
+        if (task.native_done) |done| return done(task.native_context, env, settlement);
+        if (settlement == .rejected and settlement.rejected == null) return;
         _ = switch (settlement) {
             .resolved => |v| c.napi_resolve_deferred(raw_env, task.deferred, v),
             .rejected => |v| c.napi_reject_deferred(raw_env, task.deferred, v),
@@ -297,6 +304,34 @@ pub fn Async(comptime T: type) type {
             if (task.pending_signal) |signal| try task.listen(env, signal);
             try env.check(c.napi_queue_async_work(env.raw, task.work));
             return promise;
+        }
+
+        /// Like `start`, but instead of a promise `done(context, env,
+        /// settlement)` receives the outcome on the JS thread (with the
+        /// result already converted, before the arena is freed). Takes
+        /// ownership of `arena`. If this fails, nothing was queued and
+        /// `done` is never called; otherwise it is called exactly once.
+        /// Internal: the building block of `step.zig`.
+        pub fn startNative(
+            self: Self,
+            env: Env,
+            arena: *ArenaAllocator,
+            context: *anyopaque,
+            done: *const fn (context: *anyopaque, env: Env, settlement: Task.Settlement) void,
+        ) Error!void {
+            const task = self.task orelse {
+                arena.deinit();
+                config.allocator.destroy(arena);
+                return error.OutOfMemory;
+            };
+            task.arena = arena;
+            task.native_done = done;
+            task.native_context = context;
+            errdefer task.deinit(env);
+            if (config.wasm_threads) return task.startOnWasmPool(env);
+            const name = try env.createString("napi-zig:async");
+            try env.check(c.napi_create_async_work(env.raw, null, name, &Task.executeCallback, &Task.completeCallback, task, &task.work));
+            try env.check(c.napi_queue_async_work(env.raw, task.work));
         }
 
         fn Job(comptime func: anytype, comptime Args: type) type {

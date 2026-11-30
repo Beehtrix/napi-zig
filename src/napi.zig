@@ -30,6 +30,7 @@ pub const This = @import("core/value.zig").This;
 
 pub const Buffer = @import("types/buffer.zig").Buffer;
 pub const ArrayBuffer = @import("types/buffer.zig").ArrayBuffer;
+pub const Bytes = @import("types/buffer.zig").Bytes;
 pub const TypedArray = @import("types/buffer.zig").TypedArray;
 pub const BigInt = @import("types/bigint.zig").BigInt;
 pub const Function = @import("types/js_function.zig").Function;
@@ -46,6 +47,8 @@ pub const AbortSignal = @import("async/work.zig").AbortSignal;
 pub const CancelToken = @import("async/work.zig").CancelToken;
 pub const Iterator = @import("types/iterator.zig").Iterator;
 pub const AsyncIterator = @import("async/async_iterator.zig").AsyncIterator;
+pub const Sink = @import("async/stream.zig").Sink;
+pub const Duplex = @import("async/stream.zig").Duplex;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
@@ -67,6 +70,10 @@ pub const typegen = @import("typegen/typegen.zig");
 /// `std.Thread.spawn(...).detach()` so the same code also works on threaded
 /// WebAssembly, where detaching is not safe (see `async/thread.zig`).
 pub const spawnDetached = @import("async/thread.zig").spawnDetached;
+
+/// Runs a short fire-and-forget job on the `Async` thread pool instead of a
+/// thread of its own (see `async/thread.zig`). (1.3)
+pub const spawnOnPool = @import("async/thread.zig").spawnOnPool;
 
 /// Spawn options for threads you `join` yourself: threaded WebAssembly
 /// needs an allocator for the thread's stack, native targets ignore it.

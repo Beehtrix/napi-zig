@@ -227,6 +227,8 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         if (@hasField(D, "type")) return tsType(Root, d.type);
         if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
+        if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsType(Root, d.writable_stream) ++ ">";
+        if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsType(Root, d.duplex[1]) ++ ">; writable: WritableStream<" ++ tsType(Root, d.duplex[0]) ++ "> }";
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsType(Root, d.async_iterator) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsType(Root, d.promise) ++ ">";

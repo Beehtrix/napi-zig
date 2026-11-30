@@ -26,3 +26,25 @@ export async function consume(): Promise<number[]> {
 }
 // @ts-expect-error items are numbers
 export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)
+
+// Read-ahead
+export const counted: AsyncIterableIterator<number> = addon.countTo(10, 4)
+addon.countdownPooled(2, (remaining: number, label: string) => void [remaining, label])
+
+// Sink: a WritableStream of bytes
+const tally = new addon.Tally()
+export const sink: WritableStream<Uint8Array> = tally.sink(4)
+export async function writeAll(): Promise<number> {
+  const writer = sink.getWriter()
+  await writer.write(new Uint8Array([1, 2]))
+  await writer.close()
+  return tally.bytes()
+}
+// @ts-expect-error the sink takes bytes
+sink.getWriter().write(42)
+
+// Duplex: bytes in, lines out
+export const pair: { readable: ReadableStream<string>; writable: WritableStream<Uint8Array> } = addon.lineSplitter()
+export const lines: ReadableStream<string> = new ReadableStream<Uint8Array>().pipeThrough(addon.lineSplitter())
+// @ts-expect-error lines are strings
+export const wrongLines: ReadableStream<number> = addon.lineSplitter().readable

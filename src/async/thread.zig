@@ -10,6 +10,9 @@
 
 const std = @import("std");
 const config = @import("../core/config.zig");
+const work = @import("work.zig");
+const Env = @import("../core/env.zig").Env;
+const Error = @import("../core/env.zig").Error;
 
 /// Starts `func(args...)` on a new thread that nobody will join.
 pub fn spawnDetached(comptime func: anytype, args: anytype) std.Thread.SpawnError!void {
@@ -89,4 +92,32 @@ fn reap() void {
         node.thread.join();
         config.allocator.destroy(node);
     }
+}
+
+/// Runs `func(args...)` on the thread pool that `Async` uses - libuv's
+/// natively, napi-zig's own on threaded WebAssembly - and forgets about it:
+/// errors it returns are dropped. Call it on the JS thread (it takes the
+/// `napi.Env` of the current call).
+///
+/// This is the cheap way to run a short background job that reports back
+/// through a `ThreadsafeFunction`: no thread is created for it, which
+/// matters most on WebAssembly, where every thread is a Web Worker (slow
+/// to start, and a browser page has only so many). Jobs that live long or
+/// wait for JS - an event loop, a watcher - would hold a pool thread the
+/// whole time; give those `spawnDetached`. (1.3, experimental)
+pub fn spawnOnPool(env: Env, comptime func: anytype, args: anytype) Error!void {
+    const Args = @TypeOf(args);
+    const Job = struct {
+        fn run(job_args: Args) void {
+            const result = @call(.auto, func, job_args);
+            if (@typeInfo(@TypeOf(result)) == .error_union) result catch {};
+        }
+
+        fn done(_: *anyopaque, _: Env, _: work.Task.Settlement) void {}
+
+        var no_context: u8 = 0;
+    };
+    const arena = try config.allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(config.allocator);
+    try work.Async(void).spawn(Job.run, .{args}).startNative(env, arena, &Job.no_context, &Job.done);
 }

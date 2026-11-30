@@ -1,5 +1,6 @@
 //! Work off the JS thread: `Async(T)` with cancellation, promises settled
-//! from Zig, thread-safe functions and env cleanup hooks.
+//! from Zig, thread-safe functions, env cleanup hooks, async iterators and
+//! streams.
 
 const std = @import("std");
 const napi = @import("napi");
@@ -115,6 +116,13 @@ pub fn countdown(from: u32, progress: Progress) !void {
     try napi.spawnDetached(countdownThread, .{ from, progress });
 }
 
+/// Like `countdown`, as a job on the thread pool `Async` uses rather than
+/// on a thread of its own.
+pub fn countdownPooled(env: napi.Env, from: u32, progress: Progress) !void {
+    errdefer progress.release();
+    try napi.spawnOnPool(env, countdownThread, .{ from, progress });
+}
+
 /// Like `countdown`, with the callback first.
 pub fn countdownFrom(progress: Progress, from: u32) !void {
     return countdown(from, progress);
@@ -198,6 +206,202 @@ pub fn upperChunks(text: []const u8, size: u32) !napi.AsyncIterator(Chunks) {
 
 pub fn liveAsyncIterators() i32 {
     return live_async_iterators.load(.monotonic);
+}
+
+// --- read-ahead -----------------------------------------------------------------
+
+var counted = std.atomic.Value(u32).init(0);
+
+const Counting = struct {
+    next_value: u32 = 0,
+    limit: u32,
+
+    pub fn next(self: *Counting) ?u32 {
+        if (self.next_value == self.limit) return null;
+        _ = counted.fetchAdd(1, .monotonic);
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+};
+
+/// Counts to `limit`, producing up to `read_ahead` values before they are
+/// asked for: a bounded buffer that pauses the producer when it is full.
+pub fn countTo(limit: u32, read_ahead: u32) napi.AsyncIterator(Counting) {
+    counted.store(0, .monotonic);
+    return .{ .state = .{ .limit = limit }, .read_ahead = read_ahead };
+}
+
+/// How many values the last `countTo` iterator has produced so far.
+pub fn countedSoFar() u32 {
+    return counted.load(.monotonic);
+}
+
+const FailingCount = struct {
+    next_value: u32 = 0,
+    fail_at: u32,
+
+    pub fn next(self: *FailingCount) !?u32 {
+        if (self.next_value == self.fail_at) return error.CountFailed;
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+};
+
+/// Yields 0, 1, ... and fails at `fail_at`, reading `read_ahead` ahead.
+pub fn countThenFail(fail_at: u32, read_ahead: u32) napi.AsyncIterator(FailingCount) {
+    return .{ .state = .{ .fail_at = fail_at }, .read_ahead = read_ahead };
+}
+
+// --- streams --------------------------------------------------------------------
+
+/// What a `Tally` and the sinks it hands out share.
+const TallyShared = struct {
+    bytes: std.atomic.Value(u64) = .init(0),
+    chunks: std.atomic.Value(u32) = .init(0),
+    checksum: std.atomic.Value(u32) = .init(0),
+    closed: std.atomic.Value(bool) = .init(false),
+    aborted: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn release(shared: *TallyShared) void {
+        if (shared.refs.fetchSub(1, .acq_rel) == 1) napi.allocator.destroy(shared);
+    }
+};
+
+var live_sinks = std.atomic.Value(i32).init(0);
+
+/// Consumes byte chunks on the thread pool.
+const TallySink = struct {
+    shared: *TallyShared,
+    fail_on: ?u8,
+
+    pub fn write(self: *TallySink, chunk: napi.Bytes) !void {
+        for (chunk.data) |byte| {
+            if (self.fail_on == byte) return error.RejectedByte;
+            self.shared.checksum.store(self.shared.checksum.load(.monotonic) *% 31 +% byte, .monotonic);
+        }
+        _ = self.shared.bytes.fetchAdd(chunk.data.len, .monotonic);
+        _ = self.shared.chunks.fetchAdd(1, .release);
+    }
+
+    pub fn close(self: *TallySink) void {
+        self.shared.closed.store(true, .release);
+    }
+
+    pub fn abort(self: *TallySink) void {
+        self.shared.aborted.store(true, .release);
+    }
+
+    pub fn deinit(self: *TallySink) void {
+        self.shared.release();
+        _ = live_sinks.fetchSub(1, .monotonic);
+    }
+};
+
+/// Counts the bytes written to its sinks.
+pub const Tally = struct {
+    _shared: *TallyShared,
+
+    pub fn init() !Tally {
+        const shared = try napi.allocator.create(TallyShared);
+        shared.* = .{};
+        return .{ ._shared = shared };
+    }
+
+    pub fn deinit(self: *Tally) void {
+        self._shared.release();
+    }
+
+    /// A `WritableStream` of bytes; a chunk containing `fail_on` fails.
+    pub fn sink(self: *Tally, high_water_mark: ?u32, fail_on: ?u8) napi.Sink(TallySink) {
+        _ = self._shared.refs.fetchAdd(1, .monotonic);
+        _ = live_sinks.fetchAdd(1, .monotonic);
+        return .{
+            .state = .{ .shared = self._shared, .fail_on = fail_on },
+            .high_water_mark = high_water_mark orelse 1,
+        };
+    }
+
+    pub fn bytes(self: *const Tally) u64 {
+        return self._shared.bytes.load(.monotonic);
+    }
+
+    pub fn chunks(self: *const Tally) u32 {
+        return self._shared.chunks.load(.acquire);
+    }
+
+    pub fn checksum(self: *const Tally) u32 {
+        return self._shared.checksum.load(.monotonic);
+    }
+
+    pub fn closed(self: *const Tally) bool {
+        return self._shared.closed.load(.acquire);
+    }
+
+    pub fn aborted(self: *const Tally) bool {
+        return self._shared.aborted.load(.acquire);
+    }
+};
+
+/// Sinks and line splitters not yet collected.
+pub fn liveSinks() i32 {
+    return live_sinks.load(.monotonic);
+}
+
+/// The most complete lines any splitter has held at once.
+var max_lines_held = std.atomic.Value(u32).init(0);
+
+/// A transform: bytes in, lines out. `write` appends to a buffer, `next`
+/// cuts the next line off it; both run on the pool, one at a time.
+const LineSplitter = struct {
+    pending: std.ArrayList(u8) = .empty,
+    start: usize = 0,
+    input_ended: bool = false,
+
+    pub fn write(self: *LineSplitter, chunk: napi.Bytes) !void {
+        if (std.mem.indexOfScalar(u8, chunk.data, 0) != null) return error.NulByte;
+        // Drop what has been consumed before growing the buffer.
+        self.pending.replaceRangeAssumeCapacity(0, self.start, &.{});
+        self.start = 0;
+        try self.pending.appendSlice(napi.allocator, chunk.data);
+        const held: u32 = @intCast(std.mem.count(u8, self.pending.items, "\n"));
+        _ = max_lines_held.fetchMax(held, .monotonic);
+    }
+
+    /// The next complete line; null until more input (or, at the end,
+    /// the last unterminated line, then null for good).
+    pub fn next(self: *LineSplitter, alloc: std.mem.Allocator) !?[]const u8 {
+        const rest = self.pending.items[self.start..];
+        if (std.mem.indexOfScalar(u8, rest, '\n')) |end| {
+            self.start += end + 1;
+            if (std.mem.eql(u8, rest[0..end], "boom")) return error.Boom;
+            return try alloc.dupe(u8, rest[0..end]);
+        }
+        if (self.input_ended and rest.len > 0) {
+            self.start = self.pending.items.len;
+            return try alloc.dupe(u8, rest);
+        }
+        return null;
+    }
+
+    pub fn close(self: *LineSplitter) void {
+        self.input_ended = true;
+    }
+
+    pub fn deinit(self: *LineSplitter) void {
+        self.pending.deinit(napi.allocator);
+        _ = live_sinks.fetchSub(1, .monotonic);
+    }
+};
+
+/// `{ readable, writable }`: write bytes, read lines.
+pub fn lineSplitter(readable_high_water_mark: ?u32) napi.Duplex(LineSplitter) {
+    _ = live_sinks.fetchAdd(1, .monotonic);
+    return .{ .state = .{}, .readable_high_water_mark = readable_high_water_mark orelse 1 };
+}
+
+pub fn maxLinesHeld() u32 {
+    return max_lines_held.swap(0, .monotonic);
 }
 
 comptime {
