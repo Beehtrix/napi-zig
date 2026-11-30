@@ -140,6 +140,8 @@ for (const name of engines) {
         assert.equal(result.mailboxes_parked, 6, 'six reads parked on a pool of two threads')
         assert.equal(result.fib_while_parked, 6765, 'the pool is free while they wait')
         assert.deepEqual(result.mailboxes, ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'])
+        assert.equal(result.bells_parked, 6, 'six iterator steps parked on a pool of two threads')
+        assert.deepEqual(result.bells, [1, 1, 1, 1, 1, 1])
       })
     } finally {
       await browser?.close()

@@ -97,6 +97,14 @@ async function main() {
     return writer.write(`m${i}`).then(() => writer.close())
   }))
   report.mailboxes = (await Promise.all(reads)).map((r) => r.value)
+
+  // Six async iterators whose next() waits for a ring, without a thread.
+  const bells = Array.from({ length: 6 }, () => new addon.Bell())
+  const rings = bells.map((bell) => bell.rings(1).next())
+  for (let i = 0; i < 5000 && addon.bellsWaiting() < bells.length; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  report.bells_parked = addon.bellsWaiting()
+  for (const bell of bells) bell.ring()
+  report.bells = (await Promise.all(rings)).map((r) => r.value)
   return report
 }
 

@@ -59,3 +59,15 @@ export const channel: { readable: ReadableStream<string>; writable: WritableStre
 export const channelCounters: number = addon.channelStats().waitingReads + addon.channelStats().waitingWrites + addon.channelStats().aborts
 // @ts-expect-error a channel carries strings
 addon.channel().writable.getWriter().write(new Uint8Array(1))
+// Async iterators and sinks that wait without a pool thread look the same
+// in JS as those that block.
+const feed = new addon.Feed()
+feed.push('a')
+export const fed: AsyncIterableIterator<string> = feed.reader(2)
+export const feedWaiting: number = addon.feedWaitingReads()
+// @ts-expect-error a feed carries strings
+feed.push(1)
+const outbox = new addon.Outbox(1)
+export const outboxSink: WritableStream<string> = outbox.sink()
+export const taken: string | null = outbox.take()
+export const outboxCounters: number = addon.outboxStats().waitingWrites + addon.outboxStats().waitingCloses + addon.outboxStats().aborts
