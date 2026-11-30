@@ -10,12 +10,23 @@ describe('Async(T)', () => {
   })
 
   test('does not block the event loop', async () => {
-    let ticks = 0
-    const timer = setInterval(() => ticks++, 1)
-    const result = await addon.fibAsync(32)
-    clearInterval(timer)
-    assert.equal(result, 2178309)
-    assert.ok(ticks > 0, 'the event loop should keep running while the worker computes')
+    const fib = [0, 1]
+    for (let i = 2; i <= 45; i++) fib.push(fib[i - 1] + fib[i - 2])
+    // The work has to outlast the timer resolution (about 15 ms on
+    // Windows), which optimized builds of fib(32) do not: grow n until
+    // the task runs long enough for the timer to fire if the loop is free.
+    for (let n = 32; ; n += 2) {
+      let ticks = 0
+      const timer = setInterval(() => ticks++, 1)
+      const start = performance.now()
+      const result = await addon.fibAsync(n)
+      const elapsed = performance.now() - start
+      clearInterval(timer)
+      assert.equal(result, fib[n])
+      if (elapsed < 100 && n < 44) continue
+      assert.ok(ticks > 0, `the event loop should keep running while the worker computes (fib(${n}), ${elapsed.toFixed(1)} ms)`)
+      break
+    }
   })
 
   test('arguments and results live in the task arena', async () => {
