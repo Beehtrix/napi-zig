@@ -32,9 +32,12 @@ jobs:
       # declarations) and the emnapi runtime (for the WebAssembly example).
       - run: npm install
       # `test` = test-unit + test-node + test-node-dynamic + test-wasm.
-      # test-node-dynamic runs every example with dynamic host binding and
-      # the Electron example (renamed host executable, module scan), so on
-      # windows-latest this is what verifies binding without node.exe imports.
+      # On windows-latest test-node runs the examples with import binding,
+      # which is delay-loaded there (nothing is imported from node.exe; the
+      # basic example also loads from a renamed node.exe), and
+      # test-node-dynamic runs them with dynamic host binding plus the
+      # Electron example (renamed host executable, module scan). test-unit
+      # inspects the PE imports of addons cross-compiled for Windows.
       - name: Zig unit tests, compile-error fixtures, Node.js end-to-end tests
         run: zig build test --summary all
       - name: Release modes
@@ -72,10 +75,9 @@ jobs:
         run: zig build test-electron --summary all
 
   # The same suites under Bun and Deno, which implement Node-API too:
-  # every native example with both host bindings (dynamic only on Windows,
-  # where an import-bound addon names node.exe) and both wasm examples.
-  # Verified on Linux; macOS and Windows runs are informational until they
-  # have been green for a release (see the support matrix in docs/API.md).
+  # every native example with both host bindings - on Windows the import
+  # builds are delay-loaded, which is what lets them load in bun.exe and
+  # deno.exe - and both wasm examples. Required on every system since 1.4.
   runtimes:
     name: ${{ matrix.runtime }} (${{ matrix.os }})
     strategy:
@@ -84,7 +86,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         runtime: [bun, deno]
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -110,8 +111,7 @@ jobs:
   # The WebAssembly examples in real browsers - Chromium, Firefox and
   # WebKit: the single-threaded module on a page, the threaded one (Async
   # pool, ThreadsafeFunction, streams) in a worker of a cross-origin
-  # isolated page. Firefox and WebKit are new in 1.3 and informational
-  # until they have been green for a release.
+  # isolated page. All three are required since 1.4.
   browser:
     name: browser (${{ matrix.browser }})
     strategy:
@@ -119,7 +119,6 @@ jobs:
       matrix:
         browser: [chromium, firefox, webkit]
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.browser != 'chromium' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
