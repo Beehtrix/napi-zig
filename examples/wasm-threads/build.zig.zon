@@ -1,0 +1,10 @@
+.{
+    .name = .example_wasm_threads,
+    .version = "0.0.0",
+    .fingerprint = 0xe2e1abadad21bd3a,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .napi = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

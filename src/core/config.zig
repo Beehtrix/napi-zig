@@ -1,0 +1,39 @@
+//! Build-time and root-overridable configuration.
+
+const std = @import("std");
+const root = @import("root");
+const build_options = @import("napi_build_options");
+
+/// True when the `napi` module is compiled into the host-side `.d.ts`
+/// generator: nothing is exported and no `napi_*` symbol is referenced.
+pub const typegen: bool = build_options.typegen;
+
+/// True when Node-API functions are looked up in the host process at load
+/// time instead of being imported by name (see `sys/sys.zig`).
+pub const dynamic_host: bool = build_options.dynamic_host;
+
+/// Testing aid for dynamic host binding: skip the well-known modules and
+/// find Node-API by scanning the loaded modules (Windows).
+pub const dynamic_host_scan: bool = build_options.dynamic_host_scan;
+
+/// The Node-API version reported to Node.js.
+pub const napi_version: i32 = build_options.napi_version;
+
+/// The allocator napi-zig uses for its own bookkeeping, for per-call arenas
+/// and for class instances. Override it by declaring in the addon root file:
+///
+///     pub const napi_allocator: std.mem.Allocator = my_allocator;
+pub const allocator: std.mem.Allocator = if (@hasDecl(root, "napi_allocator"))
+    root.napi_allocator
+else if (is_wasm)
+    (if (wasm_threads) @import("wasm_heap.zig").allocator else std.heap.wasm_allocator)
+else
+    std.heap.smp_allocator;
+
+const builtin = @import("builtin");
+
+pub const is_wasm = builtin.cpu.arch.isWasm();
+
+/// True for a WebAssembly build with threads (the `atomics` CPU feature):
+/// `std.Thread` works there, and so do `Async` and `ThreadsafeFunction`.
+pub const wasm_threads = is_wasm and !builtin.single_threaded;

@@ -1,0 +1,12 @@
+{
+  "name": "napi-zig-example-async",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Async tasks, cancellation, promises, thread-safe functions, cleanup hooks",
+  "main": "zig-out/async.node",
+  "types": "zig-out/index.d.ts",
+  "scripts": {
+    "build": "zig build",
+    "test": "node --test"
+  }
+}

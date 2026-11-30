@@ -19,7 +19,29 @@ pub fn sumArray(values: []const f64) f64 {
     return total;
 }
 
+/// Sums bytes with explicit SIMD. Zig 0.17 does not auto-vectorize the
+/// obvious scalar loop (`sumBufferScalar` below), so hot loops over large
+/// buffers are written with `@Vector`: each step widens a block of bytes
+/// into u32 lanes and adds them to a vector accumulator.
 pub fn sumBuffer(buffer: napi.Buffer) u32 {
+    const lanes = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Bytes = @Vector(lanes, u8);
+    const Sums = @Vector(lanes, u32);
+
+    const data = buffer.data;
+    var sums: Sums = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= data.len) : (i += lanes) {
+        const block: Bytes = data[i..][0..lanes].*;
+        sums +%= @as(Sums, block);
+    }
+    var total: u32 = @reduce(.Add, sums);
+    for (data[i..]) |byte| total +%= byte;
+    return total;
+}
+
+/// The straightforward loop, for comparison.
+pub fn sumBufferScalar(buffer: napi.Buffer) u32 {
     var total: u32 = 0;
     for (buffer.data) |byte| total +%= byte;
     return total;

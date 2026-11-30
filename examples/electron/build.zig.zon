@@ -1,0 +1,10 @@
+.{
+    .name = .example_electron,
+    .version = "0.0.0",
+    .fingerprint = 0x732bb6f0d7edcfbd,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .napi = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

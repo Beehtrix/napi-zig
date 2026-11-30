@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/hunghg255/napi-zig/security/advisories/new
+    about: Please report security problems privately.

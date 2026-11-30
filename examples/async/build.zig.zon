@@ -1,0 +1,10 @@
+.{
+    .name = .example_async,
+    .version = "0.0.0",
+    .fingerprint = 0x7121c5277f9dd48c,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .napi = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

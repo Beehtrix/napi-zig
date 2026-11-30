@@ -1,6 +1,6 @@
 # Benchmarks
 
-The same seven workloads implemented four ways:
+The same workloads implemented four ways:
 
 - `zig/lib.zig` - napi-zig (plain Zig functions, bindings derived at comptime)
 - `c/addon.c` - hand-written C against Node-API, compiled with `zig cc`: the
@@ -21,14 +21,15 @@ runs - read them as ratios, not absolutes.
 
 | Workload | plain JS | napi-zig | C (Node-API) | napi-rs |
 | --- | ---: | ---: | ---: | ---: |
-| `add(1, 2)` - call overhead | 1243.9M | 29.6M | 35.8M | 32.3M |
-| `greet('napi-zig')` - string in, string out | 180.4M | 13.1M | 8.2M | 8.7M |
-| `midpoint(a, b)` - objects in, object out | 179.6M | 2.8M | 3.1M | 2.4M |
-| `sumArray(1000 numbers)` - array conversion | 1.5M | 36.7k | 38.7k | 34.0k |
-| `sumBuffer(64 B)` - zero-copy binary data | 15.8M | 22.1M | 27.4M | 11.5M |
-| `sumBuffer(64 KiB)` - a tight loop over bytes | 16.5k | 90.6k | 373.7k | 158.6k |
-| `fib(25)` - CPU-bound | 1.4k | 3.8k | 4.9k | 4.5k |
-| `counter.inc()` - method call on a class instance | 156.7M | 18.0M | 19.6M | 18.0M |
+| `add(1, 2)` - call overhead | 1148.0M | 28.2M | 33.9M | 30.3M |
+| `greet('napi-zig')` - string in, string out | 166.2M | 12.3M | 7.1M | 8.2M |
+| `midpoint(a, b)` - objects in, object out | 163.0M | 2.5M | 2.7M | 2.1M |
+| `sumArray(1000 numbers)` - array conversion | 1.5M | 33.9k | 35.5k | 31.6k |
+| `sumBuffer(64 B)` - zero-copy binary data | 13.9M | 23.2M | 25.8M | 10.6M |
+| `sumBuffer(64 KiB)` - a tight loop over bytes | 15.2k | 584.5k | 383.5k | 162.4k |
+| `sumBufferScalar(64 KiB)` - the same loop without `@Vector` (napi-zig only) | - | 90.5k | - | - |
+| `fib(25)` - CPU-bound | 1.4k | 4.5k | 4.7k | 4.4k |
+| `counter.inc()` - method call on a class instance | 160.8M | 17.9M | 19.3M | 19.3M |
 
 ## Reading them
 
@@ -44,10 +45,13 @@ runs - read them as ratios, not absolutes.
 - **Strings are faster than the C baseline** because short strings are read
   with one Node-API call into a stack buffer, and the per-call allocator
   serves small allocations from the native stack instead of `malloc`.
-- **`sumBuffer(64 KiB)` measures the compiler, not the binding.** Zig 0.17.1
-  does not auto-vectorize this scalar loop, while clang and rustc do. Writing
-  the loop with `@Vector` closes the gap; it is left as a plain loop here to
-  show what straightforward code gets.
+- **Large buffers: write hot loops with `@Vector`.** The binding hands
+  Zig a zero-copy slice with a single Node-API call, so a 64 KiB buffer is
+  all loop. Zig 0.17.1 does not auto-vectorize the obvious scalar loop
+  (`sumBufferScalar`, 90k ops/s), while clang and rustc do. The benchmark's
+  `sumBuffer` is the same loop written with `@Vector` (ten lines, see
+  `zig/lib.zig`): 6.5x faster than the scalar version and 1.5x faster than
+  the auto-vectorized C. `examples/buffer` has the same function with tests.
 
 Per-call work the binding does that the C baseline does not: argument type
 and range checks with descriptive errors, a type-safe `this`, and an

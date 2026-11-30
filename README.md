@@ -83,7 +83,7 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 | **Không macro, không codegen binding** | `napi.module(@This())` duyệt các khai báo `pub` bằng `@typeInfo` tại comptime và sinh `napi_callback` cho từng hàm. |
 | **Cấp phát tường minh** | Hàm nào cần bộ nhớ thì nhận `std.mem.Allocator` (arena theo lần gọi). Không có allocator ẩn. |
 | **Lỗi là giá trị** | `E!T` -> ném JS `Error` với `code` là tên lỗi Zig. `env.throw(.type_error, "...", .{})` cho thông báo tuỳ biến. |
-| **Không cần C toolchain** | ABI của Node-API được khai báo trực tiếp bằng Zig (`src/c.zig`), không `@cImport`, không header lúc build. |
+| **Không cần C toolchain** | ABI của Node-API được khai báo trực tiếp bằng Zig (`src/sys/sys.zig`, dùng riêng được qua module `napi-sys`), không `@cImport`, không header lúc build. |
 | **Cross-compile sẵn có** | `zig build -Dtarget=aarch64-macos` trên Linux là đủ; Windows import library được tạo bằng `zig dlltool`. |
 | **`.d.ts` từ cùng một nguồn** | Bộ sinh kiểu chạy lại đúng phần reflection đó trên máy host, nên JS và TS không thể lệch nhau. |
 
@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @napi-zig/cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.0.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.0.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
 ```
 
 `build.zig`:
@@ -286,6 +286,11 @@ Khi signal abort, Promise reject với `signal.reason`; task còn trong hàng đ
 hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Deferred(T)`
 để tự `resolve`/`reject`. `env.addCleanupHook(ctx, fn)` chạy khi env/worker tắt.
 
+**Thread tự tạo:** dùng `napi.spawnDetached(func, args)` thay cho
+`std.Thread.spawn(...).detach()` — giống nhau trên native, và an toàn trên
+WebAssembly đa luồng (`wasm32-wasi` + `atomics`), nơi `Async` và
+`ThreadsafeFunction` cũng chạy được ([examples/wasm-threads](examples/wasm-threads/README.md)).
+
 ### Callback, giá trị thô, lỗi
 
 ```zig
@@ -328,12 +333,15 @@ trước, gói chính sau cùng.
 | `darwin-x64`, `darwin-arm64` | |
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
-| `wasm32-wasi` | thử nghiệm, chạy qua emnapi — xem [test/wasm](test/wasm/README.md) |
+| `wasm32-wasi` | thử nghiệm, chạy qua emnapi — xem [examples/wasm](examples/wasm/README.md) |
+| `wasm32-wasi-threads` | thử nghiệm, có thread: `Async` và `ThreadsafeFunction` chạy trên wasm — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
 **Electron / host đổi tên trên Windows:** build với `--dynamic-host`
 (`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm các hàm Node-API
 trong process đang chạy lúc load thay vì import từ `node.exe` — tương đương
-delay-load hook của node-gyp nhưng không cần import library.
+delay-load hook của node-gyp nhưng không cần import library. Thứ tự tìm trên
+Windows: file thực thi → `node.dll`/`libnode.dll` → mọi module đã nạp; hàm nào
+host không có sẽ báo lỗi rõ tên thay vì crash. Xem [examples/electron](examples/electron/README.md).
 
 ## Hiệu năng
 
@@ -343,81 +351,89 @@ linux-x64, số lần gọi mỗi giây:
 
 | | napi-zig | C (Node-API) | napi-rs |
 | --- | ---: | ---: | ---: |
-| `add(1, 2)` | 29.6M | 35.8M | 32.3M |
-| `greet('napi-zig')` | 13.1M | 8.2M | 8.7M |
-| `midpoint(a, b)` (object) | 2.8M | 3.1M | 2.4M |
-| `counter.inc()` (method) | 18.0M | 19.6M | 18.0M |
+| `add(1, 2)` | 28.2M | 33.9M | 30.3M |
+| `greet('napi-zig')` | 12.3M | 7.1M | 8.2M |
+| `midpoint(a, b)` (object) | 2.5M | 2.7M | 2.1M |
+| `counter.inc()` (method) | 17.9M | 19.3M | 19.3M |
+| `sumBuffer(64 KiB)` (`@Vector`) | 584.5k | 383.5k | 162.4k |
 
 Chi phí binding nằm trong khoảng ~20% so với C viết tay và ngang napi-rs, dù
 napi-zig kiểm tra kiểu/khoảng giá trị của mọi đối số.
 
-## Kiến trúc
+## Kiến trúc và bố cục repo
+
+Thư viện chia thành các tầng, tầng trên chỉ phụ thuộc tầng dưới:
 
 ```
-src/c.zig         bảng chữ ký Node-API (viết tay, không @cImport) + wrapper sinh tự động
-src/env.zig       Env: kiểm tra status, ném lỗi, cleanup hook, dữ liệu theo từng env
-src/value.zig     Value / Ref / This
-src/convert.zig   bộ chuyển đổi Zig <-> JS, phân nhánh theo @typeInfo tại comptime
-src/types.zig     Buffer, OwnedBuffer, TypedArray, BigInt, Date, Record, Map, Function
-src/function.zig  hàm Zig -> napi_callback (giải mã đối số, tiêm tham số, allocator, lỗi)
-src/class.zig     struct -> class (accessor, kế thừa, Reference, finalizer)
-src/async.zig     Async(T) -> Promise trên thread pool, AbortSignal / CancelToken
-src/promise.zig   Promise(T), Deferred(T)
-src/iterator.zig  Iterator(Iter)
-src/tsfn.zig      ThreadsafeFunction
-src/module.zig    napi.module(): đăng ký mọi khai báo pub, kiểm tra chữ ký
-src/typegen*.zig  sinh .d.ts (mô hình comptime + tên tham số/doc từ std.zig.Ast)
-build.zig         addAddon(): .node + .d.ts, cross-compile, import lib Windows, wasm
-cli/              @napi-zig/cli: new / build / artifacts / publish
-examples/basic/   addon mẫu dùng mọi tính năng + bộ test node:test
-bench/            benchmark so với C, napi-rs, JS thuần
-docs/API.md       API công khai: phần ổn định và phần thử nghiệm
-vendor/           node-api-headers (header tham khảo + file .def cho Windows)
+src/
+  sys/       ABI thô của Node-API (bảng chữ ký viết tay + wrapper sinh tự động),
+             tìm Node-API trong process (dynamic host binding) — cũng là module `napi-sys` độc lập
+  core/      Env, Value, cấu hình, quy tắc đặt tên, allocator cho wasm đa luồng
+  convert/   bộ chuyển đổi Zig <-> JS, phân nhánh theo @typeInfo tại comptime
+  types/     Buffer, OwnedBuffer, TypedArray, BigInt, Date, Record, Map, Function, Iterator
+  async/     Async(T) + AbortSignal, Promise/Deferred, ThreadsafeFunction, spawnDetached
+  binding/   hàm Zig -> napi_callback, struct -> class, napi.module()
+  typegen/   sinh .d.ts (mô hình comptime + tên tham số/doc từ std.zig.Ast)
+  napi.zig   API công khai
+build.zig    điểm vào của package; build/addon.zig = addAddon(), build/dev.zig = các bước dev
+examples/    basic · class · async · buffer · electron · wasm · wasm-threads
+             (mỗi ví dụ là một project độc lập: build.zig, src/lib.zig, test/, types/usage.ts)
+tests/       runner Node.js, kiểm tra kiểu TypeScript, các addon "phải lỗi biên dịch"
+bench/       benchmark so với C, napi-rs, JS thuần
+cli/         @napi-zig/cli: new / build / artifacts / publish
+tools/       gen_c_wrappers.py (sinh lại wrapper trong src/sys/sys.zig)
+docs/API.md  API công khai: phần ổn định và phần thử nghiệm
+vendor/      node-api-headers (header tham khảo + file .def cho Windows)
 ```
 
-Chi tiết về ranh giới module, interface và các quyết định thiết kế:
-[ARCHITECTURE.md](ARCHITECTURE.md).
+Muốn tìm một tính năng: `napi.Xxx` được re-export trong `src/napi.zig`, dòng
+đó chỉ thẳng tới file cài đặt. Chi tiết từng file, interface và các quyết định
+thiết kế: [ARCHITECTURE.md](ARCHITECTURE.md). Hướng dẫn đóng góp:
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Phát triển
 
 ```sh
-zig build test            # unit test + lỗi biên dịch mong đợi + test Node.js (2 kiểu binding) + wasm
+npm install               # tuỳ chọn: TypeScript (kiểm tra .d.ts) và emnapi (test wasm)
+zig build test            # tất cả: unit + lỗi biên dịch mong đợi + Node.js (2 kiểu binding) + wasm
 zig build test-unit       # chỉ phần Zig
-zig build test-node       # build examples/basic rồi chạy node:test
-zig build test-wasm       # fixture WebAssembly qua emnapi (cần npm install trong test/wasm)
+zig build test-node       # các ví dụ, import binding
+zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
+zig build test-wasm       # wasm và wasm-threads qua emnapi
 zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)
-
-cd examples/basic && npm install   # tuỳ chọn: bật test type-check .d.ts bằng TypeScript
-python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/c.zig
+python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/sys/sys.zig
 ```
+
+Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết quy ước commit/PR và cách thêm tính năng.
 
 ## Độ ổn định
 
 Từ 1.0.0 dự án theo semantic versioning. [docs/API.md](docs/API.md) liệt kê
 phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các kiểu `napi.*`,
-`addAddon`, lệnh CLI) và phần **thử nghiệm** (`wasm32-wasi`, dynamic host
-binding trên Windows, `napi.c`, API typegen). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
+`addAddon`, dynamic host binding, lệnh CLI) và phần **thử nghiệm** (WebAssembly,
+`napi-sys`, API typegen). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
 - Cần Zig 0.17 (API `@typeInfo` và build system khác các bản cũ).
-- Binary macOS/Windows được cross-compile và kiểm tra cấu trúc, nhưng test tự
-  động mới chạy trên Linux x86_64; CI ma trận 3 hệ điều hành đã có sẵn trong
-  `.github/workflows` và sẽ chạy khi repo lên GitHub.
+- CI chạy toàn bộ test trên Linux, macOS và Windows; riêng Electron thật chưa
+  nằm trong CI (ví dụ `examples/electron` mô phỏng bằng bản sao đổi tên của node).
 - `i64`/`u64` ngoài khoảng safe integer sẽ ném `RangeError` khi trả về — dùng `napi.BigInt` hoặc `i128`.
 - Method của class cha không "mượn" được cho instance class con qua
   `Base.prototype.method.call(derived)` (V8 gắn mỗi native method với class định
   nghĩa nó); gọi trực tiếp trên instance thì bình thường.
 - `Buffer`/`TypedArray` thường khi trả về được copy; dùng `OwnedBuffer` để zero-copy.
-- WebAssembly: đơn luồng, chưa có `Async`/`ThreadsafeFunction`.
+- WebAssembly đa luồng: mỗi task `Async` là một thread riêng (chưa có thread
+  pool), không được `detach()` thread — dùng `napi.spawnDetached`.
 - Sinh `.d.ts` biên dịch file gốc cho máy host, nên code phụ thuộc target phải nằm sau `comptime` check.
-- Zig 0.17.1 không auto-vectorize vòng lặp vô hướng; dùng `@Vector` cho vòng lặp nóng trên buffer lớn.
+- Zig 0.17.1 không auto-vectorize vòng lặp vô hướng; vòng lặp nóng trên buffer
+  lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
-## Lộ trình sau 1.0
+## Lộ trình
 
-- Chạy bộ test trên macOS/Windows/Electron thật và gỡ nhãn thử nghiệm của dynamic host binding.
-- WebAssembly đa luồng (emnapi + wasi-threads) để có `Async` trên wasm.
+- Chạy Electron thật trong CI.
+- Thread pool cho `Async` trên WebAssembly; kiểm thử trên trình duyệt.
 - Async iterator / stream, `Symbol`, `WeakRef`, external string.
 - Hỗ trợ module phụ thuộc target trong bước sinh `.d.ts`.
 
@@ -448,7 +464,7 @@ Quick start:
 
 ```sh
 npx @napi-zig/cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.0.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
 npm install && npm run build && npm test
 ```
 
@@ -464,7 +480,9 @@ The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design, the type mapping table
-above, and [`examples/basic`](examples/basic) for every feature in use.
+above, and [`examples/`](examples) (basic, class, async, buffer, electron, wasm,
+wasm-threads) for every feature in use. [CONTRIBUTING.md](CONTRIBUTING.md)
+explains the repository layout and how to run each test suite.
 
 ## License
 

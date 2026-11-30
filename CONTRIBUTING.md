@@ -1,0 +1,125 @@
+# Contributing to napi-zig
+
+Thanks for taking the time to contribute. This page gets you from a clone to
+a reviewed pull request; [ARCHITECTURE.md](ARCHITECTURE.md) explains how the
+code is organised and why.
+
+## Setup
+
+| Tool | Version | Needed for |
+| --- | --- | --- |
+| [Zig](https://ziglang.org/download/) | **0.17.1** (0.17.x) | everything |
+| [Node.js](https://nodejs.org) | 20 or 22 | end-to-end tests, CLI |
+| Python 3 | any recent | only to regenerate `src/sys/sys.zig` wrappers |
+| Rust / cargo | optional | only for the napi-rs column of the benchmarks |
+
+```sh
+git clone https://github.com/hunghg255/napi-zig && cd napi-zig
+npm install        # optional dev dependencies: TypeScript and the emnapi runtime
+zig build test     # everything except the CLI tests
+```
+
+`npm install` is optional: without it the TypeScript check of the generated
+declarations and the WebAssembly tests are skipped, not failed.
+
+## Finding your way
+
+```
+src/sys        raw Node-API declarations (the `napi-sys` module), host lookup
+src/core       Env, Value, config, naming
+src/convert    Zig <-> JS conversion engine
+src/types      Buffer, BigInt, Date, Record/Map, Function, Iterator
+src/async      Async, Promise/Deferred, ThreadsafeFunction, spawnDetached
+src/binding    function wrapping, classes, module registration
+src/typegen    .d.ts generation
+build/         addon.zig = public addAddon API, dev.zig = this repo's build steps
+examples/      one focused, standalone project per feature area, with its tests
+tests/         Node.js runner, TypeScript checker, compile-error fixtures
+cli/           @napi-zig/cli
+```
+
+Every public name is re-exported in `src/napi.zig`; the right-hand side of
+that line is the file to open. A layer may only import from layers listed
+above it in this tree (see "Layers" in ARCHITECTURE.md).
+
+## Running the tests
+
+| Command | What it runs |
+| --- | --- |
+| `zig build test` | all of the rows below except the CLI |
+| `zig build test-unit` | Zig unit tests (`test` blocks in `src/`) and `tests/compile_errors/` (addons that must fail to compile with a specific message) |
+| `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs` |
+| `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
+| `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi |
+| `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
+| `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |
+| `zig build example example-dynamic -Dtarget=<triple> -Doptimize=small` | cross-compilation; CI does this for ten targets |
+| `zig build bench` | benchmarks (`cd bench/rs && cargo build --release` first to include napi-rs) |
+| `zig fmt --check build.zig build src examples tests bench cli/template` | formatting, as CI checks it |
+
+To work on one example in isolation: `cd examples/class && zig build && node --test`.
+
+CI runs the test suites on Linux, macOS and Windows. If your change touches
+paths, process spawning, linking or threads, think about all three - and say
+in the pull request what you could not test locally.
+
+## Common tasks
+
+**Add or change a Node-API function.** Edit the `sig` table in
+`src/sys/sys.zig` (one line per function, the single source of truth), then
+regenerate the call wrappers below it:
+
+```sh
+python3 tools/gen_c_wrappers.py          # rewrite the generated block
+python3 tools/gen_c_wrappers.py --check  # what CI runs
+```
+
+A unit test checks every name against `vendor/node-api-headers/def/node.def`.
+
+**Add a convertible type.** Prefer a wrapper type with `fromNapi` / `toNapi`
+/ `napi_ts` in `src/types/` (see `date.zig` for the smallest example), export
+it from `src/napi.zig`, teach `src/typegen/typegen.zig` its TypeScript
+spelling if `napi_ts = .{ .literal = ... }` is not enough, and add it to the
+type mapping tables in ARCHITECTURE.md and README.md.
+
+**Add a feature.** Put the code in the layer it belongs to, add a function
+that uses it to the matching example's `src/lib.zig`, a behavioural test in
+that example's `test/`, and a line in its `types/usage.ts` so the generated
+declarations are type-checked. Features with a compile-time failure mode get
+a fixture in `tests/compile_errors/` and an entry in `build/dev.zig`.
+
+**Change the public API.** [docs/API.md](docs/API.md) is the contract. Stable
+entries only change in a major release; new things start as experimental.
+Add a `CHANGELOG.md` entry under the next version.
+
+## Style
+
+- `zig fmt`. Names follow the Zig style guide (`camelCase` functions,
+  `snake_case` fields and variables, `TitleCase` types).
+- Comments explain *why*: constraints, invariants, platform quirks. Doc
+  comments (`///`) on everything public.
+- No allocation without an allocator in sight: per-call memory comes from the
+  call's arena, long-lived memory from `config.allocator`.
+- Error messages name the offending export or value and say what to do.
+- JavaScript (CLI, tests): ES modules, no dependencies, no build step.
+
+## Commits and pull requests
+
+- One logical change per commit; the tree builds and tests pass at each one.
+- Subject line in the imperative, at most ~72 characters, no trailing period
+  ("Add Date conversion", not "added date"). Use the body for the reasoning.
+- Keep pull requests focused. Fill in the template: what changed, how it was
+  tested, which platforms you ran.
+- A pull request needs green CI and an approving review from a code owner
+  (see `.github/CODEOWNERS`).
+- By contributing you agree that your work is licensed under the
+  [MIT license](LICENSE) of the project.
+
+## Reporting bugs and asking for features
+
+Use the issue templates. For a bug, the most useful thing is a minimal
+`src/lib.zig` plus the JS that calls it. Security problems: please follow
+[SECURITY.md](SECURITY.md) instead of opening a public issue.
+
+Everyone taking part in the project is expected to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md).

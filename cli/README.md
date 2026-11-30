@@ -13,7 +13,8 @@ napi-zig targets                          list supported targets
 
 `build` cross-compiles out of the box - Zig ships the libc headers and
 linkers for every target, so `napi-zig build --all` on one machine produces
-the binaries for Linux (glibc and musl), macOS and Windows.
+the binaries for Linux (glibc and musl), macOS (also as one universal file)
+and Windows, plus WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`).
 
 Project configuration lives in `package.json`:
 

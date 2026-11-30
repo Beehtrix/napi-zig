@@ -1,0 +1,272 @@
+//! The public build API: `addAddon` turns a Zig root file into a Node.js
+//! addon (`<name>.node`) plus its TypeScript declarations.
+//!
+//! This file is re-exported by the package's `build.zig`, so consumers
+//! reach it as `@import("napi").addAddon`.
+
+const std = @import("std");
+
+pub const default_napi_version = 8;
+
+pub const AddonOptions = struct {
+    /// Output is `<name>.node`.
+    name: []const u8,
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    /// The napi-zig package: `b.dependency("napi", .{})`.
+    napi: *std.Build.Dependency,
+    /// Extra modules importable from the addon. For `.d.ts` generation they
+    /// are also compiled for the host, so they must not pin a target.
+    imports: []const std.Build.Module.Import = &.{},
+    /// File name of the generated TypeScript declarations; null disables
+    /// generation (required if the addon cannot be compiled for the host).
+    dts: ?[]const u8 = "index.d.ts",
+    /// Node-API version the addon declares to Node.js.
+    napi_version: i32 = default_napi_version,
+    /// How the addon finds the Node-API functions of the process that loads it.
+    host_binding: HostBinding = .import,
+    /// Dynamic host binding only. `.scan` is a testing aid.
+    host_lookup: HostLookup = .auto,
+    /// Defaults to true everywhere except Windows. Threads created by an
+    /// addon must be libc threads to coexist with Node.js.
+    link_libc: ?bool = null,
+    /// Threaded WebAssembly only (shared memory must declare its bounds):
+    /// initial and maximum memory size in bytes, multiples of 64 KiB.
+    wasm_initial_memory: u64 = 32 << 20,
+    wasm_max_memory: u64 = 1 << 30,
+    /// Defaults to stripping debug info in fast and small release modes.
+    strip: ?bool = null,
+};
+
+pub const HostBinding = enum {
+    /// Import the functions by name; the OS loader binds them. On Windows
+    /// this ties the addon to a host executable named `node.exe`.
+    import,
+    /// Look the functions up in the running process when the addon is
+    /// loaded. Works with any host executable name (Electron, renamed or
+    /// embedded Node.js) and needs no import library - the equivalent of
+    /// node-gyp's Windows delay-load hook, on every platform.
+    dynamic,
+};
+
+pub const HostLookup = enum {
+    /// Windows: the executable, then `node.dll` / `libnode.dll`, then every
+    /// loaded module. Elsewhere: the process's global symbol scope.
+    auto,
+    /// Skip the well-known locations and scan the loaded modules right
+    /// away. Only useful to test that fallback on an ordinary Node.js.
+    scan,
+};
+
+pub const Addon = struct {
+    name: []const u8,
+    /// The shared library compile step.
+    lib: *std.Build.Step.Compile,
+    /// The addon's root module, e.g. to add more imports.
+    module: *std.Build.Module,
+    /// The `napi` module the addon imports.
+    napi_module: *std.Build.Module,
+    /// `<name>.node`
+    node_file: std.Build.LazyPath,
+    node_file_name: []const u8,
+    /// Generated declarations, if enabled.
+    dts_file: ?std.Build.LazyPath,
+    dts_file_name: ?[]const u8,
+
+    /// Installs `<name>.node` (and the `.d.ts`) into the root of the install
+    /// prefix (`zig-out/`) as part of the default install step.
+    pub fn install(addon: *const Addon, b: *std.Build) void {
+        addon.installTo(b, b.getInstallStep(), .prefix);
+    }
+
+    /// Installs the outputs into `dir` when `step` runs.
+    pub fn installTo(addon: *const Addon, b: *std.Build, step: *std.Build.Step, dir: std.Build.InstallDir) void {
+        step.dependOn(&b.addInstallFileWithDir(addon.node_file, dir, addon.node_file_name).step);
+        if (addon.dts_file) |dts| {
+            step.dependOn(&b.addInstallFileWithDir(dts, dir, addon.dts_file_name.?).step);
+        }
+    }
+};
+
+/// Builds a Node.js addon from a Zig root file.
+pub fn addAddon(b: *std.Build, options: AddonOptions) *Addon {
+    return addAddonFrom(b, options.napi.builder, options);
+}
+
+/// `addAddon` with the napi-zig package given as a builder instead of a
+/// dependency (the repository's own build has no dependency on itself).
+pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) *Addon {
+    const os = options.target.result.os.tag;
+
+    const dynamic_host = options.host_binding == .dynamic and !options.target.result.cpu.arch.isWasm();
+    const napi_module = createNapiModule(b, napi_builder, .{
+        .typegen = false,
+        .napi_version = options.napi_version,
+        .dynamic_host = dynamic_host,
+        .dynamic_host_scan = options.host_lookup == .scan,
+    });
+    const is_wasm = options.target.result.cpu.arch.isWasm();
+    // WebAssembly with the `atomics` feature is the threaded flavour: it
+    // uses `std.Thread` over wasi-threads, which Zig implements itself -
+    // the bundled wasi-libc only has pthread stubs, so libc must stay out.
+    const wasm_threads = is_wasm and std.Target.wasm.featureSetHas(options.target.result.cpu.features, .atomics);
+    const link_libc = if (wasm_threads)
+        false
+    else if (dynamic_host and os != .windows)
+        true // dlsym, used for dynamic binding, comes from libc
+    else
+        options.link_libc orelse (os != .windows);
+    const strip = options.strip orelse (options.optimize == .fast or options.optimize == .small);
+
+    // `module` is the addon's own root file. It normally is the root of the
+    // compilation too; the threaded wasm build wraps it (see
+    // src/wasm_threads_root.zig).
+    const module = b.createModule(.{
+        .root_source_file = options.root_source_file,
+        .target = options.target,
+        .optimize = options.optimize,
+        .single_threaded = if (is_wasm) !wasm_threads else null,
+        .link_libc = link_libc,
+        .strip = strip,
+        .imports = options.imports,
+    });
+    module.addImport("napi", napi_module);
+    // The raw bindings are importable on their own as well.
+    module.addImport("napi-sys", napi_module.import_table.get("napi-sys").?);
+
+    const root_module = if (wasm_threads) b.createModule(.{
+        .root_source_file = napi_builder.path("src/wasm_threads_root.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .single_threaded = false,
+        .link_libc = false,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "napi", .module = napi_module },
+            .{ .name = "addon", .module = module },
+        },
+    }) else module;
+
+    const lib = if (is_wasm) wasm: {
+        // Experimental: a WebAssembly module for emnapi-style runtimes. The
+        // host supplies `napi_*` as imports and needs `malloc`/`free`.
+        const exe = b.addExecutable(.{ .name = options.name, .root_module = root_module });
+        exe.entry = .disabled;
+        exe.rdynamic = true;
+        exe.wasi_exec_model = .reactor;
+        // Callbacks are called through the function table.
+        exe.export_table = true;
+        if (wasm_threads) {
+            // Every thread is another instance of the module over one
+            // shared memory, which the loader creates and passes in.
+            exe.import_memory = true;
+            exe.shared_memory = true;
+            exe.initial_memory = options.wasm_initial_memory;
+            exe.max_memory = options.wasm_max_memory;
+            root_module.export_symbol_names = &.{ "malloc", "free", "wasi_thread_start" };
+        } else {
+            root_module.export_symbol_names = &.{ "malloc", "free" };
+        }
+        break :wasm exe;
+    } else b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = options.name,
+        .root_module = module,
+    });
+    // `napi_*` symbols live in the host process (node) and are bound when
+    // the addon is loaded: ELF allows them to stay undefined, Mach-O needs
+    // `-undefined dynamic_lookup`, and Windows needs an import library.
+    lib.linker_allow_shlib_undefined = true;
+    if (os == .windows and !dynamic_host) {
+        module.addObjectFile(nodeImportLibrary(b, napi_builder, options.target));
+    }
+
+    const node_file_name = b.fmt("{s}.{s}", .{ options.name, if (is_wasm) "wasm" else "node" });
+    const addon = b.allocator.create(Addon) catch @panic("OOM");
+    addon.* = .{
+        .name = options.name,
+        .lib = lib,
+        .module = module,
+        .napi_module = napi_module,
+        // Node.js picks the loader by extension, so give the library its
+        // `.node` name already inside the cache.
+        .node_file = b.addWriteFiles().addCopyFile(lib.getEmittedBin(), node_file_name),
+        .node_file_name = node_file_name,
+        .dts_file = null,
+        .dts_file_name = options.dts,
+    };
+
+    if (options.dts) |dts_name| {
+        // The same root file, compiled for the host with `napi` in typegen
+        // mode: reflection only, nothing is exported or linked against node.
+        const host = b.graph.host;
+        const typegen_napi = createNapiModule(b, napi_builder, .{ .typegen = true, .napi_version = options.napi_version });
+        const host_addon = b.createModule(.{
+            .root_source_file = options.root_source_file,
+            .imports = options.imports,
+        });
+        host_addon.addImport("napi", typegen_napi);
+        const typegen_exe = b.addExecutable(.{
+            .name = b.fmt("{s}-typegen", .{options.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = napi_builder.path("src/typegen/main.zig"),
+                .target = host,
+                .optimize = .debug,
+                .imports = &.{
+                    .{ .name = "napi", .module = typegen_napi },
+                    .{ .name = "addon", .module = host_addon },
+                },
+            }),
+        });
+        const run = b.addRunArtifact(typegen_exe);
+        addon.dts_file = run.addOutputFileArg(dts_name);
+        run.addFileArg(options.root_source_file);
+    }
+
+    return addon;
+}
+
+pub const NapiModuleOptions = struct {
+    typegen: bool,
+    napi_version: i32,
+    dynamic_host: bool = false,
+    dynamic_host_scan: bool = false,
+};
+
+/// Creates one instance of the `napi` module (and the `napi-sys` module
+/// under it) configured by `options`. Each addon gets its own instance
+/// because the configuration is compiled in.
+pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiModuleOptions) *std.Build.Module {
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "typegen", options.typegen);
+    build_options.addOption(i32, "napi_version", options.napi_version);
+    build_options.addOption(bool, "dynamic_host", options.dynamic_host);
+    build_options.addOption(bool, "dynamic_host_scan", options.dynamic_host_scan);
+
+    const options_module = build_options.createModule();
+
+    const sys = b.createModule(.{ .root_source_file = napi_builder.path("src/sys/sys.zig") });
+    sys.addImport("napi_build_options", options_module);
+
+    const module = b.createModule(.{ .root_source_file = napi_builder.path("src/napi.zig") });
+    module.addImport("napi_build_options", options_module);
+    module.addImport("napi-sys", sys);
+    return module;
+}
+
+/// Generates the import library that binds `napi_*` to `node.exe`, from the
+/// vendored module definition file.
+pub fn nodeImportLibrary(b: *std.Build, napi_builder: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
+    const machine = switch (target.result.cpu.arch) {
+        .x86_64 => "i386:x86-64",
+        .x86 => "i386",
+        .aarch64 => "arm64",
+        .arm, .thumb => "arm",
+        else => @panic("napi-zig: unsupported Windows architecture"),
+    };
+    const dlltool = b.addSystemCommand(&.{ b.graph.zig_exe, "dlltool", "-m", machine, "-D", "node.exe", "-d" });
+    dlltool.addFileArg(napi_builder.path("vendor/node-api-headers/def/node.def"));
+    dlltool.addArg("-l");
+    return dlltool.addOutputFileArg("node.lib");
+}

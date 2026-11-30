@@ -128,6 +128,12 @@ describe('napi-zig', () => {
     assert.equal(wasm.status, 0, wasm.output)
     assert.equal(readFileSync(join(project, 'hello-zig.wasm32-wasi.wasm')).subarray(0, 4).toString('latin1'), '\0asm')
 
+    const threads = napiZig(['build', '--target', 'wasm32-wasi-threads', '--optimize', 'small'], project)
+    assert.equal(threads.status, 0, threads.output)
+    const module = new WebAssembly.Module(readFileSync(join(project, 'hello-zig.wasm32-wasi-threads.wasm')))
+    assert.ok(WebAssembly.Module.exports(module).some((e) => e.name === 'wasi_thread_start'))
+    assert.ok(WebAssembly.Module.imports(module).some((i) => i.module === 'wasi' && i.name === 'thread-spawn'))
+
     const dynamic = napiZig(['build', '--target', 'win32-x64', '--dynamic-host', '--optimize', 'small'], project)
     assert.equal(dynamic.status, 0, dynamic.output)
     const dll = readFileSync(join(project, 'hello-zig.win32-x64.node')).toString('latin1')

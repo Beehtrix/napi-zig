@@ -4,3 +4,6 @@ zig-pkg/
 node_modules/
 *.node
 *.tgz
+
+# The repository pins no versions for its optional dev dependencies.
+/package-lock.json

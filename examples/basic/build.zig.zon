@@ -1,7 +1,7 @@
 .{
-    .name = .basic,
-    .version = "0.1.0",
-    .fingerprint = 0x907975535e8b52b3,
+    .name = .example_basic,
+    .version = "0.0.0",
+    .fingerprint = 0x8e4733f28c25acad,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .napi = .{ .path = "../.." },

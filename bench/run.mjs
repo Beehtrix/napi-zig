@@ -68,6 +68,13 @@ const workloads = [
   { name: 'sumArray(1000 numbers)', note: 'array conversion', run: (m) => m.sumArray(array), expected: 249750 },
   { name: 'sumBuffer(64 B)', note: 'zero-copy binary data', run: (m) => m.sumBuffer(smallBuffer), expected: 7 * 64 },
   { name: 'sumBuffer(64 KiB)', note: 'a tight loop over bytes', run: (m) => m.sumBuffer(buffer), expected: 7 * 64 * 1024 },
+  {
+    name: 'sumBufferScalar(64 KiB)',
+    note: 'the same loop without @Vector (napi-zig only)',
+    only: 'napi-zig',
+    run: (m) => m.sumBufferScalar(buffer),
+    expected: 7 * 64 * 1024,
+  },
   { name: 'fib(25)', note: 'CPU-bound', run: (m) => m.fib(25), expected: 75025 },
   {
     name: 'counter.inc()',
@@ -100,6 +107,7 @@ const results = []
 for (const workload of workloads) {
   const row = { name: workload.name, note: workload.note, ops: {} }
   for (const [label, impl] of Object.entries(implementations)) {
+    if (workload.only && workload.only !== label) continue
     const state = workload.setup?.(impl)
     const actual = workload.run(impl, state)
     if (actual !== workload.expected) throw new Error(`${label} ${workload.name}: got ${actual}, expected ${workload.expected}`)
@@ -117,6 +125,6 @@ if (paths.json) {
   console.log(`| Workload | ${labels.join(' | ')} |`)
   console.log(`| --- | ${labels.map(() => '---:').join(' | ')} |`)
   for (const row of results) {
-    console.log(`| \`${row.name}\` - ${row.note} | ${labels.map((l) => format(row.ops[l])).join(' | ')} |`)
+    console.log(`| \`${row.name}\` - ${row.note} | ${labels.map((l) => (l in row.ops ? format(row.ops[l]) : '-')).join(' | ')} |`)
   }
 }

@@ -1,0 +1,12 @@
+{
+  "name": "napi-zig-example-buffer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Buffers, typed arrays and zero-copy results",
+  "main": "zig-out/buffer.node",
+  "types": "zig-out/index.d.ts",
+  "scripts": {
+    "build": "zig build",
+    "test": "node --test"
+  }
+}

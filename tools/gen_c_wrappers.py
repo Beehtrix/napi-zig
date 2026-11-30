@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regenerates the call wrappers in src/c.zig from its signature table.
+"""Regenerates the call wrappers in src/sys/sys.zig from its signature table.
 
-src/c.zig declares every Node-API function once, by hand, as a function type
+src/sys/sys.zig declares every Node-API function once, by hand, as a function type
 inside `pub const sig = struct { ... }`. Each needs a matching `pub inline fn`
 that forwards to the host (a link-time import, or a runtime-resolved pointer
 when the addon is built with dynamic host binding). Zig cannot generate
@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 
-PATH = Path(__file__).resolve().parent.parent / "src" / "c.zig"
+PATH = Path(__file__).resolve().parent.parent / "src" / "sys" / "sys.zig"
 BEGIN = "// BEGIN GENERATED WRAPPERS (tools/gen_c_wrappers.py)\n"
 END = "// END GENERATED WRAPPERS\n"
 SIG = re.compile(r"^    pub const (\w+) = fn \((.*)\) callconv\(\.c\) (.+);$")
@@ -59,7 +59,7 @@ def main() -> int:
     updated = head + BEGIN + generate(head) + END + tail
     if "--check" in sys.argv:
         if updated != source:
-            print("src/c.zig: generated wrappers are out of date; run tools/gen_c_wrappers.py", file=sys.stderr)
+            print("src/sys/sys.zig: generated wrappers are out of date; run tools/gen_c_wrappers.py", file=sys.stderr)
             return 1
         return 0
     PATH.write_text(updated)

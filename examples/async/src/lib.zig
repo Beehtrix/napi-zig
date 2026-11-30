@@ -1,0 +1,143 @@
+//! Work off the JS thread: `Async(T)` with cancellation, promises settled
+//! from Zig, thread-safe functions and env cleanup hooks.
+
+const std = @import("std");
+const napi = @import("napi");
+
+// --- async ---------------------------------------------------------------------
+
+fn fibWork(n: u32) u64 {
+    return if (n < 2) n else fibWork(n - 1) + fibWork(n - 2);
+}
+
+/// Computes a Fibonacci number on a worker thread.
+pub fn fibAsync(n: u32) napi.Async(u64) {
+    return .spawn(fibWork, .{n});
+}
+
+fn shoutWork(alloc: std.mem.Allocator, text: []const u8, times: u32) ![]const u8 {
+    if (times == 0) return error.NothingToShout;
+    const upper = try std.ascii.allocUpperString(alloc, text);
+    var out: std.ArrayList(u8) = .empty;
+    for (0..times) |_| try out.appendSlice(alloc, upper);
+    return out.items;
+}
+
+/// Arguments (here a string) stay valid until the promise settles.
+pub fn shoutAsync(text: []const u8, times: u32) napi.Async([]const u8) {
+    return .spawn(shoutWork, .{ text, times });
+}
+
+/// The result type of `statsAsync`.
+pub const Range = struct { min: f64, max: f64 };
+
+fn statsWork(values: []const f64) Range {
+    var min = std.math.inf(f64);
+    var max = -std.math.inf(f64);
+    for (values) |v| {
+        min = @min(min, v);
+        max = @max(max, v);
+    }
+    return .{ .min = min, .max = max };
+}
+
+pub fn statsAsync(values: []const f64) !napi.Async(Range) {
+    if (values.len == 0) return error.EmptyInput;
+    return .spawn(statsWork, .{values});
+}
+
+fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
+    var i: u64 = 0;
+    while (i < iterations) : (i += 1) {
+        if (i % 1024 == 0 and token.isCancelled()) return error.Cancelled;
+        std.atomic.spinLoopHint();
+    }
+    return i;
+}
+
+/// A long computation that can be cancelled with an `AbortSignal`.
+pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
+    return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
+}
+
+// --- promises ------------------------------------------------------------------
+
+/// A promise settled by hand.
+pub fn resolvedWith(env: napi.Env, value: i32) !napi.Promise(i32) {
+    const deferred = try napi.Deferred(i32).init(env);
+    try deferred.resolve(env, value);
+    return deferred.promise();
+}
+
+const Doubler = struct {
+    deferred: napi.Deferred(i32),
+
+    fn onResolved(self: *Doubler, env: napi.Env, value: i32) !void {
+        defer napi.allocator.destroy(self);
+        try self.deferred.resolve(env, value * 2);
+    }
+
+    fn onRejected(self: *Doubler, env: napi.Env, reason: napi.Value) !void {
+        defer napi.allocator.destroy(self);
+        try self.deferred.rejectValue(env, reason);
+    }
+};
+
+/// Awaits a JS promise (or thenable, or plain value) from Zig and returns a
+/// new promise for twice its value.
+pub fn doubleLater(env: napi.Env, input: napi.Promise(i32)) !napi.Promise(i32) {
+    const state = try napi.allocator.create(Doubler);
+    errdefer napi.allocator.destroy(state);
+    state.* = .{ .deferred = try .init(env) };
+    try input.then(state, Doubler.onResolved, Doubler.onRejected);
+    return state.deferred.promise();
+}
+
+// --- thread-safe functions -----------------------------------------------------
+
+const Progress = napi.ThreadsafeFunction(fn (u32, []const u8) void);
+
+fn countdownThread(from: u32, progress: Progress) void {
+    defer progress.release();
+    var buf: [32]u8 = undefined;
+    var i = from;
+    while (i > 0) : (i -= 1) {
+        const label = std.fmt.bufPrint(&buf, "tick {d}", .{i}) catch unreachable;
+        progress.callBlocking(.{ i, label }) catch return;
+    }
+    progress.callBlocking(.{ 0, "done" }) catch return;
+}
+
+/// Calls `progress` from a background thread, `from` + 1 times.
+pub fn countdown(from: u32, progress: Progress) !void {
+    errdefer progress.release();
+    // spawn + detach, in a form that also works on threaded WebAssembly.
+    try napi.spawnDetached(countdownThread, .{ from, progress });
+}
+
+/// Like `countdown`, with the callback first.
+pub fn countdownFrom(progress: Progress, from: u32) !void {
+    return countdown(from, progress);
+}
+
+// --- env cleanup hooks ---------------------------------------------------------
+
+var teardowns = std.atomic.Value(u32).init(0);
+
+fn onTeardown(counter: *std.atomic.Value(u32)) void {
+    _ = counter.fetchAdd(1, .monotonic);
+}
+
+/// Registers a hook that runs when the calling env (e.g. a worker thread)
+/// shuts down.
+pub fn trackTeardown(env: napi.Env) !void {
+    try env.addCleanupHook(&teardowns, onTeardown);
+}
+
+pub fn teardownCount() u32 {
+    return teardowns.load(.monotonic);
+}
+
+comptime {
+    napi.module(@This());
+}

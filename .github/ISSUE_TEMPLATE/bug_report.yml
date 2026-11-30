@@ -1,0 +1,67 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For security problems please use the private channel in SECURITY.md instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what you got (error text, stack trace, wrong value).
+    validations:
+      required: true
+  - type: textarea
+    id: zig
+    attributes:
+      label: Minimal addon (src/lib.zig)
+      render: zig
+    validations:
+      required: true
+  - type: textarea
+    id: js
+    attributes:
+      label: JavaScript that calls it
+      render: js
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: napi-zig, Zig (`zig version`), Node.js (`node -v`)
+      placeholder: napi-zig 1.1.0, zig 0.17.1, node v22.11.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Linux x64 (glibc)
+        - Linux arm64 (glibc)
+        - Linux (musl)
+        - macOS arm64
+        - macOS x64
+        - Windows x64
+        - Windows arm64
+        - Electron
+        - WebAssembly
+        - Other / cross-compiling (describe above)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - conversion / types
+        - classes
+        - async / threads
+        - TypeScript declarations
+        - build (addAddon, cross-compilation)
+        - dynamic host binding
+        - CLI
+        - documentation
+        - not sure
