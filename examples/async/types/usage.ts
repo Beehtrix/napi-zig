@@ -82,3 +82,12 @@ const outbox = new addon.Outbox(1)
 export const outboxSink: WritableStream<string> = outbox.sink()
 export const taken: string | null = outbox.take()
 export const outboxCounters: number = addon.outboxStats().waitingWrites + addon.outboxStats().waitingCloses + addon.outboxStats().aborts
+// A JS ReadableStream read from Zig (napi.ReadableStreamReader, 1.9).
+export const byteCount: Promise<{ total?: number; chunks?: number }> = addon.countBytes(new ReadableStream<Uint8Array>())
+export const joined: Promise<string> = addon.joinStrings(new ReadableStream<string>())
+export const firstOnes: Promise<number> = addon.readFirst(new ReadableStream<Uint8Array>(), 2, 'enough')
+// @ts-expect-error a ReadableStream of strings is not one of bytes
+addon.countBytes(new ReadableStream<string>())
+const streamCounter = new addon.StreamCounter(new ReadableStream<Uint8Array>())
+export const closing: Promise<void> = streamCounter.close()
+export const streamEnded: boolean = streamCounter.ended()

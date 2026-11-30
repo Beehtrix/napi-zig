@@ -226,6 +226,9 @@ pub const Bytes = struct {
     data: []const u8,
 
     pub const napi_ts = .{ .literal = "Uint8Array" };
+    /// Holds no JS handle: can be deep-copied across threads (e.g. as a
+    /// chunk read by a `napi.ReadableStreamReader`).
+    pub const napi_plain_data = true;
 
     pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Bytes {
         // (Decoding a string copies it into the arena already.)

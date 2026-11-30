@@ -546,6 +546,7 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         if (@hasField(D, "type")) return tsTypeIn(Root, d.type, subst);
         if (@hasField(D, "record")) return "Record<string, " ++ tsTypeIn(Root, d.record, subst) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsTypeIn(Root, d.map[0], subst) ++ ", " ++ tsTypeIn(Root, d.map[1], subst) ++ ">";
+        if (@hasField(D, "readable_stream")) return "ReadableStream<" ++ tsTypeIn(Root, d.readable_stream, subst) ++ ">";
         if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsTypeIn(Root, d.writable_stream, subst) ++ ">";
         if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsTypeIn(Root, d.duplex[1], subst) ++ ">; writable: WritableStream<" ++ tsTypeIn(Root, d.duplex[0], subst) ++ "> }";
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsTypeIn(Root, d.async_iterator, subst) ++ ">";
