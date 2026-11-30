@@ -21,6 +21,8 @@ pub const napi_allocator: std.mem.Allocator = if (@hasDecl(addon, "napi_allocato
 else
     wasm_heap.allocator;
 
+pub const napi_wasm_pool_size: usize = if (@hasDecl(addon, "napi_wasm_pool_size")) addon.napi_wasm_pool_size else 4;
+
 pub const std_options: std.Options = if (@hasDecl(addon, "std_options")) addon.std_options else .{};
 
 pub const panic = if (@hasDecl(addon, "panic")) addon.panic else std.debug.FullPanic(std.debug.defaultPanic);

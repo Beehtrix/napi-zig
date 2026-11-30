@@ -15,3 +15,14 @@ addon.countdown(3, (remaining: number, label: string) => void [remaining, label]
 addon.spin(10, 'now')
 // @ts-expect-error the callback receives (number, string)
 addon.countdown(3, (remaining: string) => remaining)
+
+// AsyncIterator
+export const squares: AsyncIterableIterator<number> = addon.squares(3)
+export const chunks: AsyncIterableIterator<string> = addon.upperChunks('abc', 1)
+export async function consume(): Promise<number[]> {
+  const out: number[] = []
+  for await (const n of addon.squares(3, 10)) out.push(n)
+  return out
+}
+// @ts-expect-error items are numbers
+export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)

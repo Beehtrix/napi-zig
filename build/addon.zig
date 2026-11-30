@@ -16,11 +16,10 @@ pub const AddonOptions = struct {
     optimize: std.builtin.Optimize,
     /// The napi-zig package: `b.dependency("napi", .{})`.
     napi: *std.Build.Dependency,
-    /// Extra modules importable from the addon. For `.d.ts` generation they
-    /// are also compiled for the host, so they must not pin a target.
+    /// Extra modules importable from the addon.
     imports: []const std.Build.Module.Import = &.{},
     /// File name of the generated TypeScript declarations; null disables
-    /// generation (required if the addon cannot be compiled for the host).
+    /// generation. The declarations describe the addon as built for `target`.
     dts: ?[]const u8 = "index.d.ts",
     /// Node-API version the addon declares to Node.js.
     napi_version: i32 = default_napi_version,
@@ -198,29 +197,51 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
     };
 
     if (options.dts) |dts_name| {
-        // The same root file, compiled for the host with `napi` in typegen
-        // mode: reflection only, nothing is exported or linked against node.
-        const host = b.graph.host;
+        // The type model is computed for the *target* - signatures can
+        // depend on it, and the root file need not compile for the host -
+        // by compiling an object file that only contains the model (see
+        // src/typegen/embed.zig). Nothing is linked or run for the target.
         const typegen_napi = createNapiModule(b, napi_builder, .{ .typegen = true, .napi_version = options.napi_version });
-        const host_addon = b.createModule(.{
+        const model_addon = b.createModule(.{
             .root_source_file = options.root_source_file,
             .imports = options.imports,
         });
-        host_addon.addImport("napi", typegen_napi);
-        const typegen_exe = b.addExecutable(.{
-            .name = b.fmt("{s}-typegen", .{options.name}),
+        model_addon.addImport("napi", typegen_napi);
+        model_addon.addImport("napi-sys", typegen_napi.import_table.get("napi-sys").?);
+        const model = b.addObject(.{
+            .name = b.fmt("{s}-types", .{options.name}),
+            // Zig 0.17.1's own x86_64 backend emits part of a large constant
+            // as undefined bytes in object files; LLVM's output is intact.
+            .use_llvm = true,
             .root_module = b.createModule(.{
-                .root_source_file = napi_builder.path("src/typegen/main.zig"),
-                .target = host,
+                .root_source_file = napi_builder.path("src/typegen/embed.zig"),
+                .target = options.target,
                 .optimize = .debug,
+                // (Threaded wasm has no std page allocator, which even an
+                // object with only data in it would reference for panics.)
+                .single_threaded = if (is_wasm) true else null,
+                .link_libc = link_libc,
                 .imports = &.{
                     .{ .name = "napi", .module = typegen_napi },
-                    .{ .name = "addon", .module = host_addon },
+                    .{ .name = "addon", .module = model_addon },
                 },
             }),
         });
-        const run = b.addRunArtifact(typegen_exe);
+
+        // A host tool reads the model out of the object file and prints the
+        // declarations, with parameter names and doc comments from the source.
+        const writer = b.addExecutable(.{
+            .name = "napi-typegen",
+            .root_module = b.createModule(.{
+                .root_source_file = napi_builder.path("src/typegen/main.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+                .imports = &.{.{ .name = "napi", .module = typegen_napi }},
+            }),
+        });
+        const run = b.addRunArtifact(writer);
         addon.dts_file = run.addOutputFileArg(dts_name);
+        run.addFileArg(model.getEmittedBin());
         run.addFileArg(options.root_source_file);
     }
 

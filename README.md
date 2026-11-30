@@ -85,7 +85,7 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 | **Lỗi là giá trị** | `E!T` -> ném JS `Error` với `code` là tên lỗi Zig. `env.throw(.type_error, "...", .{})` cho thông báo tuỳ biến. |
 | **Không cần C toolchain** | ABI của Node-API được khai báo trực tiếp bằng Zig (`src/sys/sys.zig`, dùng riêng được qua module `napi-sys`), không `@cImport`, không header lúc build. |
 | **Cross-compile sẵn có** | `zig build -Dtarget=aarch64-macos` trên Linux là đủ; Windows import library được tạo bằng `zig dlltool`. |
-| **`.d.ts` từ cùng một nguồn** | Bộ sinh kiểu chạy lại đúng phần reflection đó trên máy host, nên JS và TS không thể lệch nhau. |
+| **`.d.ts` từ cùng một nguồn** | Bộ sinh kiểu chạy lại đúng phần reflection đó **cho chính target đang build** (kể cả khi cross-compile, kể cả code chỉ dành cho một hệ điều hành), nên JS và TS không thể lệch nhau. |
 
 ## Bắt đầu
 
@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.1
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.1
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
 ```
 
 `build.zig`:
@@ -161,6 +161,10 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>`, `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
+| `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool) |
+| `napi.Symbol` | `symbol` (tạo, `Symbol.for`, well-known symbol làm khoá thuộc tính) |
+| `napi.WeakRef` | `object` — tham chiếu yếu, `deref()` trả về `?Value` |
+| `napi.ExternalString(u8 \| u16)` | `string` Latin-1 / UTF-16 dùng chung bộ nhớ với engine (Node-API 10, tự copy nếu không có) |
 | `napi.AbortSignal` | `AbortSignal` |
 | `*T`, `napi.Reference(T)` (T là class) | instance của class (trả về `*T` = chính object JS đang bọc nó) |
 | `napi.Function(fn (A) R)` | `(arg0: A) => R` |
@@ -219,7 +223,7 @@ Phía JS là `class Dog extends Animal` thật: `dog instanceof Animal`, gọi �
 method/field của `Animal`, override được, class JS kế thừa tiếp được, và hàm
 nhận `*Animal` chấp nhận cả `Dog`.
 
-### Iterator
+### Iterator và AsyncIterator
 
 ```zig
 const Fib = struct {
@@ -234,6 +238,19 @@ pub fn fibonacci(count: u32) napi.Iterator(Fib) {
 
 ```js
 for (const n of addon.fibonacci(10)) { ... }   // lười, từng phần tử một
+```
+
+`napi.AsyncIterator(Iter)` giống hệt nhưng mỗi lần `next` chạy trên thread
+pool, phía JS dùng `for await` — hợp với đọc file, giải nén, parse theo từng
+phần. Nó cũng là nguồn cho stream: `stream.Readable.from(it)` hoặc
+`ReadableStream.from(it)`.
+
+```zig
+pub fn lines(path: []const u8) !napi.AsyncIterator(LineReader) { ... }
+```
+
+```js
+for await (const line of addon.lines('big.log')) { ... }   // không chặn event loop
 ```
 
 ### Async và thread
@@ -334,14 +351,15 @@ trước, gói chính sau cùng.
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
 | `wasm32-wasi` | thử nghiệm, chạy qua emnapi — xem [examples/wasm](examples/wasm/README.md) |
-| `wasm32-wasi-threads` | thử nghiệm, có thread: `Async` và `ThreadsafeFunction` chạy trên wasm — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
+| `wasm32-wasi-threads` | thử nghiệm, có thread: `Async` (thread pool), `ThreadsafeFunction`, chạy được trên Node.js và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
 **Electron / host đổi tên trên Windows:** build với `--dynamic-host`
 (`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm các hàm Node-API
 trong process đang chạy lúc load thay vì import từ `node.exe` — tương đương
 delay-load hook của node-gyp nhưng không cần import library. Thứ tự tìm trên
 Windows: file thực thi → `node.dll`/`libnode.dll` → mọi module đã nạp; hàm nào
-host không có sẽ báo lỗi rõ tên thay vì crash. Xem [examples/electron](examples/electron/README.md).
+host không có sẽ báo lỗi rõ tên thay vì crash. CI nạp addon trong Electron thật
+(main, renderer, utility process) trên Linux, macOS và Windows. Xem [examples/electron](examples/electron/README.md).
 
 ## Hiệu năng
 
@@ -400,6 +418,8 @@ zig build test-unit       # chỉ phần Zig
 zig build test-node       # các ví dụ, import binding
 zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
 zig build test-wasm       # wasm và wasm-threads qua emnapi
+zig build test-browser    # hai bản wasm trên Chromium headless (cần playwright)
+zig build test-electron   # ví dụ electron trong Electron thật (cần gói electron; Linux: xvfb-run)
 zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)
 python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/sys/sys.zig
@@ -417,25 +437,32 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 ## Giới hạn hiện tại
 
 - Cần Zig 0.17 (API `@typeInfo` và build system khác các bản cũ).
-- CI chạy toàn bộ test trên Linux, macOS và Windows; riêng Electron thật chưa
-  nằm trong CI (ví dụ `examples/electron` mô phỏng bằng bản sao đổi tên của node).
 - `i64`/`u64` ngoài khoảng safe integer sẽ ném `RangeError` khi trả về — dùng `napi.BigInt` hoặc `i128`.
 - Method của class cha không "mượn" được cho instance class con qua
   `Base.prototype.method.call(derived)` (V8 gắn mỗi native method với class định
   nghĩa nó); gọi trực tiếp trên instance thì bình thường.
 - `Buffer`/`TypedArray` thường khi trả về được copy; dùng `OwnedBuffer` để zero-copy.
-- WebAssembly đa luồng: mỗi task `Async` là một thread riêng (chưa có thread
-  pool), không được `detach()` thread — dùng `napi.spawnDetached`.
-- Sinh `.d.ts` biên dịch file gốc cho máy host, nên code phụ thuộc target phải nằm sau `comptime` check.
+- `ExternalString` chỉ thật sự zero-copy khi host có Node-API 10 (Node.js >= 22.14)
+  và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
+- WebAssembly đa luồng: không được `detach()` thread — dùng `napi.spawnDetached`;
+  trên trình duyệt addon phải chạy trong Web Worker của trang cross-origin isolated.
+- Electron: renderer chỉ `require` được addon khi `nodeIntegration: true`,
+  `contextIsolation: false`, `sandbox: false`; nên nạp addon ở main/utility process.
 - Zig 0.17.1 không auto-vectorize vòng lặp vô hướng; vòng lặp nóng trên buffer
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
 
-- Chạy Electron thật trong CI.
-- Thread pool cho `Async` trên WebAssembly; kiểm thử trên trình duyệt.
-- Async iterator / stream, `Symbol`, `WeakRef`, external string.
-- Hỗ trợ module phụ thuộc target trong bước sinh `.d.ts`.
+Đã xong trong 1.2: Electron thật trong CI, thread pool cho `Async` trên
+WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
+`ExternalString`, sinh `.d.ts` theo đúng target.
+
+Tiếp theo:
+
+- Luồng hai chiều (`Writable`/duplex), backpressure cho `AsyncIterator`.
+- Test wasm trên Firefox/WebKit; bản build wasm dùng thread pool cho cả `ThreadsafeFunction`.
+- `napi.Value` có kiểu TypeScript tuỳ biến; generic class; getter/setter tĩnh.
+- Kiểm thử trên Bun và Deno (cả hai đều cài đặt Node-API).
 
 ---
 
@@ -456,7 +483,9 @@ reflects over the root file's `pub` declarations at comptime:
 - **`napi.Async(T)`** runs work on the libuv pool and returns a `Promise<T>`
   (cancellable with an `AbortSignal`); **`napi.ThreadsafeFunction`** calls JS
   from any thread; **`napi.Promise` / `napi.Deferred`** work with JS promises
-  from Zig; **`napi.Iterator`** turns a Zig iterator into a JS iterable,
+  from Zig; **`napi.Iterator`** / **`napi.AsyncIterator`** turn a Zig
+  iterator into a JS (async) iterable; `napi.Symbol`, `napi.WeakRef` and
+  zero-copy `napi.ExternalString` cover the rest of the value model,
 - classes support computed properties (`napi_accessors`), inheritance by
   composition (`napi_extends`) and strong references (`napi.Reference`).
 
@@ -464,14 +493,18 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.1
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.2.0
 npm install && npm run build && npm test
 ```
 
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
-generated from the same reflection, and cross-compiles to Linux (glibc/musl),
+generated from the same reflection - evaluated for the target being built, so
+platform-specific addons get correct types from any host - and cross-compiles
+to Linux (glibc/musl),
 macOS (including universal binaries) and Windows from any host, with an
-experimental WebAssembly target. `@hunghg255/napi-zig-cli` scaffolds projects, builds
+experimental WebAssembly target (single-threaded, or threaded with a pool for
+`Async`; both tested in Node.js and Chromium). Addons built with dynamic host
+binding are tested inside a real Electron. `@hunghg255/napi-zig-cli` scaffolds projects, builds
 every target, lays out per-platform npm packages and publishes them
 (`napi-zig publish --dry-run` to rehearse). Call overhead is within about
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).

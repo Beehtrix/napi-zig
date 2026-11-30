@@ -1,0 +1,65 @@
+// The application worker: loads the threaded WebAssembly example and
+// exercises Async and ThreadsafeFunction, then posts a report to the page.
+/* global emnapi, emnapiCore */
+importScripts('/node_modules/@emnapi/runtime/dist/emnapi.js', '/node_modules/@emnapi/core/dist/emnapi-core.js')
+
+// The module imports nothing from WASI itself; emnapi only needs the object
+// to hang wasi-threads on.
+const wasi = {
+  wasiImport: {},
+  initialize(instance) {
+    if (typeof instance.exports._initialize === 'function') instance.exports._initialize()
+  },
+}
+
+async function main() {
+  const bytes = await (await fetch('/addon/wasm-threads.wasm')).arrayBuffer()
+  const memory = new WebAssembly.Memory({ initial: (32 << 20) / 65536, maximum: (1 << 30) / 65536, shared: true })
+  const { napiModule } = await emnapiCore.instantiateNapiModule(bytes, {
+    context: emnapi.getDefaultContext(),
+    wasi,
+    // Workers cannot start while their creator is busy, so keep a few ready:
+    // two for the Async pool of the example, the rest for its own threads.
+    reuseWorker: { size: 4, strict: true },
+    onCreateWorker: () => new Worker('/tests/browser/threads-worker.js'),
+    overwriteImports(imports) {
+      imports.env.memory = memory
+    },
+  })
+  const addon = napiModule.exports
+
+  const report = { ok: true, isolated: self.crossOriginIsolated }
+  report.sum = addon.sum(2, 3)
+  report.fib = await addon.fibAsync(25)
+  report.shout = await addon.shoutAsync('wasm ', 2)
+  report.rejected = await addon.shoutAsync('x', 0).then(
+    () => null,
+    (err) => err.message,
+  )
+  report.concurrent = await Promise.all([5, 10, 15, 20].map((n) => addon.fibAsync(n)))
+
+  const controller = new AbortController()
+  const spinning = addon.spin(2 ** 40, controller.signal)
+  setTimeout(() => controller.abort(), 20)
+  report.aborted = await spinning.then(
+    () => null,
+    (err) => err.name,
+  )
+
+  report.pooled = await Promise.all(Array.from({ length: 8 }, () => addon.trackedSpin(100000)))
+  report.peak = addon.peakConcurrency()
+
+  report.countdown = await new Promise((resolve) => {
+    const calls = []
+    addon.countdown(2, (remaining, label) => {
+      calls.push([remaining, label])
+      if (remaining === 0) resolve(calls)
+    })
+  })
+  return report
+}
+
+main().then(
+  (report) => postMessage(report),
+  (err) => postMessage({ ok: false, error: String((err && err.stack) || err) }),
+)

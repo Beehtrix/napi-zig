@@ -54,6 +54,17 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const dir = if (lookup == .auto) "examples-dynamic/electron" else "examples-dynamic/electron-scan";
         electron.installTo(b, dynamic_step, .{ .custom = dir });
         node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+        if (lookup == .auto) {
+            // Inside a real Electron (main, renderer and utility process).
+            // Not part of `test`: it needs the `electron` package and, on
+            // Linux, a display.
+            const run = b.addSystemCommand(&.{"node"});
+            run.addFileArg(b.path("tests/electron.mjs"));
+            run.addFileArg(electron.node_file);
+            run.has_side_effects = true;
+            const electron_step = b.step("test-electron", "Load the Electron example in a real Electron (npm install --no-save electron)");
+            electron_step.dependOn(&run.step);
+        }
     }
 
     const wasm_test_step = addWasm(b);
@@ -118,6 +129,33 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         bad.lib.expect_errors = .{ .contains = case.expected };
         unit_step.dependOn(&bad.lib.step);
     }
+    // Declarations are generated for the addon's target, not for the build
+    // machine: a Windows-only root whose signatures differ between 32 and
+    // 64 bits must yield the right `.d.ts` for each, from any host.
+    const TargetCase = struct { arch: std.Target.Cpu.Arch, expected: []const []const u8 };
+    const target_cases = [_]TargetCase{
+        .{ .arch = .x86, .expected = &.{
+            "export type Architecture = 'x86'",
+            "export declare function currentProcess(): number",
+            "export declare function closeHandle(handle: number): boolean",
+        } },
+        .{ .arch = .x86_64, .expected = &.{
+            "export type Architecture = 'x64'",
+            "export declare function currentProcess(): bigint",
+            "export declare function closeHandle(handle: bigint): boolean",
+        } },
+    };
+    for (target_cases) |case| {
+        const windows_only = addAddonFrom(b, b, .{
+            .name = b.fmt("typegen-target-{s}", .{@tagName(case.arch)}),
+            .root_source_file = b.path("tests/typegen_target/lib.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = case.arch, .os_tag = .windows, .abi = .gnu }),
+            .optimize = optimize,
+            .napi = undefined,
+        });
+        const check = b.addCheckFile(windows_only.dts_file.?, .{ .expected_matches = case.expected });
+        unit_step.dependOn(&check.step);
+    }
     return unit_step;
 }
 
@@ -151,6 +189,16 @@ fn addWasm(b: *std.Build) *std.Build.Step {
     const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm-threads/test", threads).step);
+
+    // Both modules in headless Chromium (Playwright). Not part of `test`:
+    // it needs the `playwright` package and a browser download.
+    const browser_run = b.addSystemCommand(&.{"node"});
+    browser_run.addFileArg(b.path("tests/browser/run.mjs"));
+    browser_run.addFileArg(wasm.node_file);
+    browser_run.addFileArg(threads.node_file);
+    browser_run.has_side_effects = true;
+    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium (needs playwright)");
+    browser_step.dependOn(&browser_run.step);
     return wasm_test_step;
 }
 

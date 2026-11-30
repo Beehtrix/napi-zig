@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>napi-zig: wasm32-wasi in the browser</title>
+<script src="/node_modules/@emnapi/runtime/dist/emnapi.js"></script>
+<script src="/node_modules/@emnapi/core/dist/emnapi-core.js"></script>
+<script>
+  // Loads the single-threaded WebAssembly example on the page's main thread
+  // and leaves what it observed in `window.__result` for the test to read.
+  ;(async () => {
+    try {
+      const bytes = await (await fetch('/addon/wasm.wasm')).arrayBuffer()
+      const { napiModule } = await emnapiCore.instantiateNapiModule(bytes, {
+        context: emnapi.getDefaultContext(),
+        // No WASI in the browser: the module needs none of its imports, only
+        // its initializer run once.
+        beforeInit({ instance }) {
+          if (typeof instance.exports._initialize === 'function') instance.exports._initialize()
+        },
+      })
+      const addon = napiModule.exports
+      const counter = new addon.Counter(41)
+      let thrown = null
+      try {
+        addon.greet('')
+      } catch (err) {
+        thrown = { name: err.name, code: err.code }
+      }
+      window.__result = {
+        ok: true,
+        exports: Object.keys(addon).sort(),
+        sum: addon.sum(2, 3),
+        greet: addon.greet('browser'),
+        midpoint: addon.midpoint({ x: 0, y: 0 }, { x: 2, y: 4 }),
+        mapped: addon.mapInts([1, 2, 3], (v) => v * 2),
+        // (`napi.Buffer` results need Node's Buffer; browsers use typed arrays.)
+        counter: [counter.inc(), counter.value, counter instanceof addon.Counter],
+        thrown,
+      }
+    } catch (err) {
+      window.__result = { ok: false, error: String((err && err.stack) || err) }
+    }
+  })()
+</script>

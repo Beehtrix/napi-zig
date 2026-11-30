@@ -13,7 +13,36 @@ pub fn greet(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "Hello, {s}!", .{name});
 }
 
-// --- Async: one thread per task ------------------------------------------------
+// --- Async: a bounded thread pool ----------------------------------------------
+
+/// `Async` tasks run on at most this many threads; the rest wait in a queue.
+/// (The default is 4.)
+pub const napi_wasm_pool_size: usize = 2;
+
+var running = std.atomic.Value(u32).init(0);
+var peak = std.atomic.Value(u32).init(0);
+
+fn trackedWork(token: napi.CancelToken, iterations: u64) !u64 {
+    const now = running.fetchAdd(1, .acq_rel) + 1;
+    _ = peak.fetchMax(now, .acq_rel);
+    defer _ = running.fetchSub(1, .acq_rel);
+    return spinWork(token, iterations);
+}
+
+/// Like `spin`, but records how many of these ran at the same time.
+pub fn trackedSpin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
+    return napi.Async(u64).spawn(trackedWork, .{iterations}).cancelOn(signal);
+}
+
+/// How many `trackedSpin` tasks are running right now.
+pub fn runningCount() u32 {
+    return running.load(.acquire);
+}
+
+/// The highest number of `trackedSpin` tasks that were running at once.
+pub fn peakConcurrency() u32 {
+    return peak.load(.acquire);
+}
 
 fn fibWork(n: u32) u64 {
     return if (n < 2) n else fibWork(n - 1) + fibWork(n - 2);

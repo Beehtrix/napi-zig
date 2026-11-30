@@ -51,6 +51,8 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs` |
 | `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi |
+| `zig build test-browser` | both wasm examples in headless Chromium; needs `npm install --no-save playwright && npx playwright install chromium` |
+| `zig build test-electron` | `examples/electron` inside a real Electron; needs `npm install --no-save electron`, and a display on Linux (`xvfb-run -a zig build test-electron`) |
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
 | `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |
 | `zig build example example-dynamic -Dtarget=<triple> -Doptimize=small` | cross-compilation; CI does this for ten targets |

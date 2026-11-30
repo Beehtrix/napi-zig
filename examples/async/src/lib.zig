@@ -138,6 +138,68 @@ pub fn teardownCount() u32 {
     return teardowns.load(.monotonic);
 }
 
+// --- async iterators -----------------------------------------------------------
+
+var live_async_iterators = std.atomic.Value(i32).init(0);
+
+const Squares = struct {
+    next_value: u32 = 0,
+    limit: u32,
+    work_per_item: u64,
+
+    /// Runs on the thread pool, one call per `await`.
+    pub fn next(self: *Squares) ?u32 {
+        if (self.next_value == self.limit) return null;
+        var i: u64 = 0;
+        while (i < self.work_per_item) : (i += 1) std.atomic.spinLoopHint(); // stands in for real work
+        defer self.next_value += 1;
+        return self.next_value * self.next_value;
+    }
+
+    pub fn deinit(_: *Squares) void {
+        _ = live_async_iterators.fetchSub(1, .monotonic);
+    }
+};
+
+/// `for await (const n of squares(5))` - each value is produced off the JS thread.
+pub fn squares(limit: u32, work_per_item: ?u32) napi.AsyncIterator(Squares) {
+    _ = live_async_iterators.fetchAdd(1, .monotonic);
+    return .{ .state = .{ .limit = limit, .work_per_item = work_per_item orelse 0 } };
+}
+
+const Chunks = struct {
+    text: []u8,
+    offset: usize = 0,
+    size: usize,
+
+    pub fn next(self: *Chunks, alloc: std.mem.Allocator) !?[]const u8 {
+        if (self.offset >= self.text.len) return null;
+        const end = @min(self.offset + self.size, self.text.len);
+        const chunk = self.text[self.offset..end];
+        self.offset = end;
+        if (std.mem.indexOfScalar(u8, chunk, '!') != null) return error.BadChunk;
+        return try std.ascii.allocUpperString(alloc, chunk);
+    }
+
+    pub fn deinit(self: *Chunks) void {
+        napi.allocator.free(self.text);
+        _ = live_async_iterators.fetchSub(1, .monotonic);
+    }
+};
+
+/// Yields `text` upper-cased in pieces of `size` bytes; a piece containing
+/// `!` fails. Feed it to `stream.Readable.from` for a stream.
+pub fn upperChunks(text: []const u8, size: u32) !napi.AsyncIterator(Chunks) {
+    if (size == 0) return error.EmptyChunk;
+    const copy = try napi.allocator.dupe(u8, text);
+    _ = live_async_iterators.fetchAdd(1, .monotonic);
+    return .{ .state = .{ .text = copy, .size = size } };
+}
+
+pub fn liveAsyncIterators() i32 {
+    return live_async_iterators.load(.monotonic);
+}
+
 comptime {
     napi.module(@This());
 }

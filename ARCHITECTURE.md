@@ -56,11 +56,14 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/bigint.zig`, `types/date.zig`, `types/collections.zig` | `BigInt(T)`; `Date`; `Record(T)`, `Map(K, V)`. |
 | `types/js_function.zig` | `Function(Signature)`: a typed handle to a JS function. |
 | `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
+| `types/symbol.zig`, `types/weak_ref.zig`, `types/external_string.zig` | `Symbol`; `WeakRef`; `ExternalString(u8 \| u16)` (Node-API 10, with a copying fallback). |
 | **`src/async/`** | |
 | `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`. libuv pool natively, one thread per task on threaded wasm. |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads. |
+| `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS. |
+| `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
 | `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field and `napi_accessors` properties, `napi_extends`, `deinit`). `Reference(T)`. |
@@ -68,7 +71,8 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | **`src/typegen/`** | |
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
-| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> [root.zig]`. |
+| `typegen/embed.zig` | Root of an object file compiled **for the target** that contains nothing but the model, as JSON between two markers. |
+| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations. |
 | **Roots** | |
 | `src/napi.zig` | The public API: re-exports of everything above. |
 | `src/wasm_threads_root.zig` | Root file placed in front of an addon in threaded wasm builds (installs the page allocator). |
@@ -133,9 +137,14 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
    host's file name (Electron). Functions the host lacks get a stub that
    fails with a status, so a missing function is an error message, not a
    crash.
-6. **Typegen runs the same reflection on the host.** The addon root is compiled
-   into a small host executable with the `napi` module in `typegen` mode (no
-   exported symbols, no `napi_*` references); it prints the `.d.ts`.
+6. **Typegen runs the same reflection, for the target.** Signatures can
+   depend on the target and a root file need not compile for the build
+   machine, but target code cannot run there. So the model is computed at
+   comptime inside an object file compiled for the target
+   (`typegen/embed.zig`: `napi` in typegen mode, nothing exported but one
+   constant), and a host tool reads it straight out of the object's bytes.
+   Nothing is linked or executed, and since only signatures are inspected,
+   no function body of the addon is analyzed.
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads.
 8. **Type-safe unwrapping.** Every wrapped object carries one napi-zig type
@@ -157,8 +166,8 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     already wraps it.
 12. **Threads on WebAssembly without libc.** Zig's wasi-libc only stubs
     pthreads, so the threaded wasm build links no libc and cannot use
-    emnapi's C thread pool. `Async` gives each task a `std.Thread` and
-    reports back through a thread-safe function; `spawnDetached` joins
+    emnapi's C thread pool. `Async` runs on napi-zig's own bounded pool
+    (`async/wasm_pool.zig`) and reports back through a thread-safe function; `spawnDetached` joins
     finished threads lazily because a detached wasi thread frees its own
     stack; the allocator and the page allocator are napi-zig's own.
 
@@ -195,6 +204,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` / `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (as input: any thenable or value) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
+| `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |
+| `napi.Symbol` | `symbol` |
+| `napi.WeakRef` | `object` (not kept alive) |
+| `napi.ExternalString(u8 \| u16)` | `string` (Latin-1 / UTF-16, shared with the engine when possible) |
 | `napi.AbortSignal` | `AbortSignal` |
 | `*T` / `*const T` (class) | the class; as a result, the existing JS instance |
 | `napi.Reference(T)` | the class |
@@ -228,6 +241,9 @@ examples/
 tests/
   run.mjs                    Node.js test runner used by `zig build test-node`
   typecheck.mjs              compiles an example's types/usage.ts against its generated index.d.ts
+  electron.mjs               runs examples/electron/app in a real Electron
+  browser/                   Playwright harness: both wasm examples in headless Chromium
+  typegen_target/            a Windows-only root with target-dependent signatures (typegen fixture)
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
 cli/                         @hunghg255/napi-zig-cli: new / build / artifacts / publish (bin, lib, template, test)
@@ -246,4 +262,7 @@ Where do tests live?
 | End-to-end behaviour | `examples/<name>/test/` | `zig build test-node`, `test-node-dynamic` |
 | Generated `.d.ts` | `examples/<name>/types/usage.ts` | part of the suites above |
 | WebAssembly | `examples/wasm*/test/` | `zig build test-wasm` |
+| WebAssembly in a browser | `tests/browser/` | `zig build test-browser` (needs playwright) |
+| Electron | `examples/electron/app/`, `tests/electron.mjs` | `zig build test-electron` (needs electron) |
+| Typegen for another target | `tests/typegen_target/` | `zig build test-unit` |
 | CLI | `cli/test/` | `cd cli && npm test` |

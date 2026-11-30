@@ -16,7 +16,7 @@ What works, with the same source as a native build:
 
 | | How it runs here |
 | --- | --- |
-| `napi.Async(T)` | one wasm thread per task; completion is delivered to the JS thread through a thread-safe function. `cancelOn(signal)` and `CancelToken` work. |
+| `napi.Async(T)` | a bounded thread pool (4 threads by default, `pub const napi_wasm_pool_size` in the root file); further tasks wait in a queue. Completion is delivered to the JS thread through a thread-safe function. `cancelOn(signal)` and `CancelToken` work; a task cancelled while queued never runs. |
 | `napi.ThreadsafeFunction` | callable from any wasm thread |
 | `napi.spawnDetached(f, args)` | fire-and-forget threads (see below) |
 | `std.Thread.spawn(napi.thread_config, f, args)` + `join()` | threads you manage yourself |
@@ -30,14 +30,29 @@ every wasm thread.
 - **Do not `detach()` a thread.** A detached wasi thread frees its own
   stack while running on its creator's stack. Use `napi.spawnDetached`
   (which joins finished threads lazily) or `join()`.
-- **No thread pool.** emnapi's pool is a C library built on pthreads, which
-  Zig's bundled wasi-libc only stubs out. Every `Async` task therefore gets
-  its own thread - fine for coarse work, wasteful for thousands of tiny
-  tasks. Each wasm thread is a JS worker with its own module instance.
+- **The pool is napi-zig's own.** emnapi's pool is a C library built on
+  pthreads, which Zig's bundled wasi-libc only stubs out, so `Async` uses a
+  small pool on `std.Thread` and wasm atomics (`src/async/wasm_pool.zig`).
+  Pool threads are started on demand and then stay; each wasm thread is a JS
+  worker with its own module instance.
 - **Memory bounds are fixed at link time** (`wasm_initial_memory`,
   `wasm_max_memory` in `addAddon`, 32 MiB / 1 GiB by default); the loader
   must create the shared memory with matching bounds.
 - The standard library has no allocator for threaded wasm, so napi-zig
   ships one (`src/core/wasm_heap.zig`) and installs it as the page allocator.
-- Tested on Node.js with emnapi 1.x. Browsers additionally need
-  cross-origin isolation for `SharedArrayBuffer`; that is not tested here.
+- Tested on Node.js and in headless Chromium with emnapi 1.x.
+
+## In the browser
+
+`tests/browser/` in the repository is a working browser setup
+(`zig build test-browser` runs it with Playwright):
+
+- the page must be **cross-origin isolated** (`Cross-Origin-Opener-Policy:
+  same-origin`, `Cross-Origin-Embedder-Policy: require-corp`), or there is
+  no `SharedArrayBuffer`;
+- load the addon **in a Web Worker**, not on the page: a threaded module
+  occasionally has to wait, which the main thread of a page may not do;
+- workers cannot start while their creator is busy, so let emnapi keep some
+  ready: `reuseWorker: { size: N, strict: true }` with N >= the pool size
+  plus the threads you spawn yourself;
+- no WASI is needed: pass a stub (`{ wasiImport: {}, initialize() {} }`).
