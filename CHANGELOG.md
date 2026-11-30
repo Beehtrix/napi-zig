@@ -5,6 +5,15 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- A string argument longer than about 250 bytes was truncated when the
+  first 256 bytes ended inside a multi-byte UTF-8 character (Node-API only
+  writes whole characters, so the short-string buffer was not full and the
+  string looked complete).
+
 ## [1.7.0]
 
 ### Added

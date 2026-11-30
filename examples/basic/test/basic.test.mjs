@@ -63,6 +63,20 @@ describe('strings', () => {
     assert.equal(addon.byteLength('x'.repeat(100_000)), 100_000)
   })
 
+  // Strings just over the 255 bytes read in one call: Node-API writes
+  // whole characters only, so a multi-byte character that does not fit
+  // leaves the buffer a few bytes short of full.
+  test('multi-byte strings around the short-string buffer', () => {
+    for (const unit of ['é', '你', '🌳', 'aé你🌳']) {
+      for (let n = 60; n <= 140; n++) {
+        const text = unit.repeat(n)
+        assert.equal(addon.byteLength(text), new TextEncoder().encode(text).length, `${JSON.stringify(unit)} x ${n}`)
+      }
+    }
+    const mixed = 'aé你🌳'.repeat(512)
+    assert.equal(addon.greet(mixed), `Hello, ${mixed}!`)
+  })
+
   test('slices of strings', () => {
     assert.deepEqual(addon.splitWords('a bb  ccc'), ['a', 'bb', 'ccc'])
     assert.deepEqual(addon.splitWords(''), [])

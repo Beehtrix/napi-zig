@@ -422,12 +422,15 @@ fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocato
     if (comptime p.sentinel()) |sentinel| {
         if (sentinel != 0) @compileError("napi: only 0-terminated strings are supported, got '" ++ @typeName(T) ++ "'");
     }
-    // Short strings take a single call through a stack buffer; Node-API
-    // reports a full buffer when the string may have been truncated.
+    // Short strings take a single call through a stack buffer. Node-API
+    // only writes whole characters, so a string that did not fit can stop
+    // up to 3 bytes short of a full buffer (a 4-byte character that did not
+    // fit): only a result with room for one more character to spare is
+    // known to be complete.
     var stack: [256]u8 = undefined;
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env.raw, value, &stack, stack.len, &len) != .ok) return mismatch(env, value, "string");
-    if (len < stack.len - 1) {
+    if (len + 4 < stack.len) {
         const copy = try arena.allocSentinel(u8, len, 0);
         @memcpy(copy, stack[0..len]);
         return copy;
