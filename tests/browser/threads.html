@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>napi-zig: threaded wasm in the browser</title>
+<script>
+  // A threaded module must not run on the page's main thread (which may not
+  // block), so the addon lives in a worker; this page only relays its report.
+  window.__result = null
+  const app = new Worker('/tests/browser/threads-app.js')
+  app.onmessage = (event) => {
+    window.__result = event.data
+  }
+  app.onerror = (event) => {
+    window.__result = { ok: false, error: `worker error: ${event.message}` }
+  }
+</script>

@@ -71,6 +71,24 @@ jobs:
         if: runner.os != 'Linux'
         run: zig build test-electron --summary all
 
+  # The WebAssembly examples in a real browser: the single-threaded module
+  # on a page, the threaded one (Async pool, ThreadsafeFunction) in a worker
+  # of a cross-origin isolated page.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - run: zig build test-browser --summary all
+
   lint:
     runs-on: ubuntu-latest
     steps:

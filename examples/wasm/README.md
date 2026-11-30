@@ -25,5 +25,8 @@ Limitations:
 - the two Node-API functions emnapi implements in C
   (`napi_get_last_error_info`, `napi_get_node_version`) are unavailable, so
   failed Node-API calls report a generic message;
-- tested with emnapi 1.x on Node.js only; browsers should work with the same
-  loader minus `node:wasi`, but that is not tested here.
+- tested with emnapi 1.x on Node.js and in headless Chromium
+  (`tests/browser/single.html`, run by `zig build test-browser`). In a
+  browser no WASI object is needed - call the module's `_initialize` from
+  emnapi's `beforeInit` instead - and `napi.Buffer` results need a `Buffer`
+  polyfill (typed arrays work as they are).

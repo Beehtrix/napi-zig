@@ -37,3 +37,9 @@ pub const is_wasm = builtin.cpu.arch.isWasm();
 /// True for a WebAssembly build with threads (the `atomics` CPU feature):
 /// `std.Thread` works there, and so do `Async` and `ThreadsafeFunction`.
 pub const wasm_threads = is_wasm and !builtin.single_threaded;
+
+/// Threaded WebAssembly: how many threads run `Async` tasks at most.
+/// Override it by declaring in the addon root file:
+///
+///     pub const napi_wasm_pool_size: usize = 8;
+pub const wasm_pool_size: usize = if (@hasDecl(root, "napi_wasm_pool_size")) root.napi_wasm_pool_size else 4;

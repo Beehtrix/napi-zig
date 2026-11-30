@@ -55,6 +55,28 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     await assert.rejects(addon.spin(2 ** 40, AbortSignal.abort()), { name: 'AbortError' })
   })
 
+  await t.test('tasks share a bounded pool', async () => {
+    // The example sets napi_wasm_pool_size = 2: twelve tasks, never more
+    // than two at a time.
+    const results = await Promise.all(Array.from({ length: 12 }, () => addon.trackedSpin(200_000)))
+    assert.deepEqual(results, Array(12).fill(200_000))
+    assert.ok(addon.peakConcurrency() <= 2, `peak ${addon.peakConcurrency()}`)
+  })
+
+  await t.test('the pool runs tasks in parallel, and queued tasks can be cancelled', async () => {
+    const controller = new AbortController()
+    const promises = Array.from({ length: 8 }, () => addon.trackedSpin(2 ** 40, controller.signal))
+    // Two never-ending tasks occupy both threads; six wait in the queue.
+    for (let i = 0; i < 2000 && addon.runningCount() < 2; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+    assert.equal(addon.runningCount(), 2)
+    controller.abort(new RangeError('enough'))
+    const settled = await Promise.allSettled(promises)
+    assert.ok(settled.every((r) => r.status === 'rejected' && r.reason instanceof RangeError))
+    assert.equal(addon.peakConcurrency(), 2, 'the queued tasks never ran')
+    // The pool is free again afterwards.
+    assert.equal(await addon.trackedSpin(1000), 1000)
+  })
+
   await t.test('ThreadsafeFunction called from std.Thread', async () => {
     const calls = []
     await new Promise((resolve) => {

@@ -162,6 +162,16 @@ fn addWasm(b: *std.Build) *std.Build.Step {
     const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm-threads/test", threads).step);
+
+    // Both modules in headless Chromium (Playwright). Not part of `test`:
+    // it needs the `playwright` package and a browser download.
+    const browser_run = b.addSystemCommand(&.{"node"});
+    browser_run.addFileArg(b.path("tests/browser/run.mjs"));
+    browser_run.addFileArg(wasm.node_file);
+    browser_run.addFileArg(threads.node_file);
+    browser_run.has_side_effects = true;
+    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium (needs playwright)");
+    browser_step.dependOn(&browser_run.step);
     return wasm_test_step;
 }
 
