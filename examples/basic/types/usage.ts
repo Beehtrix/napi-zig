@@ -24,6 +24,7 @@ export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
 
 export const mapped: number[] = addon.mapInts([1, 2], (value: number, index: number) => value + index)
 export const upper: string = addon.callWithGreeting((text) => text.toUpperCase())
+export const added: number = addon.makeAdder()(2, 3)
 export const anything: unknown = addon.makeObject('key', Symbol('value'))
 
 export const later: Date = addon.addDays(new Date(), 1)

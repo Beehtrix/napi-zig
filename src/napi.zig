@@ -62,6 +62,10 @@ pub const Reference = @import("binding/class.zig").Reference;
 
 pub const module = @import("binding/module.zig").module;
 
+/// A JS function created at run time from a Zig function, converted like
+/// an export: `try napi.createFunction(env, "name", func)`. (unreleased)
+pub const createFunction = @import("binding/function.zig").create;
+
 pub const convert = @import("convert/convert.zig");
 pub const fromJs = convert.fromJs;
 pub const toJs = convert.toJs;

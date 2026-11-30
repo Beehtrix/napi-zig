@@ -512,6 +512,9 @@ pub fn inspect(v: napi.Value) ![]const u8 {   // truy cập thẳng Node-API khi
 }
 ```
 
+**Hàm tạo lúc chạy:** `napi.createFunction(env, "name", func)` trả về một
+hàm JS gọi `func`, chuyển đổi đối số y như hàm được export.
+
 **Kiểu TypeScript tuỳ biến:** `napi.Typed(T, "kiểu TS")` chuyển đổi y như `T`
 nhưng `.d.ts` ghi kiểu bạn chọn — hữu ích nhất cho `napi.Value` (mặc định là
 `unknown`). Khai báo `pub` ở file gốc thì nó thành type alias:

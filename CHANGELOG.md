@@ -9,6 +9,9 @@ what the version number covers.
 
 ### Added
 
+- `napi.createFunction(env, name, func)`: a JS function made at run time
+  from a Zig function, with the same argument conversion, injected
+  parameters and error handling as an exported function.
 - `napi.c` declares the Node-API functions it lacked: `napi_run_script`,
   `napi_get_value_string_latin1` / `_utf16`, escapable handle scopes,
   `napi_get_all_property_names`, `napi_get_prototype`,

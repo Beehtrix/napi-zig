@@ -111,6 +111,7 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.spawnDetached(f, args)`, `napi.thread_config` | Portable fire-and-forget threads; spawn options for threads you join yourself (1.1) |
 | `napi.spawnOnPool(env, func, args)` | A fire-and-forget job on the `Async` pool (libuv natively, napi-zig's pool on threaded wasm). (1.3) |
 | `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
+| `napi.createFunction(env, name, func)` | A JS function made at run time from a Zig function, converted like an export (unreleased) |
 | custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
 
 ### Build API (`build.zig`)

@@ -77,6 +77,15 @@ describe('strings', () => {
     assert.equal(addon.greet(mixed), `Hello, ${mixed}!`)
   })
 
+  test('functions made at run time', () => {
+    const add = addon.makeAdder()
+    assert.equal(add.name, 'sum')
+    assert.equal(add(2, 3), 5)
+    // Converted like an export: the same type checks and errors.
+    assert.throws(() => add('2', 3), TypeError)
+    assert.notEqual(addon.makeAdder(), add)
+  })
+
   test('slices of strings', () => {
     assert.deepEqual(addon.splitWords('a bb  ccc'), ['a', 'bb', 'ccc'])
     assert.deepEqual(addon.splitWords(''), [])

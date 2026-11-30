@@ -241,6 +241,12 @@ pub fn mapInts(alloc: std.mem.Allocator, items: []const i32, f: napi.Function(fn
     return out;
 }
 
+/// A JS function made at run time from a Zig function (`sum`), converted
+/// like an export: `makeAdder()(2, 3) === 5`.
+pub fn makeAdder(env: napi.Env) !napi.Typed(napi.Value, "(a: number, b: number) => number") {
+    return .{ .value = try napi.createFunction(env, "sum", sum) };
+}
+
 pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u8) []const u8)) ![]const u8 {
     return f.callAlloc(alloc, .{"hello from zig"});
 }
