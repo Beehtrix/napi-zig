@@ -13,6 +13,14 @@ export const latchedText: Promise<string> = addon.latchText(0, 'v=')
 export const doubled: Promise<number> = addon.doubleLater(Promise.resolve(1))
 export const settled: Promise<number> = addon.resolvedWith(1)
 addon.countdown(3, (remaining: number, label: string) => void [remaining, label])
+// Thread-safe functions whose result is waited for (1.8).
+export const answers: Promise<number> = addon.sumAnswers(3, (i: number) => i * 2)
+export const awaited: Promise<number> = addon.sumAnswers(3, async (i: number) => i * 2)
+export const rewritten: Promise<string> = addon.rewriteAsync('a', (s: string) => s.toUpperCase())
+addon.reportFrom(true, (err: Error | null, n: number) => void [err, n])
+addon.echoLater({ any: 'value' }, (value: unknown) => void value)
+// @ts-expect-error the answer must be a number
+addon.sumAnswers(3, (i: number) => String(i))
 
 // @ts-expect-error not an AbortSignal
 addon.spin(10, 'now')

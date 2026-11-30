@@ -187,7 +187,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         if (access == .none) continue;
         fields[field_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, F, subst),
             .readonly = access == .read_only,
         };
@@ -198,7 +198,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         const A = class.Accessor(T, name);
         fields[field_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
@@ -206,16 +206,18 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
     }
 
     var statics: [class.staticAccessorNames(T).len]Field = undefined;
-    for (class.staticAccessorNames(T), &statics) |name, *slot| {
+    var static_count: usize = 0;
+    for (class.staticAccessorNames(T)) |name| {
         const A = class.StaticAccessor(T, name);
-        slot.* = .{
+        statics[static_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
+        static_count += 1;
     }
-    const final_statics = statics;
+    const final_statics = statics[0..static_count].*;
 
     var methods: [s.decl_names.len]Func = undefined;
     var method_count: usize = 0;
@@ -223,6 +225,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         const kind = class.memberKind(T, name);
         if (kind == .skip) continue;
         methods[method_count] = describeFn(Root, name, @field(T, name), T, subst);
+        methods[method_count].js_name = class.memberTsName(T, name) orelse continue;
         methods[method_count].static = kind == .static_method;
         method_count += 1;
     }
@@ -317,11 +320,12 @@ fn typeArguments(comptime full: []const u8) ?struct { prefix: []const u8, args: 
 /// Names a generic interface must not take: the globals the declarations
 /// themselves refer to.
 const reserved_names = [_][]const u8{
-    "AbortSignal", "Array",       "ArrayBuffer",    "AsyncIterableIterator", "BigInt64Array",    "BigUint64Array",
-    "Buffer",      "Date",        "Error",          "Float16Array",          "Float32Array",     "Float64Array",
-    "Function",    "Int16Array",  "Int32Array",     "Int8Array",             "IterableIterator", "Map",
-    "Object",      "Promise",     "ReadableStream", "Record",                "Set",              "Symbol",
-    "Uint16Array", "Uint32Array", "Uint8Array",     "Uint8ClampedArray",     "WeakRef",          "WritableStream",
+    "AbortSignal",    "Array",       "ArrayBuffer", "AsyncIterableIterator", "BigInt64Array",     "BigUint64Array",
+    "Buffer",         "Date",        "Error",       "ExternalObject",        "Float16Array",      "Float32Array",
+    "Float64Array",   "Function",    "Int16Array",  "Int32Array",            "Int8Array",         "IterableIterator",
+    "Map",            "Object",      "Promise",     "ReadableStream",        "Record",            "Set",
+    "Symbol",         "Uint16Array", "Uint32Array", "Uint8Array",            "Uint8ClampedArray", "WeakRef",
+    "WritableStream",
 };
 
 /// The type function `T` was made by, if it gets an interface: a class
@@ -547,7 +551,13 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsTypeIn(Root, d.async_iterator, subst) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsTypeIn(Root, d.iterator, subst) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsTypeIn(Root, d.promise, subst) ++ ">";
-        if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"), subst);
+        if (@hasField(D, "function")) {
+            const ret = functionType(Root, d.function, @hasField(D, "returns_void"), subst);
+            if (!@hasField(D, "returns_awaitable")) return ret;
+            // A thread-safe function waits for a returned promise.
+            const R = @typeInfo(d.function).@"fn".return_type.?;
+            return ret ++ " | Promise<" ++ tsTypeIn(Root, R, subst) ++ ">";
+        }
         @compileError("napi: unknown napi_ts descriptor on '" ++ @typeName(T) ++ "'");
     }
     if (convert.hasHook(T, "fromNapi") or convert.hasHook(T, "toNapi")) return "unknown";
@@ -558,6 +568,7 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         .bool => "boolean",
         .int => |i| if (i.bits > 64) "bigint" else "number",
         .float, .comptime_int, .comptime_float => "number",
+        .error_set => "Error",
         .optional => |o| tsTypeIn(Root, o.child, subst) ++ " | null",
         .error_union => |eu| tsTypeIn(Root, eu.payload, subst),
         .array => |a| fixedArray(tsTypeIn(Root, a.child, subst), a.len),
@@ -633,9 +644,56 @@ pub const header =
     \\
 ;
 
+/// The type of `napi.External(T)` handles: opaque, branded with the name
+/// of `T`.
+pub const external_object =
+    \\declare const napiExternal: unique symbol
+    \\/** An opaque native value (napi.External), branded with its type. */
+    \\export interface ExternalObject<T extends string> {
+    \\  readonly [napiExternal]: T
+    \\}
+    \\
+;
+
+/// Whether any type in `decls` contains `needle`.
+fn mentions(decls: []const Decl, needle: []const u8) bool {
+    const has = struct {
+        fn in(text: []const u8, n: []const u8) bool {
+            return std.mem.indexOf(u8, text, n) != null;
+        }
+        fn func(f: Func, n: []const u8) bool {
+            if (in(f.ret, n)) return true;
+            for (f.params) |p| if (in(p.ts, n)) return true;
+            return false;
+        }
+        fn fields(list: []const Field, n: []const u8) bool {
+            for (list) |f| if (in(f.ts, n)) return true;
+            return false;
+        }
+    };
+    for (decls) |decl| switch (decl) {
+        .function => |f| if (has.func(f, needle)) return true,
+        .class => |cls| {
+            if (has.fields(cls.shape, needle) or has.fields(cls.fields, needle) or has.fields(cls.statics, needle)) return true;
+            for (cls.methods) |m| if (has.func(m, needle)) return true;
+            if (cls.init) |ps| for (ps) |p| if (has.in(p.ts, needle)) return true;
+        },
+        .interface => |iface| if (has.fields(iface.fields, needle)) return true,
+        .alias => |a| if (has.in(a.ts, needle)) return true,
+        .constant => |k| if (has.in(k.ts, needle)) return true,
+        .generic_interface => |g| {
+            if (has.fields(g.fields, needle)) return true;
+            for (g.methods) |m| if (has.func(m, needle)) return true;
+        },
+        .class_alias => {},
+    };
+    return false;
+}
+
 /// Prints `decls` as a TypeScript declaration file.
 pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo) std.Io.Writer.Error!void {
     try w.writeAll(header);
+    if (mentions(decls, "ExternalObject<")) try w.writeAll(external_object);
     for (decls) |decl| switch (decl) {
         .function => |f| {
             try renderDoc(w, source, null, f.zig_name, "");

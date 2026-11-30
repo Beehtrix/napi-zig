@@ -57,10 +57,20 @@ pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
 pub const Typed = @import("types/typed.zig").Typed;
 pub const ThreadsafeFunction = @import("async/threadsafe_function.zig").ThreadsafeFunction;
+/// A native value handed to JS as an opaque, type-tagged handle (1.8).
+pub const External = @import("types/external.zig").External;
+/// A JS value held so it can cross threads, e.g. a thrown exception (1.8).
+pub const Captured = @import("types/captured.zig").Captured;
+/// What a JS call did: returned a `T` or threw (1.8).
+pub const Outcome = @import("types/captured.zig").Outcome;
 pub const Class = @import("binding/class.zig").Class;
 pub const Reference = @import("binding/class.zig").Reference;
 
 pub const module = @import("binding/module.zig").module;
+
+/// A JS function created at run time from a Zig function, converted like
+/// an export: `try napi.createFunction(env, "name", func)`. (unreleased)
+pub const createFunction = @import("binding/function.zig").create;
 
 pub const convert = @import("convert/convert.zig");
 pub const fromJs = convert.fromJs;

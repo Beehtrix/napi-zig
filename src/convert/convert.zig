@@ -116,7 +116,7 @@ pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) 
     switch (@typeInfo(T)) {
         .void, .bool, .float, .@"enum" => return null,
         .int => |i| return if (i.bits <= 128) null else unsupported,
-        .comptime_int, .comptime_float, .null => return if (dir == .output) null else unsupported,
+        .comptime_int, .comptime_float, .null, .error_set => return if (dir == .output) null else unsupported,
         .optional => |o| return problem(o.child, dir, Root),
         .array => |a| return problem(a.child, dir, Root),
         .pointer => |p| switch (p.size) {
@@ -422,12 +422,15 @@ fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocato
     if (comptime p.sentinel()) |sentinel| {
         if (sentinel != 0) @compileError("napi: only 0-terminated strings are supported, got '" ++ @typeName(T) ++ "'");
     }
-    // Short strings take a single call through a stack buffer; Node-API
-    // reports a full buffer when the string may have been truncated.
+    // Short strings take a single call through a stack buffer. Node-API
+    // only writes whole characters, so a string that did not fit can stop
+    // up to 3 bytes short of a full buffer (a 4-byte character that did not
+    // fit): only a result with room for one more character to spare is
+    // known to be complete.
     var stack: [256]u8 = undefined;
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env.raw, value, &stack, stack.len, &len) != .ok) return mismatch(env, value, "string");
-    if (len < stack.len - 1) {
+    if (len + 4 < stack.len) {
         const copy = try arena.allocSentinel(u8, len, 0);
         @memcpy(copy, stack[0..len]);
         return copy;
@@ -523,6 +526,8 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
                 }
             },
         },
+        // An `Error` whose message and `code` are the error's name (1.8).
+        .error_set => return env.createZigError(value),
         .error_union => @compileError("napi: unwrap the error union before converting '" ++ @typeName(T) ++ "'"),
         else => @compileError("napi: type '" ++ @typeName(T) ++ "' cannot be converted to a JS value"),
     }

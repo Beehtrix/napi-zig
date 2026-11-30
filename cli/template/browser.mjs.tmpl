@@ -5,8 +5,8 @@
 //
 //   import addon from '{{PACKAGE_NAME}}'
 //
-// This needs "wasm32-wasi" in "napi.targets" (built and published with the
-// rest). The threaded build, "wasm32-wasi-threads", needs a cross-origin
-// isolated page and is best loaded in a worker: import
-// '{{PACKAGE_NAME}}-wasm32-wasi-threads' there (or point this file at it).
+// It loads the WebAssembly package of "napi.targets": `napi-zig artifacts`
+// points the line below at "wasm32-wasi" if that is a target, else at
+// "wasm32-wasi-threads" (which needs a cross-origin isolated page and is
+// best loaded in a worker). Edit the line by hand and it is left alone.
 export { default, load } from '{{PACKAGE_NAME}}-wasm32-wasi'

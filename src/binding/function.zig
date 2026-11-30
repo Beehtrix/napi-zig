@@ -265,3 +265,15 @@ pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
         }
     }.cb;
 }
+
+/// A JS function made at run time from a Zig function: the same argument
+/// conversion, injected parameters, error handling and async results as an
+/// exported function, under the JS name `name`. (napi-rs:
+/// `Env::create_function`.) The function holds no state; to give it some,
+/// close over a pub `var` or a struct the caller keeps.
+pub fn create(env: Env, comptime name: [:0]const u8, comptime func: anytype) @import("../core/env.zig").Error!Value {
+    comptime validate("function '" ++ name ++ "'", @TypeOf(func), null, null);
+    var result: c.napi_value = null;
+    try env.check(c.napi_create_function(env.raw, name.ptr, name.len, callback(func, null), null, &result));
+    return .{ .env = env, .raw = result };
+}

@@ -13,6 +13,26 @@
 //!   - `pub const napi_extends = Base;`     -> `class T extends Base` (see below)
 //!   - `pub fn deinit(self: *T) void`       -> called when the object is collected
 //!     (it may also take a `napi.Env`)
+//!   - `pub const napi_members = .{ .tag = .{ .symbol = .to_string_tag }, .id = .{ .writable = false } };`
+//!                                          -> per-member key and attributes (see below)
+//!
+//! ## Member keys and attributes (1.8)
+//!
+//! `napi_members` names members (fields, accessors, static accessors and
+//! pub fns, by their Zig names) and changes how they are defined:
+//!
+//!   - `.symbol = .iterator`      keyed by a well-known symbol (`Symbol.iterator`,
+//!                                `.to_string_tag`, `.has_instance`, `.dispose`, ...)
+//!   - `.symbol_for = "app.key"`  keyed by `Symbol.for("app.key")`
+//!   - `.name = "jsName"`         keyed by this string instead of the camelCase name
+//!   - `.writable`, `.enumerable`, `.configurable` (bools): the property
+//!     attributes. `.writable = false` makes a field or accessor read-only
+//!     (no setter) and a method impossible to reassign.
+//!
+//! Defaults: fields and accessors are enumerable and configurable; methods
+//! are writable and configurable, not enumerable. A member keyed by a
+//! well-known symbol appears in the `.d.ts` as `[Symbol.iterator]`; one
+//! keyed by `Symbol.for` cannot be named there and is left out.
 //!
 //! ## Inheritance by composition
 //!
@@ -40,6 +60,108 @@ const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 
 pub const Kind = enum { object, class };
+
+const WellKnown = @import("../types/symbol.zig").Symbol.WellKnown;
+
+/// What a member is keyed by.
+pub const MemberKey = union(enum) {
+    name: [:0]const u8,
+    well_known: WellKnown,
+    symbol_for: []const u8,
+
+    fn eql(a: MemberKey, b: MemberKey) bool {
+        return switch (a) {
+            .name => |n| b == .name and std.mem.eql(u8, n, b.name),
+            .well_known => |w| b == .well_known and w == b.well_known,
+            .symbol_for => |k| b == .symbol_for and std.mem.eql(u8, k, b.symbol_for),
+        };
+    }
+};
+
+/// How a member is defined: from `napi_members`, or the defaults.
+pub const MemberSpec = struct {
+    key: MemberKey,
+    writable: ?bool = null,
+    enumerable: ?bool = null,
+    configurable: ?bool = null,
+
+    /// `defaults` with the explicit attributes applied.
+    fn attributes(spec: MemberSpec, defaults: c.napi_property_attributes) c.napi_property_attributes {
+        var bits = defaults;
+        inline for (.{ .{ "writable", c.napi_writable }, .{ "enumerable", c.napi_enumerable }, .{ "configurable", c.napi_configurable } }) |pair| {
+            if (@field(spec, pair[0])) |on| {
+                if (on) bits |= pair[1] else bits &= ~@as(c.napi_property_attributes, pair[1]);
+            }
+        }
+        return bits;
+    }
+};
+
+const member_options = [_][]const u8{ "symbol", "symbol_for", "name", "writable", "enumerable", "configurable" };
+
+/// The key and attributes of the member `zig_name` of `T`.
+pub fn memberSpec(comptime T: type, comptime zig_name: []const u8) MemberSpec {
+    comptime {
+        validateMembers(T);
+        var spec: MemberSpec = .{ .key = .{ .name = naming.jsName(zig_name) } };
+        if (!@hasDecl(T, "napi_members") or !@hasField(@TypeOf(T.napi_members), zig_name)) return spec;
+        const options = @field(T.napi_members, zig_name);
+        const O = @TypeOf(options);
+        var keys: usize = 0;
+        if (@hasField(O, "symbol")) {
+            spec.key = .{ .well_known = options.symbol };
+            keys += 1;
+        }
+        if (@hasField(O, "symbol_for")) {
+            const key: []const u8 = options.symbol_for;
+            spec.key = .{ .symbol_for = key };
+            keys += 1;
+        }
+        if (@hasField(O, "name")) {
+            const name: []const u8 = options.name;
+            spec.key = .{ .name = name ++ "" };
+            keys += 1;
+        }
+        if (keys > 1) @compileError("napi: " ++ @typeName(T) ++ ".napi_members." ++ zig_name ++ " names more than one key (.symbol, .symbol_for, .name)");
+        if (@hasField(O, "writable")) spec.writable = options.writable;
+        if (@hasField(O, "enumerable")) spec.enumerable = options.enumerable;
+        if (@hasField(O, "configurable")) spec.configurable = options.configurable;
+        return spec;
+    }
+}
+
+/// Every entry of `napi_members` names a member and only known options.
+fn validateMembers(comptime T: type) void {
+    if (!@hasDecl(T, "napi_members")) return;
+    const s = @typeInfo(T).@"struct";
+    for (@typeInfo(@TypeOf(T.napi_members)).@"struct".field_names) |name| {
+        const known = for (s.field_names) |f| {
+            if (std.mem.eql(u8, f, name)) break true;
+        } else for (accessorNames(T) ++ staticAccessorNames(T)) |a| {
+            if (std.mem.eql(u8, a, name)) break true;
+        } else for (s.decl_names) |d| {
+            if (std.mem.eql(u8, d, name) and memberKind(T, d) != .skip) break true;
+        } else false;
+        if (!known) @compileError("napi: " ++ @typeName(T) ++ ".napi_members." ++ name ++ " does not name a field, accessor or method of " ++ @typeName(T));
+        for (@typeInfo(@TypeOf(@field(T.napi_members, name))).@"struct".field_names) |option| {
+            const ok = for (member_options) |o| {
+                if (std.mem.eql(u8, o, option)) break true;
+            } else false;
+            if (!ok) @compileError("napi: unknown option ." ++ option ++ " in " ++ @typeName(T) ++ ".napi_members." ++ name ++
+                " (expected .symbol, .symbol_for, .name, .writable, .enumerable or .configurable)");
+        }
+    }
+}
+
+/// How the member appears in the `.d.ts`, or null if it cannot be named
+/// there (a `Symbol.for` key).
+pub fn memberTsName(comptime T: type, comptime zig_name: []const u8) ?[]const u8 {
+    return switch (memberSpec(T, zig_name).key) {
+        .name => |n| n,
+        .well_known => |w| "[Symbol." ++ w.propertyName() ++ "]",
+        .symbol_for => null,
+    };
+}
 
 /// Decl names that have a meaning to napi-zig and are never exported as methods.
 pub const reserved_decls = [_][]const u8{ "init", "deinit", "fromNapi", "toNapi" };
@@ -88,7 +210,11 @@ pub fn fieldAccess(comptime T: type, comptime name: []const u8, comptime F: type
     }
     if (hasAccessor(T, naming.jsName(name))) return .none;
     if (!convert.isSupported(F)) return .none;
-    return if (convert.isPlainData(F)) .read_write else .read_only;
+    const writable = memberSpec(T, name).writable;
+    if (writable == true and !convert.isPlainData(F)) {
+        @compileError("napi: " ++ @typeName(T) ++ "." ++ name ++ " cannot be writable: only fields without pointers get a setter");
+    }
+    return if (convert.isPlainData(F) and writable != false) .read_write else .read_only;
 }
 
 /// The name of the first pub declaration of `Root` that is `T`, if any.
@@ -155,7 +281,8 @@ fn AccessorOf(comptime T: type, comptime name: []const u8, comptime spec: anytyp
     if (!@hasField(Spec, "get")) @compileError("napi: accessor '" ++ name ++ "' of " ++ @typeName(T) ++ " needs a .get function");
     return struct {
         pub const get = spec.get;
-        pub const has_set = @hasField(Spec, "set");
+        /// A setter is defined (`napi_members` can take it away).
+        pub const has_set = @hasField(Spec, "set") and memberSpec(T, name).writable != false;
         pub const set = if (has_set) spec.set else {};
         /// The property type: what the getter returns.
         pub const Type = function.Payload(@TypeOf(spec.get));
@@ -216,18 +343,26 @@ pub fn Class(comptime T: type) type {
         /// Identifies this class in the per-env constructor table.
         const id: *const anyopaque = &info;
 
+        /// A property descriptor and its key (a symbol key is filled in
+        /// when the class is defined).
+        const Prop = struct {
+            desc: c.napi_property_descriptor,
+            key: MemberKey,
+        };
+
         const properties = blk: {
             @setEvalBranchQuota(1_000_000);
-            var list: [propertyCount(T)]c.napi_property_descriptor = undefined;
+            var list: [propertyCount(T)]Prop = undefined;
             var n: usize = 0;
             // Own members first: they shadow inherited ones of the same name.
             var Owner: ?type = T;
             while (Owner) |O| : (Owner = baseOf(O)) {
                 for (ownProperties(O)) |prop| {
-                    if (prop.attributes & c.napi_static != 0 and O != T) continue;
+                    if (prop.desc.attributes & c.napi_static != 0 and O != T) continue;
                     var shadowed = false;
                     for (list[0..n]) |earlier| {
-                        if (std.mem.orderZ(u8, earlier.utf8name.?, prop.utf8name.?) == .eq) shadowed = true;
+                        const same_side = (earlier.desc.attributes & c.napi_static) == (prop.desc.attributes & c.napi_static);
+                        if (same_side and earlier.key.eql(prop.key)) shadowed = true;
                     }
                     if (shadowed) continue;
                     list[n] = prop;
@@ -244,58 +379,82 @@ pub fn Class(comptime T: type) type {
             return own + if (baseOf(O)) |B| propertyCount(B) else 0;
         }
 
+        fn named(comptime key: MemberKey) ?[*:0]const u8 {
+            return switch (key) {
+                .name => |n| n.ptr,
+                else => null,
+            };
+        }
+
         /// Properties declared by `O` itself. Callbacks unwrap `this` as `O`,
         /// so they also work on instances of classes derived from `O`.
-        fn ownProperties(comptime O: type) []const c.napi_property_descriptor {
+        fn ownProperties(comptime O: type) []const Prop {
             const s = @typeInfo(O).@"struct";
-            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len]c.napi_property_descriptor = undefined;
+            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len]Prop = undefined;
             var n: usize = 0;
+            const accessor_defaults = c.napi_enumerable | c.napi_configurable;
             for (s.field_names, s.field_types) |name, F| {
                 const access = fieldAccess(O, name, F);
                 if (access == .none) continue;
-                list[n] = .{
-                    .utf8name = naming.jsName(name).ptr,
+                const spec = memberSpec(O, name);
+                list[n] = .{ .key = spec.key, .desc = .{
+                    .utf8name = named(spec.key),
                     .getter = &FieldAccessor(O, name).get,
                     .setter = if (access == .read_write) &FieldAccessor(O, name).set else null,
-                    .attributes = c.napi_enumerable | c.napi_configurable,
-                };
+                    .attributes = spec.attributes(accessor_defaults) & ~@as(c.napi_property_attributes, c.napi_writable),
+                } };
                 n += 1;
             }
             for (accessorNames(O)) |name| {
                 const A = Accessor(O, name);
-                list[n] = .{
-                    .utf8name = naming.jsName(name).ptr,
+                const spec = memberSpec(O, name);
+                list[n] = .{ .key = spec.key, .desc = .{
+                    .utf8name = named(spec.key),
                     .getter = function.callback(A.get, O),
                     .setter = if (A.has_set) function.callback(A.set, O) else null,
-                    .attributes = c.napi_enumerable | c.napi_configurable,
-                };
+                    .attributes = spec.attributes(accessor_defaults) & ~@as(c.napi_property_attributes, c.napi_writable),
+                } };
                 n += 1;
             }
             for (staticAccessorNames(O)) |name| {
                 const A = StaticAccessor(O, name);
-                list[n] = .{
-                    .utf8name = naming.jsName(name).ptr,
+                const spec = memberSpec(O, name);
+                list[n] = .{ .key = spec.key, .desc = .{
+                    .utf8name = named(spec.key),
                     .getter = function.callback(A.get, null),
                     .setter = if (A.has_set) function.callback(A.set, null) else null,
-                    .attributes = c.napi_enumerable | c.napi_configurable | c.napi_static,
-                };
+                    .attributes = (spec.attributes(accessor_defaults) & ~@as(c.napi_property_attributes, c.napi_writable)) | c.napi_static,
+                } };
                 n += 1;
             }
             for (s.decl_names) |name| {
                 const kind = memberKind(O, name);
                 if (kind == .skip) continue;
-                list[n] = .{
-                    .utf8name = naming.jsName(name).ptr,
+                const spec = memberSpec(O, name);
+                const attributes = spec.attributes(c.napi_default_method);
+                list[n] = .{ .key = spec.key, .desc = .{
+                    .utf8name = named(spec.key),
                     .method = function.callback(@field(O, name), O),
-                    .attributes = if (kind == .static_method)
-                        c.napi_default_method | c.napi_static
-                    else
-                        c.napi_default_method,
-                };
+                    .attributes = if (kind == .static_method) attributes | c.napi_static else attributes,
+                } };
                 n += 1;
             }
             const final = list[0..n].*;
             return &final;
+        }
+
+        /// The descriptors, with the symbols of symbol keys made in `env`.
+        fn descriptors(env: Env) Error![properties.len]c.napi_property_descriptor {
+            var out: [properties.len]c.napi_property_descriptor = undefined;
+            inline for (properties, &out) |prop, *desc| {
+                desc.* = prop.desc;
+                switch (prop.key) {
+                    .name => {},
+                    .well_known => |which| desc.name = try wellKnownSymbol(env, which),
+                    .symbol_for => |key| desc.name = try registeredSymbol(env, key),
+                }
+            }
+            return out;
         }
 
         /// Defines the class in `env` and returns its constructor.
@@ -325,14 +484,15 @@ pub fn Class(comptime T: type) type {
                 return ctor;
             }
             var ctor: c.napi_value = null;
+            const descs = try descriptors(env);
             try env.check(c.napi_define_class(
                 env.raw,
                 name.ptr,
                 name.len,
                 &construct,
                 null,
-                properties.len,
-                &properties,
+                descs.len,
+                &descs,
                 &ctor,
             ));
             if (Base) |B| try inherit(env, ctor, try if (Root) |R| Class(B).defineIn(env, R) else Class(B).define(env));
@@ -553,6 +713,40 @@ pub fn Class(comptime T: type) type {
             return convert.objectFromJs(T, env, source, arena);
         }
     };
+}
+
+/// `Symbol[name]`, or an `Error` "Symbol.<name> is not available in this
+/// runtime" (a member is never keyed by anything else instead).
+fn wellKnownSymbol(env: Env, which: WellKnown) Error!c.napi_value {
+    const symbol_ctor = try globalSymbol(env, which.propertyName());
+    var result: c.napi_value = null;
+    try env.check(c.napi_get_named_property(env.raw, symbol_ctor, which.propertyName().ptr, &result));
+    if (try env.typeOf(result) != .symbol) return unavailable(env, which.propertyName());
+    return result;
+}
+
+/// `Symbol.for(key)`.
+fn registeredSymbol(env: Env, key: []const u8) Error!c.napi_value {
+    const symbol_ctor = try globalSymbol(env, "for");
+    var registry: c.napi_value = null;
+    try env.check(c.napi_get_named_property(env.raw, symbol_ctor, "for", &registry));
+    if (try env.typeOf(registry) != .function) return unavailable(env, "for");
+    var result: c.napi_value = null;
+    try env.check(c.napi_call_function(env.raw, symbol_ctor, registry, 1, &[_]c.napi_value{try env.createString(key)}, &result));
+    if (try env.typeOf(result) != .symbol) return unavailable(env, "for");
+    return result;
+}
+
+fn globalSymbol(env: Env, member: []const u8) Error!c.napi_value {
+    var symbol_ctor: c.napi_value = null;
+    try env.check(c.napi_get_named_property(env.raw, try env.getGlobal(), "Symbol", &symbol_ctor));
+    const kind = try env.typeOf(symbol_ctor);
+    if (kind != .function and kind != .object) return unavailable(env, member);
+    return symbol_ctor;
+}
+
+fn unavailable(env: Env, member: []const u8) error{PendingException} {
+    return env.throw(.@"error", "Symbol.{s} is not available in this runtime", .{member});
 }
 
 fn FieldAccessor(comptime O: type, comptime field: []const u8) type {

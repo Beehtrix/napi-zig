@@ -37,8 +37,12 @@ pub const Symbol = struct {
         search,
         split,
         unscopables,
+        /// `Symbol.dispose` / `Symbol.asyncDispose` (explicit resource
+        /// management; not in every runtime). (1.8)
+        dispose,
+        async_dispose,
 
-        fn propertyName(self: WellKnown) [:0]const u8 {
+        pub fn propertyName(self: WellKnown) [:0]const u8 {
             return switch (self) {
                 .iterator => "iterator",
                 .async_iterator => "asyncIterator",
@@ -53,6 +57,8 @@ pub const Symbol = struct {
                 .search => "search",
                 .split => "split",
                 .unscopables => "unscopables",
+                .dispose => "dispose",
+                .async_dispose => "asyncDispose",
             };
         }
     };

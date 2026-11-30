@@ -241,6 +241,12 @@ pub fn mapInts(alloc: std.mem.Allocator, items: []const i32, f: napi.Function(fn
     return out;
 }
 
+/// A JS function made at run time from a Zig function (`sum`), converted
+/// like an export: `makeAdder()(2, 3) === 5`.
+pub fn makeAdder(env: napi.Env) !napi.Typed(napi.Value, "(a: number, b: number) => number") {
+    return .{ .value = try napi.createFunction(env, "sum", sum) };
+}
+
 pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u8) []const u8)) ![]const u8 {
     return f.callAlloc(alloc, .{"hello from zig"});
 }
@@ -402,6 +408,62 @@ pub fn hostBinding() napi.Typed([]const u8, "'import' | 'delay_load' | 'dynamic'
 /// or "module_scan" on Windows, "global_scope" elsewhere.
 pub fn hostSource() []const u8 {
     return @tagName(napi.sys.hostSource());
+}
+
+// --- napi.External (1.8) ----------------------------------------------------------
+
+var live_cursors = std.atomic.Value(i32).init(0);
+
+/// Reads a string one character at a time; JS only holds a handle to it.
+const Cursor = struct {
+    text: []u8,
+    pos: usize = 0,
+
+    pub fn deinit(self: *Cursor) void {
+        napi.allocator.free(self.text);
+        _ = live_cursors.fetchSub(1, .monotonic);
+    }
+};
+
+const Tally = struct { count: u32 = 0 };
+
+/// A cursor at the start of `text`.
+pub fn cursorOpen(text: []const u8) !napi.External(Cursor) {
+    const copy = try napi.allocator.dupe(u8, text);
+    errdefer napi.allocator.free(copy);
+    const cursor = try napi.External(Cursor).create(.{ .text = copy });
+    _ = live_cursors.fetchAdd(1, .monotonic);
+    return cursor;
+}
+
+/// The next byte as a one-character string, or null at the end.
+pub fn cursorNext(cursor: napi.External(Cursor)) ?[]const u8 {
+    const c = cursor.ptr;
+    if (c.pos == c.text.len) return null;
+    c.pos += 1;
+    return c.text[c.pos - 1 .. c.pos];
+}
+
+pub fn cursorPosition(cursor: ?napi.External(Cursor)) ?usize {
+    return if (cursor) |c| c.ptr.pos else null;
+}
+
+/// Returns the handle it was given (the same JS value).
+pub fn cursorSame(cursor: napi.External(Cursor)) napi.External(Cursor) {
+    return cursor;
+}
+
+pub fn liveCursors() i32 {
+    return live_cursors.load(.monotonic);
+}
+
+pub fn tallyNew() napi.External(Tally) {
+    return .init(.{});
+}
+
+pub fn tallyAdd(tally: napi.External(Tally), n: u32) u32 {
+    tally.ptr.count += n;
+    return tally.ptr.count;
 }
 
 comptime {

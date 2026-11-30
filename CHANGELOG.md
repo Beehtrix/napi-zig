@@ -5,6 +5,86 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+## [1.8.0]
+
+### Added
+
+- **Results of `ThreadsafeFunction` calls** (experimental): with a
+  return type in the signature (`napi.ThreadsafeFunction(fn (u32) i64)`,
+  `(arg0: number) => number | Promise<number>` in the `.d.ts`),
+  `callWait(alloc, args)` blocks the calling thread until the callback has
+  returned - or a promise or thenable it returned has settled - and gives
+  an `napi.Outcome(R)`: `.returned` (converted on the JS thread, copied
+  into `alloc`) or `.threw`. `start(args)` returns a `Pending` to `wait`,
+  `timedWait` (`error.Timeout`), `poll` with a `napi.Waker` (an `Async`
+  task can await JS without holding a pool thread) or drop. A result that
+  does not convert counts as a throw of the conversion's `TypeError`;
+  waiting on the JS thread returns `error.WouldDeadlock`.
+- **`napi.Outcome(T)` and `napi.Captured`** (experimental): `Captured`
+  holds any JS value (an exception keeps its identity, class, `cause` and
+  own properties; primitives work too) so it can cross threads, is a
+  parameter type, converts back to the very value, and is released from
+  any thread. `Outcome(T)` as a function's or task's result rethrows
+  `.threw`, so a promise rejects with exactly what JS threw.
+- Zig error values convert to `Error` objects (`message` and `code`: the
+  error name), so err-first thread-safe callbacks take `?anyerror`.
+- **`napi_members`** (experimental): per-member keys and attributes of a
+  class - well-known symbols (`.symbol = .iterator`, `.to_string_tag`,
+  `.to_primitive`, `.has_instance`, `.dispose`, ...), `Symbol.for` keys
+  (`.symbol_for = "key"`), other names (`.name`), and `.writable` /
+  `.enumerable` / `.configurable` - for fields, accessors, static
+  accessors and methods. The `.d.ts` shows `[Symbol.iterator]` members and
+  `readonly` for non-writable fields; `Symbol.for` members are left out.
+  Unknown members or options are compile errors; a runtime without the
+  well-known symbol fails the class definition with
+  `Symbol.<name> is not available in this runtime`.
+  `napi.Symbol.WellKnown` gains `dispose` and `async_dispose`.
+- **`napi.External(T)`** (experimental): an opaque, type-tagged handle to
+  a native value; externals of another type (or another addon) are
+  refused with a `TypeError`, `T.deinit` runs when it is collected, and
+  the `.d.ts` brands it `ExternalObject<'T'>`.
+- `napi.spawnOnPool` accepts a job that takes a `napi.Waker` and returns
+  `napi.Poll(void)`: it parks instead of holding a pool thread
+  (experimental).
+- The CLI's `artifacts` points a generated `browser.mjs` at `wasm32-wasi`
+  if it is in `napi.targets`, else at `wasm32-wasi-threads` (a line
+  edited by hand is left alone).
+
+- `napi.createFunction(env, name, func)`: a JS function made at run time
+  from a Zig function, with the same argument conversion, injected
+  parameters and error handling as an exported function.
+- `napi.c` declares the Node-API functions it lacked: `napi_run_script`,
+  `napi_get_value_string_latin1` / `_utf16`, escapable handle scopes,
+  `napi_get_all_property_names`, `napi_get_prototype`,
+  `napi_has_own_property`, `napi_delete_property` / `_element`,
+  `napi_has_element`, `napi_create_array`, `napi_coerce_to_object`,
+  `napi_object_seal`, `napi_add_finalizer`, data views, detached array
+  buffers, `napi_get_threadsafe_function_context`, `napi_fatal_exception`,
+  `node_api_create_syntax_error` / `node_api_throw_syntax_error`,
+  `node_api_get_module_file_name`, `node_api_symbol_for`,
+  `node_api_create_property_key_*`, `node_api_create_buffer_from_arraybuffer`.
+- `examples/napi-rs-compat` and `zig build test-napi-rs-compat`: napi-rs's
+  example test suites (copied, MIT) run against a napi-zig implementation
+  of the same JS API, with the results and the gaps found in its README.
+  Running it found most of the above; it now passes 173 of the copied
+  tests (126 before 1.8), and its README lists the remaining gaps.
+
+### Changed
+
+- **Stable**: `napi.Poll` / `napi.Waker` for the work function of a
+  `napi.Async` task, and the CLI's browser/bundler entries of the wasm
+  packages (ES module loaders, `exports` maps, memory bounds read from the
+  module), unchanged since 1.7.
+
+### Fixed
+
+- A string argument longer than about 250 bytes was truncated when the
+  first 256 bytes ended inside a multi-byte UTF-8 character (Node-API only
+  writes whole characters, so the short-string buffer was not full and the
+  string looked complete).
+
 ## [1.7.0]
 
 ### Added

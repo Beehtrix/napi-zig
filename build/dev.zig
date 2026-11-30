@@ -115,6 +115,8 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         if (variant.in_electron) electron_run.addPrefixedFileArg(b.fmt("{s}=", .{expected}), electron.node_file);
     }
 
+    addNapiRsCompat(b, target, optimize);
+
     const wasm_test_step = addWasm(b, runtime_steps);
     addBench(b, target);
 
@@ -123,6 +125,27 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     test_step.dependOn(node_step);
     test_step.dependOn(node_dynamic_step);
     test_step.dependOn(wasm_test_step);
+}
+
+/// napi-rs's example test suites (copied, with an ava shim) against a
+/// napi-zig implementation of the same JS API: see
+/// examples/napi-rs-compat/README.md. Not part of `test`: the copied files
+/// are TypeScript, run through Node.js's type stripping (Node.js >= 22.6;
+/// the runner skips on older versions).
+fn addNapiRsCompat(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
+    const compat = addAddonFrom(b, b, .{
+        .name = "napi-rs-compat",
+        .root_source_file = b.path("examples/napi-rs-compat/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+    });
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg(b.path("examples/napi-rs-compat/harness/run.mjs"));
+    run.addFileArg(compat.node_file);
+    run.has_side_effects = true;
+    const step = b.step("test-napi-rs-compat", "Run napi-rs's example test suites against examples/napi-rs-compat (Node.js >= 22.6)");
+    step.dependOn(&run.step);
 }
 
 /// `NAME=value` for a suite, passed as `--env=NAME=value`. (Not with
@@ -232,6 +255,14 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{
             .file = "async_of_poll.zig",
             .expected = "napi.Async(napi.Poll(u32)): a task is typed by what it resolves with: a work function that returns napi.Poll(u32) makes a napi.Async(u32)",
+        },
+        .{
+            .file = "unknown_member.zig",
+            .expected = "napi: unknown_member.Box.napi_members.sise does not name a field, accessor or method of unknown_member.Box",
+        },
+        .{
+            .file = "unknown_member_option.zig",
+            .expected = "napi: unknown option .readonly in unknown_member_option.Box.napi_members.size (expected .symbol, .symbol_for, .name, .writable, .enumerable or .configurable)",
         },
         .{
             .file = "unexported_class.zig",
