@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.6.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.6.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
 ```
 
 `build.zig`:
@@ -830,7 +830,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.6.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.7.0
 npm install && npm run build && npm test
 ```
 
