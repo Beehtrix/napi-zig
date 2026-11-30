@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.5.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.5.0
 ```
 
 `build.zig`:
@@ -354,6 +354,28 @@ hay `cancel` ở một phía làm lỗi cả hai và gọi `abort` ngay trên th
 để đánh thức bước đang chờ. Ví dụ: `pipe()` trong `examples/async`,
 `loopback()` trong `examples/wasm-threads`.
 
+**Chờ mà không giữ thread (1.5, thử nghiệm).** Một `next`/`write` bị chặn giữ
+một thread của pool, nên số stream chờ cùng lúc không được vượt số thread.
+Thay vì chặn, bước đó có thể nhận `napi.Waker` và trả về `napi.Poll`:
+
+```zig
+pub fn next(self: *Connection, alloc: Allocator, waker: napi.Waker) !napi.Poll(?[]const u8) {
+    // ... khoá
+    if (self.received.items.len == 0 and !self.closed) {
+        self.waker = waker;      // thread nhận dữ liệu sẽ gọi waker.wake()
+        return .pending;         // trả thread về pool
+    }
+    return .{ .ready = try self.take(alloc) };   // null = hết
+}
+pub fn write(self: *Connection, waker: napi.Waker, msg: []const u8) !napi.Poll(void) { ... }
+```
+
+`.pending` trả thread về pool; `waker.wake()` (gọi từ thread bất kỳ) làm bước
+đó chạy lại. Wake đến trong lúc bước còn chạy không bị mất. Bao nhiêu stream
+chờ cùng lúc cũng được, bất kể kích thước pool; lỗi/abort/cancel kết thúc
+bước đang chờ. Ví dụ: `channel()` trong `examples/async`, `mailbox()` trong
+`examples/wasm-threads`.
+
 ### Async và thread
 
 ```zig
@@ -455,10 +477,10 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
 | Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding |
-| Electron | ổn định | cần dynamic host binding (`--dynamic-host`); main, renderer, utility process |
+| Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
-| WebAssembly (emnapi) | thử nghiệm | Node.js, Bun, Deno; trình duyệt Chromium, Firefox, WebKit |
+| WebAssembly (emnapi) | ổn định (từ 1.5) | Node.js, Bun, Deno (cả bộ test của các ví dụ native build ra wasm); trình duyệt Chromium, Firefox, WebKit; giới hạn: [docs/API.md](docs/API.md#webassembly) |
 
 Khác biệt đã biết: Bun và Deno không tự kiểm tra `this` của method native như
 V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này;
@@ -491,8 +513,8 @@ trước, gói chính sau cùng.
 | `darwin-x64`, `darwin-arm64` | |
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
-| `wasm32-wasi` | thử nghiệm, chạy qua emnapi — xem [examples/wasm](examples/wasm/README.md) |
-| `wasm32-wasi-threads` | thử nghiệm, có thread: `Async` (thread pool), `ThreadsafeFunction`, chạy được trên Node.js và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
+| `wasm32-wasi` | chạy qua emnapi — xem [examples/wasm](examples/wasm/README.md). Target ổn định từ 1.5; trong CLI vẫn là thử nghiệm vì `artifacts` và `index.js` chưa đóng gói/nạp file `.wasm` |
+| `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
 **Electron / host đổi tên:** build với `--dynamic-host`
 (`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm mọi hàm Node-API
@@ -500,8 +522,9 @@ trong process đang chạy lúc load, trên mọi hệ điều hành. Thứ tự
 Windows: file thực thi → `node.dll`/`libnode.dll` → mọi module đã nạp; hàm nào
 host không có sẽ báo lỗi rõ tên thay vì crash. CI nạp addon trong Electron thật
 (main, renderer, utility process) trên Linux, macOS và Windows. Xem [examples/electron](examples/electron/README.md).
-(Bản import binding trên Windows cũng không còn gắn với `node.exe` từ 1.4 -
-xem trên - nhưng Electron mới chỉ được test với `--dynamic-host`.)
+Từ 1.4 bản import binding mặc định cũng không còn gắn với `node.exe` (xem
+trên), và từ 1.5 CI nạp cả bản đó trong Electron thật: trên Windows các hàm
+được tìm trong `electron.exe`.
 
 ## Hiệu năng
 
@@ -560,11 +583,11 @@ zig build test            # tất cả: unit + lỗi biên dịch mong đợi + 
 zig build test-unit       # chỉ phần Zig (+ kiểm tra PE import của bản build Windows)
 zig build test-node       # các ví dụ, import binding (và biến thể delay-load trên Linux/macOS)
 zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
-zig build test-wasm       # wasm và wasm-threads qua emnapi
+zig build test-wasm       # wasm, wasm-threads và bộ test basic/class/buffer/async build ra wasm, qua emnapi
 zig build test-browser    # hai bản wasm trên Chromium, Firefox, WebKit headless (cần playwright)
 zig build test-bun        # các bộ test ví dụ trên Bun (bỏ qua nếu chưa cài bun)
 zig build test-deno       # các bộ test ví dụ trên Deno (bỏ qua nếu chưa cài deno)
-zig build test-electron   # ví dụ electron trong Electron thật (cần gói electron; Linux: xvfb-run)
+zig build test-electron   # ví dụ electron (mọi kiểu binding) trong Electron thật (cần gói electron; Linux: xvfb-run)
 zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)
 python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/sys/sys.zig
@@ -576,9 +599,11 @@ Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết quy ước commit/PR và cá
 
 Từ 1.0.0 dự án theo semantic versioning. [docs/API.md](docs/API.md) liệt kê
 phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các kiểu `napi.*` - từ
-1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh -, `addAddon`,
-dynamic host binding, Bun và Deno, lệnh CLI) và phần **thử nghiệm**
-(WebAssembly, `napi-sys`, API typegen, các phần mới của 1.4). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
+1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
+đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
+dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
+**thử nghiệm** (`napi.Poll`/`napi.Waker`, `napi-sys`, API typegen, target wasm
+trong CLI). Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
 
@@ -593,21 +618,33 @@ dynamic host binding, Bun và Deno, lệnh CLI) và phần **thử nghiệm**
 - `napi.Typed` là lời hứa với TypeScript: napi-zig không kiểm tra kiểu TS khớp với giá trị.
 - `napi.Duplex` kiểu transform: `next` không được chờ dữ liệu mà chính writable side của nó
   chưa nhận (mọi bước chạy lần lượt) - dùng `napi_duplex = .concurrent` cho việc đó.
-- Duplex đồng thời (thử nghiệm): một `next`/`write` đang chờ giữ một thread của pool và giữ
-  stream sống tới khi nó trả về (như socket đang đọc) - hãy `close`/`cancel`/`abort` thay vì bỏ
-  mặc, và đừng để số bước chờ cùng lúc vượt số thread của pool (libuv mặc định 4).
+- Duplex đồng thời: một `next`/`write` đang *chặn* giữ một thread của pool tới khi nó trả về,
+  nên đừng để số bước chặn cùng lúc vượt số thread của pool (libuv mặc định 4) - hoặc dùng
+  `napi.Poll` (1.5) để chờ mà không giữ thread. Bước đang chờ (chặn hay `.pending`) giữ stream
+  và cả process sống (như socket đang đọc) - hãy `close`/`cancel`/`abort` thay vì bỏ mặc.
 - Bun/Deno: xem [bảng runtime](#runtime-được-hỗ-trợ).
 - `Buffer`/`TypedArray` thường khi trả về được copy; dùng `OwnedBuffer` để zero-copy.
 - `ExternalString` chỉ thật sự zero-copy khi host có Node-API 10 (Node.js >= 22.14)
   và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
 - WebAssembly đa luồng: không được `detach()` thread — dùng `napi.spawnDetached`;
   trên trình duyệt addon phải chạy trong Web Worker của trang cross-origin isolated.
+- WebAssembly (emnapi): bản đơn luồng không có `Async`/`ThreadsafeFunction`/stream; buffer
+  truyền vào là bản copy trong bộ nhớ wasm (napi-zig chép lại phần đã ghi khi hàm trả về, nhưng
+  không đồng bộ về sau); lỗi Node-API chỉ báo mã trạng thái; mỗi lần `load()` là một instance
+  riêng (worker không chia sẻ biến toàn cục Zig). Danh sách đầy đủ: [docs/API.md](docs/API.md#webassembly).
 - Electron: renderer chỉ `require` được addon khi `nodeIntegration: true`,
   `contextIsolation: false`, `sandbox: false`; nên nạp addon ở main/utility process.
 - Zig 0.17.1 không auto-vectorize vòng lặp vô hướng; vòng lặp nóng trên buffer
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.5: các phần của 1.4 (duplex đồng thời, `interface X<T>`
+chung, delay-load trên Windows) lên mức ổn định; target WebAssembly ổn định
+(bộ test của các ví dụ native chạy trên wasm, sửa `Iterator`, ghi vào buffer,
+thông báo lỗi và vòng lặp sự kiện của Deno dưới emnapi); duplex đồng thời có
+`next`/`write` chờ mà không giữ thread của pool (`napi.Poll`, `napi.Waker`);
+Electron nạp cả bản import binding (delay-load từ `electron.exe` trên Windows).
 
 Đã xong trong 1.4: các phần của 1.3 (stream, `read_ahead`, `Bytes`,
 `spawnOnPool`, `Typed`, generic class, getter/setter tĩnh, Bun và Deno) lên
@@ -628,11 +665,11 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa các phần mới của 1.4 lên mức ổn định sau một chu kỳ release CI xanh.
-- Duplex đồng thời mà `next` chờ được mà không giữ thread của pool (Zig báo
-  "có dữ liệu" thay vì chặn).
-- Test Electron với bản import binding (delay-load) trên Windows.
-- Đưa target WebAssembly lên mức ổn định.
+- Đưa `napi.Poll`/`napi.Waker` lên mức ổn định sau một chu kỳ release CI xanh.
+- `napi.Poll` cho `AsyncIterator` và `Sink` (hiện chỉ duplex đồng thời).
+- Đóng gói `.wasm` trong CLI (`artifacts`, `index.js` tự chọn wasm khi không
+  có binary native) để target wasm trong CLI lên mức ổn định.
+- Báo lý do huỷ (thay vì lỗi `Aborted`) cho `write` bị huỷ khi vẫn đang chạy.
 
 ---
 
@@ -659,7 +696,8 @@ reflects over the root file's `pub` declarations at comptime:
   a Zig value into a `WritableStream` or a `{ readable, writable }` pair
   whose steps run on the thread pool - a transform, or with
   `napi_duplex = .concurrent` a socket-style duplex whose reads and
-  writes run at the same time; `napi.Symbol`, `napi.WeakRef` and
+  writes run at the same time - and, returning `napi.Poll` with a
+  `napi.Waker` (1.5), wait without holding a pool thread; `napi.Symbol`, `napi.WeakRef` and
   zero-copy `napi.ExternalString` cover the rest of the value model,
 - classes support computed and static properties (`napi_accessors`,
   `napi_static_accessors`), inheritance by composition (`napi_extends`),
@@ -674,7 +712,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.4.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.5.0
 npm install && npm run build && npm test
 ```
 
@@ -682,22 +720,23 @@ The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
 platform-specific addons get correct types from any host - and cross-compiles
 to Linux (glibc/musl),
-macOS (including universal binaries) and Windows from any host, with an
-experimental WebAssembly target (single-threaded, or threaded with a pool for
-`Async`; both tested in Node.js and in Chromium, Firefox and WebKit). Addons
-built with dynamic host binding are tested inside a real Electron. `@hunghg255/napi-zig-cli` scaffolds projects, builds
+macOS (including universal binaries) and Windows from any host, and to
+WebAssembly through emnapi (stable from 1.5; single-threaded, or threaded
+with a pool for `Async` and streams; the native examples' suites run on it
+under Node.js, Bun and Deno, and the wasm examples in Chromium, Firefox and
+WebKit). Addons are tested inside a real Electron with both host bindings. `@hunghg255/napi-zig-cli` scaffolds projects, builds
 every target, lays out per-platform npm packages and publishes them
 (`napi-zig publish --dry-run` to rehearse). Call overhead is within about
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
-on Node.js, Electron (with dynamic host binding), Bun and Deno (`zig build
+on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build
 test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows. On
 Windows, import binding is delay-loaded from 1.4: the addon imports nothing
 from `node.exe`, and each Node-API function is resolved on first use from
 the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
 `node.dll` / `libnode.dll`, the effect of node-gyp's delay-load hook - so
-import-bound addons load under Bun, Deno and renamed hosts. Known differences: Bun and Deno do not check the receiver of
+import-bound addons load under Bun, Deno, Electron (`electron.exe`) and renamed hosts. Known differences: Bun and Deno do not check the receiver of
 native methods the way V8 does under Node.js, so napi-zig checks it itself
 there (and borrowing a base class method for a derived instance works);
 Bun's conservative stack scanning can delay finalizers; Deno reports its
@@ -709,10 +748,22 @@ own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 shared interface is type-only and leaves out members it cannot generalize);
 `napi.Typed` is not checked against the value; a transform `Duplex`'s
 `next` must not wait for input its own writable side has yet to receive
-(use the concurrent mode); in the concurrent mode a waiting `next` or
-`write` holds a pool thread and keeps its stream alive until it returns.
+(use the concurrent mode); in the concurrent mode a blocking `next` or
+`write` holds a pool thread until it returns (return `napi.Poll` to wait
+without one), and a waiting step keeps its stream and the process alive;
+on WebAssembly single-threaded builds have no threads, buffer arguments
+are copies (written back when the call returns), Node-API errors name only
+the status, and each load is a separate instance (see
+[docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.4: the 1.3 additions (streams, read-ahead, `Bytes`,
+**Roadmap.** Done in 1.5: the 1.4 additions (concurrent duplex, shared
+generic interfaces, delay-loaded import binding on Windows) are stable;
+the WebAssembly targets are stable, after running the native examples'
+suites on them and fixing what that found (iterators under emnapi, writes
+to buffer arguments, error messages, Deno's event loop); concurrent duplex
+steps that wait without a pool thread (`napi.Poll`, `napi.Waker`);
+Electron tests of import-bound builds (delay-loaded from `electron.exe` on
+Windows). Done in 1.4: the 1.3 additions (streams, read-ahead, `Bytes`,
 `spawnOnPool`, `Typed`, generic classes, static accessors, Bun and Deno)
 are stable and CI requires Bun/Deno on every system and Firefox/WebKit;
 import-bound Bun/Deno on Windows (delay-loaded Node-API); a concurrent,
@@ -720,10 +771,11 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote the 1.4
-additions after a release of green CI, a concurrent duplex whose `next`
-can wait without holding a pool thread, Electron tests of delay-loaded
-import builds on Windows, WebAssembly targets to stable.
+`napi.Typed`, generic classes, static accessors. Next: promote
+`napi.Poll` / `napi.Waker` after a release of green CI, `napi.Poll` for
+`AsyncIterator` and `Sink`, `.wasm` packaging in the CLI (`artifacts` and
+an `index.js` that falls back to wasm) so its wasm target ids can be
+stable, and the abort reason for a write cancelled while it runs.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).

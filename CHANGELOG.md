@@ -5,6 +5,58 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.5.0]
+
+### Added
+- **Stream steps that wait without a thread**: a concurrent `napi.Duplex`'s
+  `next` and `write` may take a `napi.Waker` and return `napi.Poll(...)`
+  - `.pending` after arranging for `waker.wake()` to be called from any
+  thread. The step gives its pool thread back and runs again when woken,
+  so any number of streams can wait at once, whatever the size of the
+  pool; the blocking form is unchanged. Wakes that race a step are not
+  lost; a parked step keeps its stream and the process alive; error,
+  abort and cancel end parked steps. Examples: `channel()` in
+  `examples/async` (also tested with more parked reads and writes than
+  pool threads, in a process with `UV_THREADPOOL_SIZE=2`), `mailbox()` in
+  `examples/wasm-threads` (six parked reads on its two-thread pool, also
+  in the browser). (Experimental.)
+- The native examples' own test suites run against WebAssembly builds:
+  `basic`, `class` and `buffer` on `wasm32-wasi`, `async` on
+  `wasm32-wasi-threads`, under Node.js, Bun and Deno (`test-wasm`,
+  `test-bun`, `test-deno`).
+- `test-electron` loads the Electron example built with every host
+  binding - dynamic, import (delay-loaded from `electron.exe` on Windows)
+  and off Windows the delay-loaded testing build - in Electron's main,
+  renderer and utility processes; the example reports `binding()`. CI's
+  Electron job fails instead of skipping without Electron.
+- Compile errors for misuse of `napi.Poll` (outside a concurrent duplex,
+  without a `napi.Waker`).
+- `tests/run.mjs` and `tests/runtime.mjs` take `--env=NAME=value`.
+
+### Changed
+- **Stable**: the concurrent duplex (`napi_duplex = .concurrent`,
+  `napi.DuplexMode`), the shared `interface X<T>` of generic classes, the
+  delay-loaded import binding on Windows, and the **WebAssembly targets**
+  (`wasm32-wasi` through emnapi, threaded `wasm32-wasi`, the reference
+  loaders) with the limitations listed in `docs/API.md`. The CLI's
+  `wasm32-wasi` target ids stay experimental: its packaging and generated
+  `index.js` handle native binaries only.
+- A failed Node-API call on WebAssembly names its status
+  (`Node-API call failed (napi_invalid_arg)`).
+
+### Fixed
+- `napi.Iterator` and `napi.AsyncIterator` failed under emnapi, which
+  rejects `[Symbol.iterator]` as a function name; those functions are
+  anonymous on WebAssembly.
+- On WebAssembly, what a call wrote into a `Buffer`, `ArrayBuffer` or
+  `TypedArray` argument was lost (emnapi hands native code a copy); it is
+  copied back when the call returns.
+- Under Deno, a threaded wasm addon's pending `Async` did not keep the
+  event loop alive (Deno ignores emnapi's referenced `MessagePort`): the
+  process could exit, or a test fail, before the promise settled. The
+  reference loaders keep Deno's loop alive with a timer while work is
+  pending.
+
 ## [1.4.0]
 
 ### Added

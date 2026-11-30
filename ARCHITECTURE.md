@@ -44,7 +44,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `sys/sys.zig` | The Node-API C ABI, declared by hand: types, a table of function types (`sig`), and generated call wrappers (`tools/gen_c_wrappers.py`). No `@cImport`, so no C toolchain or header is needed. How a call reaches the host (`binding`: load-time import, delay loading on Windows, dynamic), `bindHost()`, the missing-function stubs. |
 | `sys/host.zig` | Finds the module of the running process that provides Node-API (executable, `node.dll`/`libnode.dll`, module scan; `dlsym` on POSIX), for dynamic binding and delay loading. |
 | **`src/core/`** | |
-| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data. |
+| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data (class constructors, instance identity, the wake function of parked stream steps). |
 | `core/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref`, `This`. |
 | `core/config.zig` | Build options (`typegen`, `napi_version`, `dynamic_host`) and the root-overridable `allocator`. |
 | `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
@@ -64,7 +64,8 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool. |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`). |
-| `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex. |
+| `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex, whose steps may also park until woken (`waker.zig`). |
+| `async/waker.zig` | `Poll(T)` and `Waker`: a concurrent duplex's steps that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams to the JS thread). |
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
@@ -227,6 +228,29 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     thread blocked in a `next`, a step could never run to wake them. The
     readable side reads on demand by default, so a `next` that may block
     only runs while someone is waiting for its result.
+17. **Waiting is parking, not blocking (1.5).** A blocking step holds a
+    pool thread, so more waiting streams than threads deadlock. A step may
+    instead return `napi.Poll.pending`: the lane stays busy, referenced
+    and rooted exactly as if the step were running, but the thread is
+    free. `Waker.wake` (any thread) bumps an atomic epoch and, only if a
+    lane is parked, posts the stream once to the JS thread through a
+    single per-env thread-safe function; a lane records the epoch it
+    started at and runs again at once if the epoch moved before it parked
+    (the parked bit is set before the epoch is re-read, so either the step
+    or the waker sees the other). One thread-safe function per env, rather
+    than per stream, keeps streams cheap; it is referenced only while some
+    step is parked, so a parked read keeps the process alive like a
+    pending socket read and nothing else does. Teardown ends parked steps
+    on the JS thread without running them again; a stream released while
+    a wake is still in flight is freed when that wake arrives.
+18. **WebAssembly is emnapi's contract.** The same sources build for
+    `wasm32-wasi` and run under emnapi, which implements Node-API in JS.
+    Where emnapi differs, napi-zig adapts rather than the addon: it copies
+    in-place writes to buffer arguments back after a call (emnapi hands
+    native code a copy), names functions emnapi would reject anonymously,
+    reports a failed call's status (emnapi's error-info function is C),
+    and checks method receivers itself. The repository runs the native
+    examples' own suites against wasm builds to find such differences.
 
 ## Lifetimes
 
@@ -236,7 +260,8 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()` |
-| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight holds the side it will settle |
+| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle |
+| `napi.Waker` | the stream's `deinit` returns |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
 
@@ -297,9 +322,10 @@ examples/
   basic/                     functions, strings, structs, enums, unions, errors, callbacks, Date/Record/Map, iterators
   class/                     classes, computed and static properties, generic classes, inheritance, references
   async/                     Async, cancellation, promises, thread-safe functions, cleanup hooks,
-                             async iterators with read-ahead, Sink and Duplex streams (transform, concurrent)
+                             async iterators with read-ahead, Sink and Duplex streams (transform,
+                             concurrent, and steps that wait without a thread)
   buffer/                    Buffer, typed arrays, zero-copy results, SIMD
-  electron/                  dynamic host binding (Electron, renamed hosts)
+  electron/                  host bindings in Electron and renamed hosts (built dynamic and import)
   wasm/                      WebAssembly through emnapi
   wasm-threads/              threads on WebAssembly (wasi-threads)
     each: build.zig + build.zig.zon (standalone project), src/lib.zig, test/*.test.mjs, load.mjs, types/usage.ts
@@ -328,10 +354,10 @@ Where do tests live?
 | Expected compile errors | `tests/compile_errors/` | `zig build test-unit` |
 | End-to-end behaviour | `examples/<name>/test/` | `zig build test-node`, `test-node-dynamic` |
 | Generated `.d.ts` | `examples/<name>/types/usage.ts` | part of the suites above |
-| WebAssembly | `examples/wasm*/test/` | `zig build test-wasm` |
+| WebAssembly | `examples/wasm*/test/`, and the `basic`, `class`, `buffer` (single-threaded) and `async` (threaded) suites against wasm builds | `zig build test-wasm` |
 | WebAssembly in a browser | `tests/browser/` | `zig build test-browser` (needs playwright and its browsers) |
 | Bun and Deno | the example suites above | `zig build test-bun`, `zig build test-deno` (skipped without the runtime) |
-| Electron | `examples/electron/app/`, `tests/electron.mjs` | `zig build test-electron` (needs electron) |
+| Electron | `examples/electron/app/`, `tests/electron.mjs` (every host binding) | `zig build test-electron` (needs electron) |
 | Typegen for another target | `tests/typegen_target/` | `zig build test-unit` |
 | Windows builds import nothing from `node.exe` | `tests/pe_imports/` (cross-compiled, inspected, not run) | `zig build test-unit` |
 | CLI | `cli/test/` | `cd cli && npm test` |
