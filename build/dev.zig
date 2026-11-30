@@ -1,0 +1,162 @@
+//! Build steps for developing napi-zig itself: unit tests, compile-error
+//! fixtures, the examples with their Node.js test suites, the WebAssembly
+//! example and the benchmarks. None of this exists when napi-zig is used as
+//! a dependency.
+
+const std = @import("std");
+const addon_api = @import("addon.zig");
+
+const addAddonFrom = addon_api.addAddonFrom;
+
+/// Examples built for the host and tested under Node.js, once with each
+/// host binding.
+const node_examples = [_][]const u8{ "basic", "class", "async", "buffer" };
+
+pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, napi_module: *std.Build.Module) void {
+    const unit_step = addUnitTests(b, target, optimize, napi_module);
+
+    const example_step = b.step("example", "Build the examples into zig-out/examples/<name>");
+    const dynamic_step = b.step("example-dynamic", "Build the examples with dynamic host binding into zig-out/examples-dynamic/<name>");
+    const node_step = b.step("test-node", "Run the examples' Node.js test suites");
+    const node_dynamic_step = b.step("test-node-dynamic", "Run the same suites against dynamically bound addons");
+    b.getInstallStep().dependOn(example_step);
+
+    for (node_examples) |name| {
+        inline for (.{ addon_api.HostBinding.import, addon_api.HostBinding.dynamic }) |binding| {
+            const example = addAddonFrom(b, b, .{
+                .name = name,
+                .root_source_file = b.path(b.fmt("examples/{s}/src/lib.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .napi = undefined,
+                .host_binding = binding,
+            });
+            const dir = b.fmt("{s}/{s}", .{ if (binding == .import) "examples" else "examples-dynamic", name });
+            example.installTo(b, if (binding == .import) example_step else dynamic_step, .{ .custom = dir });
+            const tests = nodeTests(b, b.fmt("examples/{s}/test", .{name}), example);
+            (if (binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
+        }
+    }
+
+    // The Electron example only makes sense with dynamic binding.
+    const electron = addAddonFrom(b, b, .{
+        .name = "electron",
+        .root_source_file = b.path("examples/electron/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+        .host_binding = .dynamic,
+    });
+    electron.installTo(b, dynamic_step, .{ .custom = "examples-dynamic/electron" });
+    node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+
+    const wasm_test_step = addWasm(b);
+    addBench(b, target);
+
+    const test_step = b.step("test", "Run all tests");
+    test_step.dependOn(unit_step);
+    test_step.dependOn(node_step);
+    test_step.dependOn(node_dynamic_step);
+    test_step.dependOn(wasm_test_step);
+}
+
+/// `node tests/run.mjs <test-dir> <addon> [index.d.ts]`
+fn nodeTests(b: *std.Build, test_dir: []const u8, example: *const addon_api.Addon) *std.Build.Step.Run {
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg(b.path("tests/run.mjs"));
+    run.addDirectoryArg(b.path(test_dir));
+    run.addFileArg(example.node_file);
+    if (example.dts_file) |dts| run.addFileArg(dts);
+    run.has_side_effects = true;
+    return run;
+}
+
+/// Zig unit tests plus addons that must fail to compile with a given message.
+fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, napi_module: *std.Build.Module) *std.Build.Step {
+    const unit_step = b.step("test-unit", "Run the Zig unit tests and the compile-error fixtures");
+
+    // The vendored module definition file, to check `src/sys/sys.zig` against.
+    napi_module.addAnonymousImport("node_def", .{ .root_source_file = b.path("vendor/node-api-headers/def/node.def") });
+    const unit_tests = b.addTest(.{ .root_module = napi_module });
+    unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
+
+    // (The build system matches the expected text against the end of an error line.)
+    const hint = " Use a supported type or napi.Value, or make the declaration non-pub.";
+    const compile_error_cases = [_]struct { file: []const u8, expected: []const u8 }{
+        .{
+            .file = "bad_param.zig",
+            .expected = "napi: function 'resize': parameter 2 ('[*]const u8'): '[*]const u8' cannot be converted from a JS value." ++ hint,
+        },
+        .{
+            .file = "bad_return.zig",
+            .expected = "napi: method 'Image.pixels': return type '[*]u8': '[*]u8' cannot be converted to a JS value." ++ hint,
+        },
+        .{
+            .file = "unexported_class.zig",
+            .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
+                "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,
+        },
+    };
+    for (compile_error_cases) |case| {
+        const bad = addAddonFrom(b, b, .{
+            .name = std.fs.path.stem(case.file),
+            .root_source_file = b.path(b.fmt("tests/compile_errors/{s}", .{case.file})),
+            .target = target,
+            .optimize = optimize,
+            .napi = undefined,
+            .dts = null,
+        });
+        bad.lib.expect_errors = .{ .contains = case.expected };
+        unit_step.dependOn(&bad.lib.step);
+    }
+    return unit_step;
+}
+
+/// The WebAssembly example, run through emnapi when its runtime is
+/// installed (`npm install` at the repository root).
+fn addWasm(b: *std.Build) *std.Build.Step {
+    const wasm = addAddonFrom(b, b, .{
+        .name = "wasm",
+        .root_source_file = b.path("examples/wasm/src/lib.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+        .optimize = .small,
+        .napi = undefined,
+    });
+    const wasm_step = b.step("wasm", "Build the WebAssembly example into zig-out/examples/wasm");
+    wasm.installTo(b, wasm_step, .{ .custom = "examples/wasm" });
+
+    const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
+    wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
+    return wasm_test_step;
+}
+
+/// napi-zig vs hand-written C against Node-API vs plain JS (and napi-rs,
+/// if `cargo build --release` was run in bench/rs).
+fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const bench_zig = addAddonFrom(b, b, .{
+        .name = "bench_zig",
+        .root_source_file = b.path("bench/zig/lib.zig"),
+        .target = target,
+        .optimize = .fast,
+        .napi = undefined,
+        .dts = null,
+    });
+    const bench_c_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true });
+    bench_c_module.addCSourceFile(.{ .file = b.path("bench/c/addon.c"), .flags = &.{"-DNAPI_VERSION=8"} });
+    bench_c_module.addIncludePath(b.path("vendor/node-api-headers/include"));
+    const bench_c = b.addLibrary(.{ .linkage = .dynamic, .name = "bench_c", .root_module = bench_c_module });
+    bench_c.linker_allow_shlib_undefined = true;
+    if (target.result.os.tag == .windows) bench_c_module.addObjectFile(addon_api.nodeImportLibrary(b, b, target));
+
+    const bench_run = b.addSystemCommand(&.{"node"});
+    bench_run.addFileArg(b.path("bench/run.mjs"));
+    bench_run.addArg("--zig");
+    bench_run.addFileArg(bench_zig.node_file);
+    bench_run.addArg("--c");
+    bench_run.addFileArg(b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node"));
+    bench_run.addArg("--rs-dir");
+    bench_run.addDirectoryArg(b.path("bench/rs"));
+    bench_run.has_side_effects = true;
+    const bench_step = b.step("bench", "Run the benchmarks (build bench/rs with cargo first to include napi-rs)");
+    bench_step.dependOn(&bench_run.step);
+}

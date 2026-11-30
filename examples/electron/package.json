@@ -1,0 +1,12 @@
+{
+  "name": "napi-zig-example-electron",
+  "version": "0.0.0",
+  "private": true,
+  "description": "An addon with dynamic host binding, for Electron and renamed hosts",
+  "main": "main.cjs",
+  "scripts": {
+    "build": "zig build",
+    "test": "node --test",
+    "start": "electron ."
+  }
+}

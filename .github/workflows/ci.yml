@@ -28,12 +28,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      # Optional test dependencies: the TypeScript check of the generated
-      # declarations and the emnapi runtime for the WebAssembly fixture.
+      # Optional test dependencies: TypeScript (to type-check the generated
+      # declarations) and the emnapi runtime (for the WebAssembly example).
       - run: npm install
-        working-directory: examples/basic
-      - run: npm install
-        working-directory: test/wasm
       - name: Zig unit tests, compile-error fixtures, Node.js end-to-end tests
         run: zig build test --summary all
       - name: Release modes
@@ -51,7 +48,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig fmt --check build.zig src examples test bench cli/template
+      - run: zig fmt --check build.zig build src examples tests bench cli/template
       - name: Generated Node-API wrappers are up to date
         run: python3 tools/gen_c_wrappers.py --check
 

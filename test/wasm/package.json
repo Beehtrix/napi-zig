@@ -1,9 +1,0 @@
-{
-  "name": "napi-zig-wasm-test",
-  "private": true,
-  "description": "Runtime needed to load the experimental WebAssembly build",
-  "devDependencies": {
-    "@emnapi/core": "^1.4.0",
-    "@emnapi/runtime": "^1.4.0"
-  }
-}

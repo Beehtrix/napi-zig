@@ -1,0 +1,164 @@
+//! Binary data: `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const c = @import("napi-sys");
+const Env = @import("../core/env.zig").Env;
+const Error = @import("../core/env.zig").Error;
+
+/// A Node.js `Buffer` (any `Uint8Array` is accepted as input).
+///
+/// As a parameter, `data` is a zero-copy view of the JS memory: it is valid
+/// for the duration of the call only (copy it before handing it to another
+/// thread). As a return value, `data` is copied into a new `Buffer`.
+pub const Buffer = struct {
+    data: []u8,
+
+    pub const napi_ts = .{ .literal = "Buffer" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Buffer {
+        var is_buffer = false;
+        try env.check(c.napi_is_buffer(env.raw, raw, &is_buffer));
+        if (!is_buffer) return env.throw(.type_error, "expected a Buffer or Uint8Array", .{});
+        var ptr: ?*anyopaque = null;
+        var len: usize = 0;
+        try env.check(c.napi_get_buffer_info(env.raw, raw, &ptr, &len));
+        return .{ .data = bytes(ptr, len) };
+    }
+
+    pub fn toNapi(self: Buffer, env: Env) Error!c.napi_value {
+        var result: c.napi_value = null;
+        try env.check(c.napi_create_buffer_copy(env.raw, self.data.len, self.data.ptr, null, &result));
+        return result;
+    }
+};
+
+/// A `Buffer` result that hands its memory to JS without copying.
+///
+/// `data` must have been allocated with `allocator` and must stay untouched
+/// by Zig afterwards: it is freed with `allocator` when the JS `Buffer` is
+/// garbage collected, possibly long after the call. Do not use the per-call
+/// arena here; `napi.allocator` is the usual choice.
+///
+/// Runtimes that forbid external buffers (Electron's sandboxed pointers)
+/// transparently get a copy instead.
+pub const OwnedBuffer = struct {
+    data: []u8,
+    allocator: Allocator,
+
+    pub const napi_ts = .{ .literal = "Buffer" };
+
+    const Owner = struct {
+        data: []u8,
+        allocator: Allocator,
+
+        fn finalize(_: c.napi_env, _: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void {
+            const owner: *Owner = @ptrCast(@alignCast(hint.?));
+            const allocator = owner.allocator;
+            allocator.free(owner.data);
+            allocator.destroy(owner);
+        }
+    };
+
+    pub fn toNapi(self: OwnedBuffer, env: Env) Error!c.napi_value {
+        var result: c.napi_value = null;
+        if (self.data.len == 0) {
+            self.allocator.free(self.data);
+            try env.check(c.napi_create_buffer(env.raw, 0, null, &result));
+            return result;
+        }
+        const owner = self.allocator.create(Owner) catch {
+            self.allocator.free(self.data);
+            return error.OutOfMemory;
+        };
+        owner.* = .{ .data = self.data, .allocator = self.allocator };
+        const status = c.napi_create_external_buffer(env.raw, self.data.len, self.data.ptr, &Owner.finalize, owner, &result);
+        if (status == .ok) return result;
+        // Not handed over: fall back to copying where externals are not
+        // allowed, and release our side either way.
+        defer Owner.finalize(null, null, owner);
+        if (status != .no_external_buffers_allowed) try env.check(status);
+        try env.check(c.napi_create_buffer_copy(env.raw, self.data.len, self.data.ptr, null, &result));
+        return result;
+    }
+};
+
+/// A JS `ArrayBuffer`. Same borrowing rules as `Buffer`.
+pub const ArrayBuffer = struct {
+    data: []u8,
+
+    pub const napi_ts = .{ .literal = "ArrayBuffer" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!ArrayBuffer {
+        var is_ab = false;
+        try env.check(c.napi_is_arraybuffer(env.raw, raw, &is_ab));
+        if (!is_ab) return env.throw(.type_error, "expected an ArrayBuffer", .{});
+        var ptr: ?*anyopaque = null;
+        var len: usize = 0;
+        try env.check(c.napi_get_arraybuffer_info(env.raw, raw, &ptr, &len));
+        return .{ .data = bytes(ptr, len) };
+    }
+
+    pub fn toNapi(self: ArrayBuffer, env: Env) Error!c.napi_value {
+        var result: c.napi_value = null;
+        var ptr: ?*anyopaque = null;
+        try env.check(c.napi_create_arraybuffer(env.raw, self.data.len, &ptr, &result));
+        if (self.data.len != 0) @memcpy(bytes(ptr, self.data.len), self.data);
+        return result;
+    }
+};
+
+fn bytes(ptr: ?*anyopaque, len: usize) []u8 {
+    if (len == 0 or ptr == null) return &.{};
+    return @as([*]u8, @ptrCast(ptr.?))[0..len];
+}
+
+/// A JS typed array with element type `T` (`TypedArray(f64)` is a
+/// `Float64Array`). Same borrowing rules as `Buffer`.
+pub fn TypedArray(comptime T: type) type {
+    const kind: c.napi_typedarray_type, const ts_name: []const u8 = switch (T) {
+        i8 => .{ .int8_array, "Int8Array" },
+        u8 => .{ .uint8_array, "Uint8Array" },
+        i16 => .{ .int16_array, "Int16Array" },
+        u16 => .{ .uint16_array, "Uint16Array" },
+        i32 => .{ .int32_array, "Int32Array" },
+        u32 => .{ .uint32_array, "Uint32Array" },
+        f32 => .{ .float32_array, "Float32Array" },
+        f64 => .{ .float64_array, "Float64Array" },
+        i64 => .{ .bigint64_array, "BigInt64Array" },
+        u64 => .{ .biguint64_array, "BigUint64Array" },
+        else => @compileError("napi: no typed array with element type '" ++ @typeName(T) ++ "'"),
+    };
+    return struct {
+        data: []T,
+
+        const Self = @This();
+        pub const napi_ts = .{ .literal = ts_name };
+
+        pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
+            var is_ta = false;
+            try env.check(c.napi_is_typedarray(env.raw, raw, &is_ta));
+            if (!is_ta) return env.throw(.type_error, "expected a " ++ ts_name, .{});
+            var actual: c.napi_typedarray_type = undefined;
+            var len: usize = 0;
+            var ptr: ?*anyopaque = null;
+            try env.check(c.napi_get_typedarray_info(env.raw, raw, &actual, &len, &ptr, null, null));
+            if (actual != kind and !(T == u8 and actual == .uint8_clamped_array)) {
+                return env.throw(.type_error, "expected a " ++ ts_name, .{});
+            }
+            if (len == 0 or ptr == null) return .{ .data = &.{} };
+            return .{ .data = @as([*]T, @ptrCast(@alignCast(ptr.?)))[0..len] };
+        }
+
+        pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
+            var buffer: c.napi_value = null;
+            var ptr: ?*anyopaque = null;
+            const byte_len = self.data.len * @sizeOf(T);
+            try env.check(c.napi_create_arraybuffer(env.raw, byte_len, &ptr, &buffer));
+            if (byte_len != 0) @memcpy(bytes(ptr, byte_len), std.mem.sliceAsBytes(self.data));
+            var result: c.napi_value = null;
+            try env.check(c.napi_create_typedarray(env.raw, kind, self.data.len, buffer, 0, &result));
+            return result;
+        }
+    };
+}

@@ -1,0 +1,23 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dtsPath } from '../load.mjs'
+import { typecheck } from '../../../tests/typecheck.mjs'
+
+test('index.d.ts is generated with names and docs from the source', () => {
+  const dts = readFileSync(dtsPath, 'utf8')
+  assert.match(dts, /constructor\(start: number, name\?: string \| null\)/)
+  assert.match(dts, /readonly name: string/)
+  assert.match(dts, /static withStep\(start: number, step: number\): Counter/)
+  assert.match(dts, /export declare class Dog extends Animal \{/)
+  assert.match(dts, /readonly isFreezing: boolean/)
+  assert.doesNotMatch(dts, /_allocator/)
+})
+
+test('index.d.ts type-checks real usage', async (t) => {
+  const usage = fileURLToPath(new URL('../types/usage.ts', import.meta.url))
+  const diagnostics = await typecheck(usage, 'class', dtsPath)
+  if (diagnostics === null) return t.skip('typescript is not installed (npm install at the repository root)')
+  assert.deepEqual(diagnostics, [])
+})

@@ -1,0 +1,54 @@
+// Type-level test: this file must compile against the generated index.d.ts.
+// `test/types.test.mjs` runs the TypeScript compiler over it.
+import * as addon from 'basic'
+import type { Color, Point, Rect, Shape } from 'basic'
+
+export const version: string = addon.VERSION
+export const total: number = addon.sum(1, 2)
+export const big: bigint = addon.factorial(20)
+export const greeting: string = addon.greet('zig')
+export const words: string[] = addon.splitWords('a b')
+export const maybeIndex: number | null = addon.findIndex([1, 2], 2)
+export const fallback: number = addon.orDefault()
+export const withNull: number = addon.orDefault(null, 3)
+
+const point: Point = { x: 1, y: 2 }
+const labelled: Point = addon.midpoint(point, { x: 3, y: 4, label: 'b' })
+const rect: Rect = { topLeft: point, bottomRight: labelled }
+export const area: number = addon.rectArea({ ...rect, fillColor: 'green' })
+export const color: Color = addon.nextColor('red')
+export const shape: Shape = addon.unitSquare()
+export const shapeArea: number = addon.shapeArea({ type: 'circle', value: 2 }) + addon.shapeArea({ type: 'empty' })
+export const [min, max]: [number, number] = addon.minMax([1, 2, 3])
+export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
+
+export const mapped: number[] = addon.mapInts([1, 2], (value: number, index: number) => value + index)
+export const upper: string = addon.callWithGreeting((text) => text.toUpperCase())
+export const anything: unknown = addon.makeObject('key', Symbol('value'))
+
+export const later: Date = addon.addDays(new Date(), 1)
+export const recordTotal: number = addon.sumRecord({ a: 1 })
+export const lengths: Record<string, number> = addon.wordLengths(['a'])
+export const inverted: Map<number, string> = addon.invertMap(new Map([['a', 1]]))
+export const fibs: number[] = [...addon.fibonacci(5)]
+export const wordsIter: IterableIterator<string> = addon.upperWords('a b')
+
+// Mistakes the declarations must catch.
+// @ts-expect-error wrong argument type
+addon.sum('1', 2)
+// @ts-expect-error missing argument
+addon.sum(1)
+// @ts-expect-error not a Color
+addon.nextColor('pink')
+// @ts-expect-error missing field
+addon.midpoint({ x: 1 }, point)
+// @ts-expect-error unknown union tag
+addon.shapeArea({ type: 'hexagon' })
+// @ts-expect-error fixed-size array of the wrong length
+addon.dot([1, 2], [3, 4, 5])
+// @ts-expect-error results are typed
+export const wrong: string = addon.sum(1, 2)
+// @ts-expect-error callback signature is checked
+addon.mapInts([1], (value: string) => 1)
+// @ts-expect-error Map key type is checked
+addon.invertMap(new Map([[1, 1]]))

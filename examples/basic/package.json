@@ -1,16 +1,12 @@
 {
   "name": "napi-zig-example-basic",
-  "version": "0.1.0",
+  "version": "0.0.0",
   "private": true,
-  "description": "Showcase addon for napi-zig",
+  "description": "Functions, strings, structs, enums, unions, errors, callbacks, dates, dictionaries, iterators",
   "main": "zig-out/basic.node",
   "types": "zig-out/index.d.ts",
   "scripts": {
     "build": "zig build",
-    "test": "node test/run.mjs"
-  },
-  "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.6.0"
+    "test": "node --test"
   }
 }

@@ -1,0 +1,12 @@
+{
+  "name": "napi-zig-example-class",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Classes: constructors, methods, accessors, inheritance, references",
+  "main": "zig-out/class.node",
+  "types": "zig-out/index.d.ts",
+  "scripts": {
+    "build": "zig build",
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,10 @@
+.{
+    .name = .example_class,
+    .version = "0.0.0",
+    .fingerprint = 0xf3755f3e593d1451,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .napi = .{ .path = "../.." },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

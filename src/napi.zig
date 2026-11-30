@@ -12,47 +12,50 @@
 
 const std = @import("std");
 
-/// Raw Node-API C ABI, for anything the wrappers do not cover yet.
-pub const c = @import("c.zig");
-pub const config = @import("config.zig");
+/// Raw Node-API C ABI, for anything the wrappers do not cover yet. This is
+/// the `napi-sys` module, which can also be imported on its own.
+pub const sys = @import("napi-sys");
+/// Alias of `sys` (its name before 1.1).
+pub const c = sys;
+pub const config = @import("core/config.zig");
 
-pub const Env = @import("env.zig").Env;
-pub const Error = @import("env.zig").Error;
-pub const ErrorKind = @import("env.zig").ErrorKind;
-pub const Value = @import("value.zig").Value;
-pub const Ref = @import("value.zig").Ref;
-pub const This = @import("value.zig").This;
+pub const Env = @import("core/env.zig").Env;
+pub const Error = @import("core/env.zig").Error;
+pub const ErrorKind = @import("core/env.zig").ErrorKind;
+pub const Value = @import("core/value.zig").Value;
+pub const Ref = @import("core/value.zig").Ref;
+pub const This = @import("core/value.zig").This;
 
-pub const Buffer = @import("types.zig").Buffer;
-pub const ArrayBuffer = @import("types.zig").ArrayBuffer;
-pub const TypedArray = @import("types.zig").TypedArray;
-pub const BigInt = @import("types.zig").BigInt;
-pub const Function = @import("types.zig").Function;
-pub const OwnedBuffer = @import("types.zig").OwnedBuffer;
-pub const Date = @import("types.zig").Date;
-pub const Record = @import("types.zig").Record;
-pub const Map = @import("types.zig").Map;
+pub const Buffer = @import("types/buffer.zig").Buffer;
+pub const ArrayBuffer = @import("types/buffer.zig").ArrayBuffer;
+pub const TypedArray = @import("types/buffer.zig").TypedArray;
+pub const BigInt = @import("types/bigint.zig").BigInt;
+pub const Function = @import("types/js_function.zig").Function;
+pub const OwnedBuffer = @import("types/buffer.zig").OwnedBuffer;
+pub const Date = @import("types/date.zig").Date;
+pub const Record = @import("types/collections.zig").Record;
+pub const Map = @import("types/collections.zig").Map;
 
-pub const Promise = @import("promise.zig").Promise;
-pub const Deferred = @import("promise.zig").Deferred;
+pub const Promise = @import("async/promise.zig").Promise;
+pub const Deferred = @import("async/promise.zig").Deferred;
 
-pub const Async = @import("async.zig").Async;
-pub const AbortSignal = @import("async.zig").AbortSignal;
-pub const CancelToken = @import("async.zig").CancelToken;
-pub const Iterator = @import("iterator.zig").Iterator;
-pub const ThreadsafeFunction = @import("tsfn.zig").ThreadsafeFunction;
-pub const Class = @import("class.zig").Class;
-pub const Reference = @import("class.zig").Reference;
+pub const Async = @import("async/work.zig").Async;
+pub const AbortSignal = @import("async/work.zig").AbortSignal;
+pub const CancelToken = @import("async/work.zig").CancelToken;
+pub const Iterator = @import("types/iterator.zig").Iterator;
+pub const ThreadsafeFunction = @import("async/threadsafe_function.zig").ThreadsafeFunction;
+pub const Class = @import("binding/class.zig").Class;
+pub const Reference = @import("binding/class.zig").Reference;
 
-pub const module = @import("module.zig").module;
+pub const module = @import("binding/module.zig").module;
 
-pub const convert = @import("convert.zig");
+pub const convert = @import("convert/convert.zig");
 pub const fromJs = convert.fromJs;
 pub const toJs = convert.toJs;
-pub const jsName = @import("naming.zig").jsName;
+pub const jsName = @import("core/naming.zig").jsName;
 
 /// `.d.ts` generation (comptime); used by the build step.
-pub const typegen = @import("typegen.zig");
+pub const typegen = @import("typegen/typegen.zig");
 
 /// The allocator napi-zig uses internally. See `config.allocator`.
 pub const allocator = config.allocator;
@@ -69,7 +72,7 @@ test "c.zig only declares symbols that Node.js exports" {
     var checked: usize = 0;
     inline for (@typeInfo(c.sig).@"struct".decl_names) |name| {
         if (!exported.contains(name)) {
-            std.debug.print("src/c.zig declares '{s}', which node does not export\n", .{name});
+            std.debug.print("src/sys/sys.zig declares '{s}', which node does not export\n", .{name});
             return error.UnknownSymbol;
         }
         // Every signature has its generated wrapper.
@@ -80,8 +83,8 @@ test "c.zig only declares symbols that Node.js exports" {
 }
 
 test {
-    _ = @import("naming.zig");
-    _ = @import("typegen.zig");
-    _ = @import("tsfn.zig");
-    _ = @import("function.zig");
+    _ = @import("core/naming.zig");
+    _ = @import("typegen/typegen.zig");
+    _ = @import("async/threadsafe_function.zig");
+    _ = @import("binding/function.zig");
 }
