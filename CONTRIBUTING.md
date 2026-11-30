@@ -122,8 +122,9 @@ Add a `CHANGELOG.md` entry under the next version.
    `main`.
 2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.2.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
-   publishes `@hunghg255/napi-zig-cli` when the `NPM_TOKEN` secret is set. Pushing a
-   `v*` tag yourself does the same minus the tag creation.
+   publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
+   token: the package's npm settings trust `release.yml` of this repository).
+   Pushing a `v*` tag yourself does the same minus the tag creation.
 
 ## Reporting bugs and asking for features
 
