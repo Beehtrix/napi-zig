@@ -54,12 +54,14 @@ describe('Async(T)', () => {
 
   test('works in worker threads', async () => {
     const { Worker } = await import('node:worker_threads')
-    const { addonPath } = await import('../load.mjs')
+    const { addonPath, wasmLoaderPath } = await import('../load.mjs')
     const fib = await new Promise((resolve, reject) => {
       const worker = new Worker(
         `const { parentPort, workerData } = require('node:worker_threads')
-         require(workerData).fibAsync(10).then((fib) => parentPort.postMessage(fib))`,
-        { eval: true, workerData: addonPath },
+         // (A wasm build: an instance of the module per worker.)
+         const addon = workerData.wasmLoaderPath ? require(workerData.wasmLoaderPath)(workerData.addonPath) : require(workerData.addonPath)
+         addon.fibAsync(10).then((fib) => parentPort.postMessage(fib))`,
+        { eval: true, workerData: { addonPath, wasmLoaderPath } },
       )
       worker.once('message', resolve)
       worker.once('error', reject)

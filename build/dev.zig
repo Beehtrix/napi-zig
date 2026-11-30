@@ -106,13 +106,11 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         else
             "import";
         electron.installTo(b, if (variant.binding == .import) example_step else dynamic_step, .{ .custom = variant.dir });
-        const tests = nodeTests(b, "examples/electron/test", electron);
-        tests.setEnvironmentVariable("NAPI_ZIG_EXPECT_BINDING", expected);
+        const env: SuiteEnv = &.{b.fmt("NAPI_ZIG_EXPECT_BINDING={s}", .{expected})};
+        const tests = nodeTestsWith(b, "examples/electron/test", electron, env);
         (if (variant.binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
         inline for (.{ "bun", "deno" }) |runtime| {
-            const runtime_tests = runtimeTests(b, runtime, "examples/electron/test", electron);
-            runtime_tests.setEnvironmentVariable("NAPI_ZIG_EXPECT_BINDING", expected);
-            @field(runtime_steps, runtime).dependOn(&runtime_tests.step);
+            @field(runtime_steps, runtime).dependOn(&runtimeTestsWith(b, runtime, "examples/electron/test", electron, env).step);
         }
         if (variant.in_electron) electron_run.addPrefixedFileArg(b.fmt("{s}=", .{expected}), electron.node_file);
     }
@@ -127,10 +125,20 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     test_step.dependOn(wasm_test_step);
 }
 
-/// `node tests/run.mjs <test-dir> <addon> [index.d.ts]`
+/// `NAME=value` for a suite, passed as `--env=NAME=value`. (Not with
+/// `setEnvironmentVariable`: that snapshots the whole environment when the
+/// build is configured, and the runners look up Bun and Deno in it.)
+const SuiteEnv = []const []const u8;
+
+/// `node tests/run.mjs [--env=...] <test-dir> <addon> [index.d.ts]`
 fn nodeTests(b: *std.Build, test_dir: []const u8, example: *const addon_api.Addon) *std.Build.Step.Run {
+    return nodeTestsWith(b, test_dir, example, &.{});
+}
+
+fn nodeTestsWith(b: *std.Build, test_dir: []const u8, example: *const addon_api.Addon, env: SuiteEnv) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{"node"});
     run.addFileArg(b.path("tests/run.mjs"));
+    for (env) |entry| run.addArg(b.fmt("--env={s}", .{entry}));
     run.addDirectoryArg(b.path(test_dir));
     run.addFileArg(example.node_file);
     if (example.dts_file) |dts| run.addFileArg(dts);
@@ -140,10 +148,15 @@ fn nodeTests(b: *std.Build, test_dir: []const u8, example: *const addon_api.Addo
 
 const RuntimeSteps = struct { bun: *std.Build.Step, deno: *std.Build.Step };
 
-/// `node tests/runtime.mjs <bun|deno> <test-dir> <addon> [index.d.ts]`
+/// `node tests/runtime.mjs [--env=...] <bun|deno> <test-dir> <addon> [index.d.ts]`
 fn runtimeTests(b: *std.Build, runtime: []const u8, test_dir: []const u8, example: *const addon_api.Addon) *std.Build.Step.Run {
+    return runtimeTestsWith(b, runtime, test_dir, example, &.{});
+}
+
+fn runtimeTestsWith(b: *std.Build, runtime: []const u8, test_dir: []const u8, example: *const addon_api.Addon, env: SuiteEnv) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{"node"});
     run.addFileArg(b.path("tests/runtime.mjs"));
+    for (env) |entry| run.addArg(b.fmt("--env={s}", .{entry}));
     run.addArg(runtime);
     run.addDirectoryArg(b.path(test_dir));
     run.addFileArg(example.node_file);
@@ -322,12 +335,47 @@ fn addWasm(b: *std.Build, runtime_steps: RuntimeSteps) *std.Build.Step {
     });
     threads.installTo(b, wasm_step, .{ .custom = "examples/wasm-threads" });
 
-    const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
+    const wasm_test_step = b.step("test-wasm", "Run the WebAssembly examples, and the native examples' suites built for WebAssembly, under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm-threads/test", threads).step);
     inline for (.{ "bun", "deno" }) |runtime| {
         @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/wasm/test", wasm).step);
         @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/wasm-threads/test", threads).step);
+    }
+
+    // The native examples' own suites against WebAssembly builds of the
+    // same sources (their load.mjs loads a .wasm through the loader named
+    // by NAPI_ZIG_WASM_LOADER): everything but threads single-threaded,
+    // and the async example - Async, ThreadsafeFunction, streams - on the
+    // threaded target. The examples and their .d.ts are built for wasm.
+    const WasmSuite = struct { name: []const u8, threaded: bool };
+    const wasm_suites = [_]WasmSuite{
+        .{ .name = "basic", .threaded = false },
+        .{ .name = "class", .threaded = false },
+        .{ .name = "buffer", .threaded = false },
+        .{ .name = "async", .threaded = true },
+    };
+    for (wasm_suites) |suite| {
+        const example = addAddonFrom(b, b, .{
+            .name = suite.name,
+            .root_source_file = b.path(b.fmt("examples/{s}/src/lib.zig", .{suite.name})),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .wasi,
+                .cpu_features_add = if (suite.threaded) std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }) else .empty,
+            }),
+            .optimize = .small,
+            .napi = undefined,
+        });
+        example.installTo(b, wasm_step, .{ .custom = b.fmt("examples-wasm/{s}", .{suite.name}) });
+        // (Resolved by load.mjs, relative to the example.)
+        const loader = if (suite.threaded) "../wasm-threads/load.cjs" else "../wasm/load.cjs";
+        const test_dir = b.fmt("examples/{s}/test", .{suite.name});
+        const env: SuiteEnv = &.{b.fmt("NAPI_ZIG_WASM_LOADER={s}", .{loader})};
+        wasm_test_step.dependOn(&nodeTestsWith(b, test_dir, example, env).step);
+        inline for (.{ "bun", "deno" }) |runtime| {
+            @field(runtime_steps, runtime).dependOn(&runtimeTestsWith(b, runtime, test_dir, example, env).step);
+        }
     }
 
     // Both modules in headless Chromium, Firefox and WebKit (whichever

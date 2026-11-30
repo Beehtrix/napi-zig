@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, gc, runtime } from '../load.mjs'
+import { addon, gc, runtime, wasm } from '../load.mjs'
 
 const { Temperature, Animal, Dog, Leash } = addon
 
@@ -56,9 +56,9 @@ describe('inheritance', () => {
     // Known limitation: V8 under Node.js ties each native method to its own
     // class, so the base's function objects cannot be borrowed for a derived
     // instance. (Derived instances get their own copies of inherited
-    // methods.) Bun and Deno do not, and napi-zig's own receiver check
-    // accepts a derived instance.
-    if (runtime === 'node') {
+    // methods.) Bun, Deno and emnapi (WebAssembly) do not, and napi-zig's
+    // own receiver check accepts a derived instance.
+    if (runtime === 'node' && !wasm) {
       assert.throws(() => Animal.prototype.describe.call(new Dog('Rex')), TypeError)
     } else {
       assert.equal(Animal.prototype.describe.call(new Dog('Rex')), 'Rex has 4 legs')

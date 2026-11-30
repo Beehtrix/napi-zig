@@ -16,6 +16,17 @@ pub fn fillBuffer(target: napi.Buffer, value: u8) void {
     @memset(target.data, value);
 }
 
+/// Negates a typed array in place.
+pub fn negateInPlace(values: napi.TypedArray(f64)) void {
+    for (values.data) |*v| v.* = -v.*;
+}
+
+/// Fills an `ArrayBuffer` in place, or only the first `count` bytes.
+pub fn fillArrayBuffer(buffer: napi.ArrayBuffer, value: u8, count: ?u32) void {
+    const n = @min(buffer.data.len, count orelse buffer.data.len);
+    @memset(buffer.data[0..n], value);
+}
+
 pub fn sumFloat64(values: napi.TypedArray(f64)) f64 {
     var total: f64 = 0;
     for (values.data) |v| total += v;

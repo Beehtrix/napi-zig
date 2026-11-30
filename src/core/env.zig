@@ -25,9 +25,11 @@ pub const Env = struct {
                 return env.throw(.@"error", "the Node-API function '{s}' is not available in this host", .{name});
             }
             var msg: [*:0]const u8 = "Node-API call failed";
-            // emnapi implements this one in C, which a pure Zig build does
-            // not link; fall back to the generic message there.
-            if (!comptime @import("builtin").cpu.arch.isWasm()) {
+            if (comptime @import("builtin").cpu.arch.isWasm()) {
+                // emnapi implements napi_get_last_error_info in C, which a
+                // pure Zig build does not link: name the status instead.
+                msg = statusMessage(status);
+            } else {
                 var info: ?*const c.napi_extended_error_info = null;
                 _ = c.napi_get_last_error_info(env.raw, &info);
                 if (info) |i| msg = i.error_message orelse msg;
@@ -48,6 +50,14 @@ pub const Env = struct {
             };
         }
         return error.PendingException;
+    }
+
+    /// "Node-API call failed (napi_<status>)".
+    fn statusMessage(status: c.napi_status) [*:0]const u8 {
+        switch (status) {
+            inline else => |tag| return "Node-API call failed (napi_" ++ @tagName(tag) ++ ")",
+            _ => return "Node-API call failed",
+        }
     }
 
     pub fn isExceptionPending(env: Env) bool {

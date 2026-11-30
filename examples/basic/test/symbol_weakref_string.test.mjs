@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, gc } from '../load.mjs'
+import { addon, gc, wasm } from '../load.mjs'
 
 async function collectUntil(condition) {
   for (let attempt = 0; attempt < 40 && !condition(); attempt++) {
@@ -49,7 +49,16 @@ describe('WeakRef', () => {
       addon.observe({ name: 'short-lived' })
     })()
     // Usually still there right away, and gone after a collection.
-    assert.ok(await collectUntil(() => addon.observedName() === null), 'the target should be collected')
+    if (wasm) {
+      // emnapi's weak references are JS WeakRefs, and WeakRef.deref()
+      // keeps its target alive at least until the current job is over (on
+      // Node.js in practice until later): asking every round would keep
+      // it alive. Collect first, then ask.
+      await collectUntil(() => false)
+      assert.equal(addon.observedName(), null, 'the target should be collected')
+    } else {
+      assert.ok(await collectUntil(() => addon.observedName() === null), 'the target should be collected')
+    }
   })
 
   test('derefs to the live object', async () => {

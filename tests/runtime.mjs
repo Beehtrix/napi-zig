@@ -1,7 +1,7 @@
 // Runs an example's test suite under another JS runtime that implements
 // Node-API, used by `zig build test-bun` / `test-deno`:
 //
-//     node tests/runtime.mjs <bun|deno> <test-dir> <addon> [index.d.ts]
+//     node tests/runtime.mjs [--env=NAME=value...] <bun|deno> <test-dir> <addon> [index.d.ts]
 //
 // The suites are the ones `tests/run.mjs` runs under Node.js: they are
 // written against `node:test`, which both `bun test` and `deno test` run
@@ -10,11 +10,18 @@
 // --no-save bun deno`); without it the suite is skipped, not failed
 // (unless NAPI_ZIG_REQUIRE_RUNTIME is set).
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { existsSync, readdirSync } from 'node:fs'
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const [runtime, testDir, addon, dts] = process.argv.slice(2)
+// (`--env`: more variables for the suite, as for tests/run.mjs.)
+const argv = process.argv.slice(2)
+for (const arg of argv.filter((a) => a.startsWith('--env='))) {
+  const [name, ...value] = arg.slice('--env='.length).split('=')
+  process.env[name] = value.join('=')
+}
+const [runtime, testDir, addon, dts] = argv.filter((a) => !a.startsWith('--env='))
 if (!['bun', 'deno'].includes(runtime) || !testDir || !addon) {
   console.error('usage: node tests/runtime.mjs <bun|deno> <test-dir> <addon> [index.d.ts]')
   process.exit(2)
@@ -35,6 +42,16 @@ function findExecutable(name) {
   return null
 }
 
+// A WebAssembly build of an example is loaded through emnapi, an optional
+// dev dependency (`npm install` at the repository root): skip without it.
+if (addon.endsWith('.wasm')) {
+  try {
+    createRequire(import.meta.url)('@emnapi/core')
+  } catch {
+    console.log(`emnapi is not installed; skipping ${testDir} against ${addon} (npm install)`)
+    process.exit(0)
+  }
+}
 const executable = findExecutable(runtime)
 if (!executable) {
   // CI sets NAPI_ZIG_REQUIRE_RUNTIME so that a broken setup is not a pass.

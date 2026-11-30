@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { Worker } from 'node:worker_threads'
-import { addon, addonPath, gc } from '../load.mjs'
+import { addon, addonPath, gc, wasmLoaderPath } from '../load.mjs'
 
 const { Counter, Vec2 } = addon
 
@@ -102,11 +102,12 @@ describe('classes', () => {
     const results = await Promise.all([1, 2].map((id) => new Promise((resolve, reject) => {
       const worker = new Worker(
         `const { parentPort, workerData } = require('node:worker_threads')
-         const addon = require(workerData.addonPath)
+         // (A wasm build: an instance of the module per worker, as emnapi does.)
+         const addon = workerData.wasmLoaderPath ? require(workerData.wasmLoaderPath)(workerData.addonPath) : require(workerData.addonPath)
          const counter = addon.Counter.withStep(workerData.id, 10)
          counter.inc()
          parentPort.postMessage({ value: counter.value })`,
-        { eval: true, workerData: { addonPath, id } },
+        { eval: true, workerData: { addonPath, wasmLoaderPath, id } },
       )
       worker.once('message', resolve)
       worker.once('error', reject)

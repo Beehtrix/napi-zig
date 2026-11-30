@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { addon, addonPath, runtime } from '../load.mjs'
+import { addon, addonPath, runtime, wasmLoaderPath } from '../load.mjs'
 
 test('the binding mode matches the platform', () => {
   const binding = addon.hostBinding()
@@ -26,7 +26,11 @@ test('loads in a host executable that is not called node', { timeout: 120_000 },
     const load = runtime === 'deno'
       ? `(await import('node:module')).createRequire(import.meta.url)`
       : 'require'
-    const script = `const a = ${load}(${JSON.stringify(addonPath)}); console.log(JSON.stringify([a.sum(40, 2), a.hostBinding(), a.hostSource()]))`
+    // (A wasm build goes through its loader, which the renamed host runs.)
+    const loaded = wasmLoaderPath
+      ? `${load}(${JSON.stringify(wasmLoaderPath)})(${JSON.stringify(addonPath)})`
+      : `${load}(${JSON.stringify(addonPath)})`
+    const script = `const a = ${loaded}; console.log(JSON.stringify([a.sum(40, 2), a.hostBinding(), a.hostSource()]))`
     const result = spawnSync(host, runtime === 'deno' ? ['eval', script] : ['-e', script], { encoding: 'utf8' })
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(JSON.parse(result.stdout), [42, addon.hostBinding(), addon.hostSource()])

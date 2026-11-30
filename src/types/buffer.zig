@@ -29,6 +29,11 @@ pub const Buffer = struct {
         return .{ .data = bytes(ptr, len) };
     }
 
+    /// WebAssembly: what the call wrote into `data` reaches JS.
+    pub fn napiWriteBack(self: Buffer, env: Env, raw: c.napi_value) void {
+        syncBack(env, raw, self.data.len);
+    }
+
     pub fn toNapi(self: Buffer, env: Env) Error!c.napi_value {
         var result: c.napi_value = null;
         try env.check(c.napi_create_buffer_copy(env.raw, self.data.len, self.data.ptr, null, &result));
@@ -102,6 +107,11 @@ pub const ArrayBuffer = struct {
         return .{ .data = bytes(ptr, len) };
     }
 
+    /// WebAssembly: what the call wrote into `data` reaches JS.
+    pub fn napiWriteBack(self: ArrayBuffer, env: Env, raw: c.napi_value) void {
+        syncBack(env, raw, self.data.len);
+    }
+
     pub fn toNapi(self: ArrayBuffer, env: Env) Error!c.napi_value {
         var result: c.napi_value = null;
         var ptr: ?*anyopaque = null;
@@ -120,13 +130,27 @@ fn fill(env: Env, arraybuffer: c.napi_value, ptr: ?*anyopaque, data: []const u8)
         // emnapi keeps the contents of a JS ArrayBuffer outside the wasm
         // memory: `ptr` is a copy in wasm memory that has to be written
         // back explicitly.
-        const sync = @extern(*const fn (c.napi_env, bool, *c.napi_value, usize, usize) callconv(.c) c.napi_status, .{
-            .name = "emnapi_sync_memory",
-            .library_name = "emnapi",
-        });
         var handle = arraybuffer;
-        try env.check(sync(env.raw, false, &handle, 0, data.len));
+        try env.check(emnapiSyncMemory()(env.raw, false, &handle, 0, data.len));
     }
+}
+
+/// emnapi's `emnapi_sync_memory(env, js_to_wasm, &value, offset, len)`:
+/// copies between a JS `ArrayBuffer` (or view) and its copy in wasm memory.
+fn emnapiSyncMemory() *const fn (c.napi_env, bool, *c.napi_value, usize, usize) callconv(.c) c.napi_status {
+    return @extern(*const fn (c.napi_env, bool, *c.napi_value, usize, usize) callconv(.c) c.napi_status, .{
+        .name = "emnapi_sync_memory",
+        .library_name = "emnapi",
+    });
+}
+
+/// WebAssembly: copies the wasm-side contents of an argument (a buffer,
+/// typed array or `ArrayBuffer` passed in from JS) back to JS after the
+/// call. Nothing to do natively, where `data` is the JS memory itself.
+fn syncBack(env: Env, raw: c.napi_value, len: usize) void {
+    if (!builtin.cpu.arch.isWasm() or len == 0) return;
+    var handle = raw;
+    _ = emnapiSyncMemory()(env.raw, false, &handle, 0, len);
 }
 
 fn bytes(ptr: ?*anyopaque, len: usize) []u8 {
@@ -169,6 +193,11 @@ pub fn TypedArray(comptime T: type) type {
             }
             if (len == 0 or ptr == null) return .{ .data = &.{} };
             return .{ .data = @as([*]T, @ptrCast(@alignCast(ptr.?)))[0..len] };
+        }
+
+        /// WebAssembly: what the call wrote into `data` reaches JS.
+        pub fn napiWriteBack(self: Self, env: Env, raw: c.napi_value) void {
+            syncBack(env, raw, self.data.len * @sizeOf(T));
         }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {

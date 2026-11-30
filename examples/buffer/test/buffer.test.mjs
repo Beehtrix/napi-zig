@@ -16,6 +16,26 @@ describe('binary data', () => {
     addon.fillBuffer(buf, 9)
     assert.deepEqual([...buf], [9, 9, 9, 9])
     addon.fillBuffer(Buffer.alloc(0), 1)
+    // A view of part of a buffer: only that part changes.
+    const whole = Buffer.alloc(5)
+    addon.fillBuffer(whole.subarray(1, 3), 7)
+    assert.deepEqual([...whole], [0, 7, 7, 0, 0])
+  })
+
+  test('typed arrays and ArrayBuffers are changed in place', () => {
+    // (On WebAssembly emnapi hands native code a copy in wasm memory;
+    // napi-zig copies it back after the call.)
+    const floats = new Float64Array([1, -2.5, 3])
+    addon.negateInPlace(floats)
+    assert.deepEqual([...floats], [-1, 2.5, -3])
+    const backing = new Float64Array([1, 2, 3, 4])
+    addon.negateInPlace(backing.subarray(1, 3))
+    assert.deepEqual([...backing], [1, -2, -3, 4])
+    const raw = new ArrayBuffer(4)
+    addon.fillArrayBuffer(raw, 9, 2)
+    assert.deepEqual([...new Uint8Array(raw)], [9, 9, 0, 0])
+    addon.fillArrayBuffer(raw, 1)
+    assert.deepEqual([...new Uint8Array(raw)], [1, 1, 1, 1])
   })
 
   test('SIMD loops handle every length', () => {
