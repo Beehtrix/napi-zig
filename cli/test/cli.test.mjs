@@ -1,7 +1,7 @@
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -179,14 +179,16 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
 
     const result = napiZig(['publish', '--dry-run', '--tag', 'next'], project, { NAPI_ZIG_NPM: fakeNpm })
     assert.equal(result.status, 0, result.output)
-    assert.match(result.stdout, /dry run complete, 3 packages checked, nothing was uploaded/)
+    // The host package plus win32-x64; one package when the host is win32-x64.
+    const platforms = readdirSync(join(project, 'npm')).length
+    const total = platforms + 1
+    assert.match(result.stdout, new RegExp(`dry run complete, ${total} packages checked, nothing was uploaded`))
 
     const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-    assert.equal(calls.length, 3)
+    assert.equal(calls.length, total)
     for (const call of calls) assert.deepEqual(call.args, ['publish', '--access', 'public', '--tag', 'next', '--dry-run'])
-    assert.match(calls[0].cwd, /npm[\\/]/)
-    assert.match(calls[1].cwd, /npm[\\/]/)
-    assert.ok(calls[2].cwd.endsWith('hello-zig'), 'the main package goes last')
+    for (const call of calls.slice(0, -1)) assert.match(call.cwd, /npm[\\/]/)
+    assert.ok(calls.at(-1).cwd.endsWith('hello-zig'), 'the main package goes last')
   })
 
   test('publish stops at the first failing package', () => {
