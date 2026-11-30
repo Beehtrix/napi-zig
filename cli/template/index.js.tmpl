@@ -1,5 +1,7 @@
 // Loads the binary for the current platform: a local build if there is one
-// (`napi-zig build`), otherwise the prebuilt optional dependency.
+// (`napi-zig build`), otherwise the prebuilt optional dependency - and where
+// no native binary fits, the WebAssembly build (through emnapi), local or
+// prebuilt.
 'use strict'
 
 const { existsSync } = require('node:fs')
@@ -7,6 +9,9 @@ const { join } = require('node:path')
 
 const ADDON = '{{ADDON_NAME}}'
 const PACKAGE = '{{PACKAGE_NAME}}'
+
+// Threaded first: it can do everything the single-threaded build can.
+const WASM_IDS = ['wasm32-wasi-threads', 'wasm32-wasi']
 
 function targetIds() {
   const { platform, arch } = process
@@ -20,18 +25,29 @@ function targetIds() {
 function load() {
   const ids = targetIds()
   const errors = []
-  for (const id of ids) {
-    const local = join(__dirname, `${ADDON}.${id}.node`)
-    if (existsSync(local)) return require(local)
+  const attempt = (local, id) => {
+    if (existsSync(local)) return { found: true, exports: require(local) }
     try {
-      return require(`${PACKAGE}-${id}`)
+      return { found: true, exports: require(`${PACKAGE}-${id}`) }
     } catch (err) {
       errors.push(err)
+      return { found: false }
     }
   }
+  for (const id of ids) {
+    const result = attempt(join(__dirname, `${ADDON}.${id}.node`), id)
+    if (result.found) return result.exports
+  }
+  // A wasm build's loader sits next to its .wasm (it is the main module of
+  // the wasm package).
+  for (const id of WASM_IDS) {
+    const result = attempt(join(__dirname, `${ADDON}.${id}.cjs`), id)
+    if (result.found) return result.exports
+  }
   throw new Error(
-    `${PACKAGE}: no native binary found for ${ids.join(' / ')}. ` +
-      `Run "napi-zig build", or check that the optional dependency ${PACKAGE}-${ids[0]} is installed.`,
+    `${PACKAGE}: no binary found for ${ids.join(' / ')}, nor a WebAssembly build. ` +
+      `Run "napi-zig build", or check that the optional dependency ${PACKAGE}-${ids[0]} ` +
+      `(or ${PACKAGE}-${WASM_IDS[1]}) is installed.`,
     { cause: errors[0] },
   )
 }

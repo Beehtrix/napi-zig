@@ -29,8 +29,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: binaries
+          # (*.wasm and their loaders: the wasm32-wasi targets, if listed
+          # in "napi.targets".)
           path: |
             *.node
+            *.wasm
+            *.wasm32-wasi*.cjs
             index.d.ts
           if-no-files-found: error
 
