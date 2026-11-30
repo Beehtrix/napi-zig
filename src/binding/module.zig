@@ -30,7 +30,9 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
         .type => {
             const T = @field(Root, name);
             return switch (@typeInfo(T)) {
-                .@"struct" => |s| if (class.isClass(T))
+                .@"struct" => |s| if (@hasDecl(T, "napi_typed"))
+                    .type_only
+                else if (class.isClass(T))
                     .class
                 else if (s.field_names.len > 0 and !s.is_tuple and convert.structKind(T) == .object)
                     .type_only
@@ -50,6 +52,15 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
 fn validateClass(comptime Root: type, comptime T: type) void {
     const type_name = convert.shortName(T);
     if (@hasDecl(T, "init")) function.validate("constructor '" ++ type_name ++ ".init'", @TypeOf(T.init), null, Root);
+    for (class.staticAccessorNames(T)) |name| {
+        const A = class.StaticAccessor(T, name);
+        if (function.jsParamCount(@TypeOf(A.get), null) != 0) @compileError("napi: static getter '" ++ type_name ++ "." ++ name ++ "' must take no JS arguments");
+        function.validate("static getter '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(A.get), null, Root);
+        if (A.has_set) {
+            if (function.jsParamCount(@TypeOf(A.set), null) != 1) @compileError("napi: static setter '" ++ type_name ++ "." ++ name ++ "' must take one JS argument");
+            function.validate("static setter '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(A.set), null, Root);
+        }
+    }
     for (@typeInfo(T).@"struct".decl_names) |name| {
         if (class.memberKind(T, name) == .skip) continue;
         function.validate("method '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(@field(T, name)), T, Root);
@@ -159,7 +170,7 @@ pub fn module(comptime Root: type) void {
                     },
                     .class => blk: {
                         comptime validateClass(Root, @field(Root, name));
-                        break :blk try class.Class(@field(Root, name)).define(env);
+                        break :blk try class.Class(@field(Root, name)).defineIn(env, Root);
                     },
                     .constant => try convert.toJs(env, @field(Root, name)),
                 };

@@ -91,6 +91,15 @@ pub fn fieldAccess(comptime T: type, comptime name: []const u8, comptime F: type
     return if (convert.isPlainData(F)) .read_write else .read_only;
 }
 
+/// The name of the first pub declaration of `Root` that is `T`, if any.
+pub fn exportName(comptime Root: type, comptime T: type) ?[:0]const u8 {
+    for (@typeInfo(Root).@"struct".decl_names) |name| {
+        if (@TypeOf(@field(Root, name)) != type) continue;
+        if (@field(Root, name) == T) return name;
+    }
+    return null;
+}
+
 /// The declared base class of `T`, if any.
 pub fn baseOf(comptime T: type) ?type {
     if (!@hasDecl(T, "napi_extends")) return null;
@@ -125,8 +134,23 @@ pub fn hasAccessor(comptime T: type, comptime js_name: []const u8) bool {
     return false;
 }
 
+/// Names of the static properties declared in `napi_static_accessors`.
+pub fn staticAccessorNames(comptime T: type) []const [:0]const u8 {
+    if (!@hasDecl(T, "napi_static_accessors")) return &.{};
+    return @typeInfo(@TypeOf(T.napi_static_accessors)).@"struct".field_names;
+}
+
+/// A static property: `get` takes no JS argument (it may take a
+/// `napi.Env`), `set` takes the new value.
+pub fn StaticAccessor(comptime T: type, comptime name: []const u8) type {
+    return AccessorOf(T, name, @field(T.napi_static_accessors, name));
+}
+
 pub fn Accessor(comptime T: type, comptime name: []const u8) type {
-    const spec = @field(T.napi_accessors, name);
+    return AccessorOf(T, name, @field(T.napi_accessors, name));
+}
+
+fn AccessorOf(comptime T: type, comptime name: []const u8, comptime spec: anytype) type {
     const Spec = @TypeOf(spec);
     if (!@hasField(Spec, "get")) @compileError("napi: accessor '" ++ name ++ "' of " ++ @typeName(T) ++ " needs a .get function");
     return struct {
@@ -216,7 +240,7 @@ pub fn Class(comptime T: type) type {
 
         fn propertyCount(comptime O: type) usize {
             const s = @typeInfo(O).@"struct";
-            const own = s.field_names.len + s.decl_names.len + accessorNames(O).len;
+            const own = s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len;
             return own + if (baseOf(O)) |B| propertyCount(B) else 0;
         }
 
@@ -224,7 +248,7 @@ pub fn Class(comptime T: type) type {
         /// so they also work on instances of classes derived from `O`.
         fn ownProperties(comptime O: type) []const c.napi_property_descriptor {
             const s = @typeInfo(O).@"struct";
-            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len]c.napi_property_descriptor = undefined;
+            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len]c.napi_property_descriptor = undefined;
             var n: usize = 0;
             for (s.field_names, s.field_types) |name, F| {
                 const access = fieldAccess(O, name, F);
@@ -247,6 +271,16 @@ pub fn Class(comptime T: type) type {
                 };
                 n += 1;
             }
+            for (staticAccessorNames(O)) |name| {
+                const A = StaticAccessor(O, name);
+                list[n] = .{
+                    .utf8name = naming.jsName(name).ptr,
+                    .getter = function.callback(A.get, null),
+                    .setter = if (A.has_set) function.callback(A.set, null) else null,
+                    .attributes = c.napi_enumerable | c.napi_configurable | c.napi_static,
+                };
+                n += 1;
+            }
             for (s.decl_names) |name| {
                 const kind = memberKind(O, name);
                 if (kind == .skip) continue;
@@ -266,6 +300,24 @@ pub fn Class(comptime T: type) type {
 
         /// Defines the class in `env` and returns its constructor.
         pub fn define(env: Env) Error!c.napi_value {
+            return defineAs(env, js_name, null);
+        }
+
+        /// `define`, with the class (and its bases) named after the
+        /// declarations of `Root` that export them. That is what names
+        /// instances of generic types: `pub const IntStack = Stack(i32);`
+        /// is the class `IntStack`.
+        pub fn defineIn(env: Env, comptime Root: type) Error!c.napi_value {
+            return defineAs(env, comptime exportName(Root, T) orelse js_name, Root);
+        }
+
+        /// The class's name in JS, for messages.
+        fn displayName(env: Env) []const u8 {
+            const data = env.instanceData() catch return js_name;
+            return data.constructorName(id) orelse js_name;
+        }
+
+        fn defineAs(env: Env, comptime name: [:0]const u8, comptime Root: ?type) Error!c.napi_value {
             const data = try env.instanceData();
             if (data.findConstructor(id)) |known| {
                 var ctor: c.napi_value = null;
@@ -275,20 +327,20 @@ pub fn Class(comptime T: type) type {
             var ctor: c.napi_value = null;
             try env.check(c.napi_define_class(
                 env.raw,
-                js_name.ptr,
-                js_name.len,
+                name.ptr,
+                name.len,
                 &construct,
                 null,
                 properties.len,
                 &properties,
                 &ctor,
             ));
-            if (Base) |B| try inherit(env, ctor, try Class(B).define(env));
+            if (Base) |B| try inherit(env, ctor, try if (Root) |R| Class(B).defineIn(env, R) else Class(B).define(env));
 
             var ref: c.napi_ref = null;
             try env.check(c.napi_create_reference(env.raw, ctor, 1, &ref));
             errdefer _ = c.napi_delete_reference(env.raw, ref);
-            try data.constructors.append(config.allocator, .{ .id = id, .ref = ref });
+            try data.constructors.append(config.allocator, .{ .id = id, .ref = ref, .name = name });
             return ctor;
         }
 
@@ -324,7 +376,7 @@ pub fn Class(comptime T: type) type {
                     address += class_info.parent_offset;
                 }
             }
-            return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
+            return env.throw(.type_error, "expected an instance of {s}", .{displayName(env)});
         }
 
         /// `unwrap` for the receiver of a method or accessor defined by
@@ -347,14 +399,14 @@ pub fn Class(comptime T: type) type {
                     }
                 }
             }
-            return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
+            return env.throw(.type_error, "expected an instance of {s}", .{displayName(env)});
         }
 
         /// Moves a native value into a new JS instance of the class.
         pub fn wrapNew(env: Env, value: T) Error!c.napi_value {
             const data = try env.instanceData();
             const ref = data.findConstructor(id) orelse
-                return env.throw(.@"error", "class " ++ js_name ++ " is not exported by this module", .{});
+                return env.throw(.@"error", "class {s} is not exported by this module", .{displayName(env)});
             var ctor: c.napi_value = null;
             try env.check(c.napi_get_reference_value(env.raw, ref, &ctor));
 
@@ -381,7 +433,7 @@ pub fn Class(comptime T: type) type {
                 try env.check(c.napi_get_reference_value(env.raw, ref, &result));
                 if (result != null) return result;
             }
-            return env.throw(.@"error", "the returned *" ++ js_name ++ " is not a live JS instance; return the struct by value to create one", .{});
+            return env.throw(.@"error", "the returned *{s} is not a live JS instance; return the struct by value to create one", .{displayName(env)});
         }
 
         /// Every address under which this box can be looked up: the value
@@ -438,7 +490,7 @@ pub fn Class(comptime T: type) type {
             try env.check(c.napi_get_new_target(env.raw, cb_info, &new_target));
             // (Deno reports `undefined` rather than no value for a plain call.)
             if (new_target == null or try env.typeOf(new_target) == .undefined) {
-                return env.throw(.type_error, "Class constructor " ++ js_name ++ " cannot be invoked without 'new'", .{});
+                return env.throw(.type_error, "Class constructor {s} cannot be invoked without 'new'", .{displayName(env)});
             }
 
             const data = try env.instanceData();

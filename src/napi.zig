@@ -52,6 +52,7 @@ pub const Duplex = @import("async/stream.zig").Duplex;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
+pub const Typed = @import("types/typed.zig").Typed;
 pub const ThreadsafeFunction = @import("async/threadsafe_function.zig").ThreadsafeFunction;
 pub const Class = @import("binding/class.zig").Class;
 pub const Reference = @import("binding/class.zig").Reference;

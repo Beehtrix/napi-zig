@@ -143,6 +143,10 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: method 'Image.pixels': return type '[*]u8': '[*]u8' cannot be converted to a JS value." ++ hint,
         },
         .{
+            .file = "bad_static_getter.zig",
+            .expected = "napi: static getter 'Config.default_level' must take no JS arguments",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,

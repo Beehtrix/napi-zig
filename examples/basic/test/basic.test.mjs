@@ -149,6 +149,19 @@ describe('raw values and callbacks', () => {
     assert.deepEqual(addon.makeObject('key', marker), { key: marker, answer: 42 })
   })
 
+  test('napi.Typed: values converted as usual, with a custom TypeScript type', () => {
+    assert.equal(addon.describeValue('hi'), 'string hi')
+    assert.equal(addon.describeValue(2.5), 'number 2.5')
+    assert.equal(addon.describeValue(true), 'true')
+    assert.equal(addon.describeValue(null), 'null')
+    assert.deepEqual(addon.singleton('k', 3), { k: 3 })
+    assert.equal(addon.hexColor(255, 0, 16), '#ff0010')
+    assert.equal(addon.colorOf('green'), 'green')
+    assert.equal(addon.colorOf('transparent'), null)
+    assert.throws(() => addon.colorOf(5), TypeError)
+    assert.throws(() => addon.colorOf('pink'), { code: 'UnknownColor' })
+  })
+
   test('typed JS callbacks', () => {
     assert.deepEqual(addon.mapInts([1, 2, 3], (v, i) => v * 10 + i), [10, 21, 32])
     assert.equal(addon.callWithGreeting((s) => s.toUpperCase()), 'HELLO FROM ZIG')

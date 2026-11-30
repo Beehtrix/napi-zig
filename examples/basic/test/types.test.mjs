@@ -12,6 +12,9 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /export type Color = 'red' \| 'green' \| 'blue'/)
   assert.match(dts, /export interface Rect \{\n {2}topLeft: Point\n {2}bottomRight: Point\n {2}fillColor\?: Color\n\}/)
   assert.match(dts, /export declare function fibonacci\(count: number\): IterableIterator<number>/)
+  assert.match(dts, /export type Describable = string \| number \| boolean \| null\n/)
+  assert.match(dts, /export declare function describeValue\(value: Describable\): string/)
+  assert.match(dts, /export declare function hexColor\(r: number, g: number, b: number\): `#\$\{string\}`/)
 })
 
 test('index.d.ts type-checks real usage', async (t) => {
