@@ -129,6 +129,19 @@ pub const Value = struct {
     }
 };
 
+/// The target of a weak reference (refcount 0), or null once it has been
+/// collected. Node returns a null handle for a collected target, but
+/// emnapi may return a handle to `undefined` between the collection and
+/// its finalization callback; both mean "gone". (A weak reference is only
+/// ever made to an object or function, so `undefined` is never a target.)
+pub fn derefWeak(env: Env, ref: c.napi_ref) ?c.napi_value {
+    var result: c.napi_value = null;
+    if (c.napi_get_reference_value(env.raw, ref, &result) != .ok or result == null) return null;
+    var kind: c.napi_valuetype = .undefined;
+    if (c.napi_typeof(env.raw, result, &kind) != .ok or kind == .undefined) return null;
+    return result;
+}
+
 /// A persistent reference that keeps a JS value alive across native calls.
 /// Must be released with `deinit` on the JS thread.
 pub const Ref = struct {

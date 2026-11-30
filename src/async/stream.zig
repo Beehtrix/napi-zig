@@ -118,6 +118,7 @@ const convert = @import("../convert/convert.zig");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
+const derefWeak = @import("../core/value.zig").derefWeak;
 const step = @import("step.zig");
 const waker = @import("waker.zig");
 const Waker = waker.Waker;
@@ -693,8 +694,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         /// step settles `napi_deferred`s, which are roots of their own.)
         fn root(env: Env, box: *Box, lane: Lane) void {
             const ref = rootOf(box, lane) orelse return;
-            var object: c.napi_value = null;
-            if (c.napi_get_reference_value(env.raw, ref, &object) != .ok or object == null) return;
+            if (derefWeak(env, ref) == null) return;
             if (c.napi_reference_ref(env.raw, ref, null) == .ok) box.rooted.insert(lane);
         }
 
@@ -859,8 +859,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         fn settle(env: Env, box: *Box, slot: Slot, how: std.meta.Tag(step.Outcome), value: c.napi_value) void {
             if (!box.pending.contains(slot)) return;
             box.pending.remove(slot);
-            var owner: c.napi_value = null;
-            if (c.napi_get_reference_value(env.raw, slot.owner(box), &owner) != .ok or owner == null) return;
+            const owner = derefWeak(env, slot.owner(box)) orelse return;
             var pair: c.napi_value = null;
             if (c.napi_get_named_property(env.raw, owner, slot.key().ptr, &pair) != .ok) return;
             var function: c.napi_value = null;
@@ -876,9 +875,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         /// as an error and cleared.
         fn controllerCall(env: Env, controller: c.napi_ref, comptime method: [:0]const u8, arg: ?c.napi_value) Error!void {
             if (controller == null) return;
-            var object: c.napi_value = null;
-            try env.check(c.napi_get_reference_value(env.raw, controller, &object));
-            if (object == null) return;
+            const object = derefWeak(env, controller) orelse return;
             const target: Value = .{ .env = env, .raw = object };
             const function = try target.get(method);
             var ignored: c.napi_value = null;
