@@ -290,6 +290,124 @@ pub fn sumCounters(a: *const Counter, b: *const Counter) i64 {
     return a.value + b.value;
 }
 
+/// A ticket: members keyed by symbols, and per-member attributes (1.8).
+pub const Ticket = struct {
+    id: u32,
+    uses: u32 = 0,
+    closed: bool = false,
+
+    pub const napi_members = .{
+        // `ticket.id = 2` throws in strict code: no setter.
+        .id = .{ .writable = false },
+        // Left out of `for...in` and the like.
+        .uses = .{ .enumerable = false },
+        // Object.prototype.toString.call(ticket) == '[object Ticket]'
+        .tag = .{ .symbol = .to_string_tag },
+        // +ticket, `${ticket}`
+        .toPrimitive = .{ .symbol = .to_primitive },
+        // `for (const n of ticket)`, `[...ticket]`
+        .punches = .{ .symbol = .iterator },
+        // Shared between addons and JS through the symbol registry.
+        .owner = .{ .symbol_for = "napi-zig.example.owner" },
+        // A method that cannot be reassigned, listed by `for...in`.
+        .describe = .{ .writable = false, .enumerable = true },
+        // Named differently in JS.
+        .useOnce = .{ .name = "punch" },
+        // `value instanceof Ticket`, decided here.
+        .isTicket = .{ .symbol = .has_instance },
+    };
+    pub const napi_accessors = .{
+        .tag = .{ .get = getTag },
+        .owner = .{ .get = getOwner, .set = setOwner },
+    };
+
+    var owners: [16]u32 = @splat(0);
+
+    pub fn init(id: u32) Ticket {
+        return .{ .id = id };
+    }
+
+    fn getTag(_: *const Ticket) []const u8 {
+        return "Ticket";
+    }
+
+    fn getOwner(self: *const Ticket) u32 {
+        return owners[self.id % owners.len];
+    }
+
+    fn setOwner(self: *Ticket, owner: u32) void {
+        owners[self.id % owners.len] = owner;
+    }
+
+    pub fn toPrimitive(self: *const Ticket, hint: []const u8) napi.Typed(Primitive, "number | string") {
+        if (std.mem.eql(u8, hint, "string")) return .{ .value = .{ .text = "ticket #" } };
+        return .{ .value = .{ .number = self.id } };
+    }
+
+    pub fn close(self: *Ticket) void {
+        self.closed = true;
+    }
+
+    /// 1, 2, ... up to the number of uses.
+    pub fn punches(self: *const Ticket) napi.Iterator(PunchCount) {
+        return .{ .state = .{ .last = self.uses } };
+    }
+
+    const PunchCount = struct {
+        at: u32 = 0,
+        last: u32,
+
+        pub fn next(self: *PunchCount) ?u32 {
+            if (self.at == self.last) return null;
+            self.at += 1;
+            return self.at;
+        }
+    };
+    pub fn describe(self: *const Ticket, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "ticket {d}, used {d} times", .{ self.id, self.uses });
+    }
+
+    pub fn useOnce(self: *Ticket) !u32 {
+        if (self.closed) return error.Closed;
+        self.uses += 1;
+        return self.uses;
+    }
+
+    /// Instances count as tickets, and so does any object with an own
+    /// numeric `id`.
+    pub fn isTicket(env: napi.Env, this: napi.This, value: napi.Value) !bool {
+        if (try value.typeOf() != .object) return false;
+        // The ordinary check: is `Ticket.prototype` on the prototype chain?
+        const prototype = try this.value.get("prototype");
+        var current = value.raw;
+        while (true) {
+            var next: napi.c.napi_value = null;
+            try env.check(napi.c.napi_get_prototype(env.raw, current, &next));
+            if (try env.typeOf(next) != .object) break;
+            var same = false;
+            try env.check(napi.c.napi_strict_equals(env.raw, next, prototype.raw, &same));
+            if (same) return true;
+            current = next;
+        }
+        var own = false;
+        try env.check(napi.c.napi_has_own_property(env.raw, value.raw, try env.createString("id"), &own));
+        return own and try (try value.get("id")).typeOf() == .number;
+    }
+};
+
+/// What `toPrimitive` returns: a number or a string.
+const Primitive = union(enum) {
+    number: u32,
+    text: []const u8,
+
+    pub fn toNapi(self: Primitive, env: napi.Env) napi.Error!napi.c.napi_value {
+        return switch (self) {
+            .number => |n| napi.toJs(env, n),
+            .text => |t| napi.toJs(env, t),
+        };
+    }
+};
+
 comptime {
     napi.module(@This());
 }

@@ -10,7 +10,7 @@
 // if a test expected to pass fails, a test expected to fail passes (update
 // the manifest), or a file does not complete.
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -41,6 +41,10 @@ const files = readdirSync(testsDir)
   .sort()
 
 const scratch = mkdtempSync(join(tmpdir(), 'napi-rs-compat-'))
+// Some files find the loaded addon by napi-rs's file name
+// (`example.<platform>.node`), so the tests load a copy named that way.
+const loaded = join(scratch, 'example.napi-zig.node')
+copyFileSync(resolve(addon), loaded)
 const rows = []
 let ok = true
 for (const file of files) {
@@ -50,7 +54,7 @@ for (const file of files) {
     ['--expose-gc', '--no-warnings', '--experimental-strip-types', '--import', join(here, 'register.mjs'), join(testsDir, file)],
     {
       cwd: join(here, '..'),
-      env: { ...process.env, NAPI_ZIG_ADDON: resolve(addon), NAPI_RS_COMPAT_RESULTS: out },
+      env: { ...process.env, NAPI_ZIG_ADDON: loaded, NAPI_RS_COMPAT_RESULTS: out },
       encoding: 'utf8',
       timeout: 300_000,
     },
@@ -80,7 +84,10 @@ for (const file of files) {
   }
   rows.push(row)
 }
-rmSync(scratch, { recursive: true, force: true })
+// (On Windows a file can stay busy for a moment after its process exits.)
+try {
+  rmSync(scratch, { recursive: true, force: true, maxRetries: 5 })
+} catch {}
 
 const total = rows.reduce(
   (acc, r) => ({

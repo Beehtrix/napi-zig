@@ -187,7 +187,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         if (access == .none) continue;
         fields[field_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, F, subst),
             .readonly = access == .read_only,
         };
@@ -198,7 +198,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         const A = class.Accessor(T, name);
         fields[field_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
@@ -206,16 +206,18 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
     }
 
     var statics: [class.staticAccessorNames(T).len]Field = undefined;
-    for (class.staticAccessorNames(T), &statics) |name, *slot| {
+    var static_count: usize = 0;
+    for (class.staticAccessorNames(T)) |name| {
         const A = class.StaticAccessor(T, name);
-        slot.* = .{
+        statics[static_count] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = class.memberTsName(T, name) orelse continue,
             .ts = tsTypeIn(Root, A.Type, subst),
             .readonly = !A.has_set,
         };
+        static_count += 1;
     }
-    const final_statics = statics;
+    const final_statics = statics[0..static_count].*;
 
     var methods: [s.decl_names.len]Func = undefined;
     var method_count: usize = 0;
@@ -223,6 +225,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         const kind = class.memberKind(T, name);
         if (kind == .skip) continue;
         methods[method_count] = describeFn(Root, name, @field(T, name), T, subst);
+        methods[method_count].js_name = class.memberTsName(T, name) orelse continue;
         methods[method_count].static = kind == .static_method;
         method_count += 1;
     }

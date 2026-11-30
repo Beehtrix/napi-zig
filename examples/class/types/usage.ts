@@ -68,3 +68,14 @@ asInterface.push('x')
 export const wrongDrain: number[] = drain(strings)
 // @ts-expect-error the interface exists only as a type
 new addon.Stack()
+
+// Members keyed by symbols, renamed and read-only members (1.8).
+const ticket = new addon.Ticket(1)
+export const ticketTag: string = ticket[Symbol.toStringTag]
+export const punched: number = ticket.punch()
+export const punches: number[] = [...ticket]
+export const isTicket: boolean = addon.Ticket[Symbol.hasInstance]({ id: 1 })
+// @ts-expect-error id is read-only
+ticket.id = 2
+// @ts-expect-error renamed: `punch` in JS
+ticket.useOnce()

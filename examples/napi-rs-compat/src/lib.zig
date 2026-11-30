@@ -2149,6 +2149,249 @@ pub fn threadsafeFunctionClosureCapture(value: napi.Captured, tsfn: PassBack) !v
     try napi.spawnDetached(callOnce, .{ PassBack, tsfn, .{value} });
 }
 
+// --- per-member attributes and symbol keys (napi_members, 1.8) --------------------------------
+
+pub const NotWritableClass = struct {
+    name: []u8,
+
+    pub const napi_members = .{ .setName = .{ .writable = false } };
+
+    pub fn init(name: []const u8) !NotWritableClass {
+        return .{ .name = try napi.allocator.dupe(u8, name) };
+    }
+
+    pub fn deinit(self: *NotWritableClass) void {
+        napi.allocator.free(self.name);
+    }
+
+    pub fn setName(self: *NotWritableClass, name: []const u8) !void {
+        const copy = try napi.allocator.dupe(u8, name);
+        napi.allocator.free(self.name);
+        self.name = copy;
+    }
+};
+
+/// napi-rs's static members default to no attributes at all; napi-zig's
+/// to writable and configurable, so each is spelled out.
+pub const StaticPropertyFlags = struct {
+    _unused: u8 = 0,
+
+    pub const napi_members = .{
+        .defaultFlags = .{ .writable = false, .enumerable = false, .configurable = false },
+        .writableConfigurable = .{ .writable = true, .enumerable = false, .configurable = true },
+        .enumerableOnly = .{ .writable = false, .enumerable = true, .configurable = false },
+        .allOff = .{ .writable = false, .enumerable = false, .configurable = false },
+        .create = .{ .writable = true, .enumerable = false, .configurable = false },
+        .instanceNotWritable = .{ .writable = false, .enumerable = true, .configurable = true },
+    };
+
+    pub fn defaultFlags() u32 {
+        return 1;
+    }
+    pub fn writableConfigurable() u32 {
+        return 2;
+    }
+    pub fn enumerableOnly() u32 {
+        return 3;
+    }
+    pub fn allOff() u32 {
+        return 4;
+    }
+    pub fn create() StaticPropertyFlags {
+        return .{};
+    }
+    pub fn instanceNotWritable(_: *const StaticPropertyFlags) u32 {
+        return 5;
+    }
+};
+
+pub const WellKnownSymbolClass = struct {
+    _value: i64,
+    _tag: [64]u8 = undefined,
+    _tag_len: usize = 0,
+    spreadable: bool = false,
+    disposed: bool = false,
+
+    pub const napi_members = .{
+        .tag = .{ .symbol = .to_string_tag },
+        .toPrimitive = .{ .symbol = .to_primitive },
+        .classToPrimitive = .{ .symbol = .to_primitive, .writable = false, .enumerable = false, .configurable = false },
+        .dispose = .{ .symbol = .dispose },
+        .spreadable = .{ .symbol = .is_concat_spreadable },
+    };
+    pub const napi_accessors = .{ .tag = .{ .get = getTag, .set = setTag } };
+
+    pub fn init(value: i64) WellKnownSymbolClass {
+        var self: WellKnownSymbolClass = .{ ._value = value };
+        self.storeTag("WellKnownSymbolClass");
+        return self;
+    }
+
+    fn storeTag(self: *WellKnownSymbolClass, tag: []const u8) void {
+        const n = @min(tag.len, self._tag.len);
+        @memcpy(self._tag[0..n], tag[0..n]);
+        self._tag_len = n;
+    }
+
+    fn getTag(self: *const WellKnownSymbolClass) []const u8 {
+        return self._tag[0..self._tag_len];
+    }
+
+    fn setTag(self: *WellKnownSymbolClass, tag: []const u8) void {
+        self.storeTag(tag);
+    }
+
+    pub fn toPrimitive(self: *const WellKnownSymbolClass, env: Env, hint: []const u8) !Value {
+        if (std.mem.eql(u8, hint, "string")) {
+            var buf: [64]u8 = undefined;
+            return Value.from(env, try std.fmt.bufPrint(&buf, "value:{d}", .{self._value}));
+        }
+        return Value.from(env, self._value);
+    }
+
+    pub fn classToPrimitive(alloc: Allocator, hint: []const u8) ![]u8 {
+        return std.fmt.allocPrint(alloc, "WellKnownSymbolClass:{s}", .{hint});
+    }
+
+    pub fn dispose(self: *WellKnownSymbolClass) void {
+        self.disposed = true;
+    }
+};
+
+pub const SymbolNamedClass = struct {
+    value: i64,
+    field: i64,
+    readonly_field: i64,
+    unusual_name: i64,
+
+    pub const napi_members = .{
+        .value = .{ .symbol_for = "_value", .enumerable = false },
+        .field = .{ .symbol_for = "napi.test.field" },
+        .readonly_field = .{ .symbol_for = "napi.test.readonly", .writable = false },
+        .unusual_name = .{ .symbol_for = "内部\x00属性" },
+        .increment = .{ .symbol_for = "_method", .writable = false, .configurable = false },
+        .emptyName = .{ .symbol_for = "" },
+        ._method = .{ .enumerable = true },
+        .shared = .{ .enumerable = true },
+        .staticMethod = .{ .symbol_for = "_method" },
+        .factory = .{ .symbol_for = "napi.test.factory" },
+        .staticShared = .{ .name = "shared" },
+    };
+    pub const napi_accessors = .{ ._value = .{ .get = getPlus100, .set = setMinus100 } };
+
+    pub fn init(value: i64) SymbolNamedClass {
+        return .{ .value = value, .field = value, .readonly_field = value, .unusual_name = value };
+    }
+
+    fn getPlus100(self: *const SymbolNamedClass) i64 {
+        return self.value + 100;
+    }
+
+    fn setMinus100(self: *SymbolNamedClass, value: i64) void {
+        self.value = value + 100;
+    }
+
+    pub fn increment(self: *const SymbolNamedClass) i64 {
+        return self.value + 1;
+    }
+
+    pub fn _method(self: *const SymbolNamedClass) i64 {
+        return self.value + 201;
+    }
+
+    pub fn emptyName(self: *const SymbolNamedClass) i64 {
+        return self.value;
+    }
+
+    pub fn shared(self: *const SymbolNamedClass) i64 {
+        return self.value + 300;
+    }
+
+    pub fn staticShared(value: i64) i64 {
+        return value + 400;
+    }
+
+    pub fn staticMethod(value: i64) i64 {
+        return value + 1;
+    }
+
+    pub fn factory(value: i64) SymbolNamedClass {
+        return init(value);
+    }
+};
+
+pub const SymbolNamedFields = struct {
+    value: i64,
+    label: []u8,
+
+    pub const napi_members = .{ .value = .{ .symbol_for = "napi.test.autoField" } };
+
+    pub fn init(value: i64, label: []const u8) !SymbolNamedFields {
+        return .{ .value = value, .label = try napi.allocator.dupe(u8, label) };
+    }
+
+    pub fn deinit(self: *SymbolNamedFields) void {
+        napi.allocator.free(self.label);
+    }
+};
+
+/// napi-rs issue 3427: a class exported under another name, taken as an
+/// argument.
+pub const RenamedForIssue3427 = struct {
+    value: u32,
+
+    pub fn init(value: u32) RenamedForIssue3427 {
+        return .{ .value = value };
+    }
+};
+
+pub fn issue3427Strict(value: *const RenamedForIssue3427) u32 {
+    return value.value;
+}
+
+pub fn issue3427Either(value: *const RenamedForIssue3427) u32 {
+    return value.value;
+}
+
+// Keys known only at run time: defined by hand.
+
+fn symbolFor(env: Env, name: []const u8) !c.napi_value {
+    return (try napi.Symbol.forKey(env, name)).raw;
+}
+
+/// `{ [Symbol.for(name)]: 42, stringValue: 42, valueName: 42 }`
+pub fn defineSymbolObject(env: Env, name: []const u8) !Value {
+    const object = try newObject(env);
+    const answer = try napi.toJs(env, @as(u32, 42));
+    const props = [_]c.napi_property_descriptor{
+        .{ .name = try symbolFor(env, name), .value = answer, .attributes = c.napi_default_jsproperty },
+        .{ .utf8name = "stringValue", .value = answer, .attributes = c.napi_default_jsproperty },
+        .{ .utf8name = "valueName", .value = answer, .attributes = c.napi_default_jsproperty },
+    };
+    try env.check(c.napi_define_properties(env.raw, object.raw, props.len, &props));
+    return object;
+}
+
+fn symbolClassConstructor(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var this: c.napi_value = null;
+    if (c.napi_get_cb_info(raw_env, info, null, null, &this, null) != .ok) return null;
+    const env: Env = .{ .raw = raw_env };
+    const answer = napi.toJs(env, @as(u32, 42)) catch return null;
+    _ = c.napi_set_named_property(raw_env, this, "stringValue", answer);
+    _ = c.napi_set_named_property(raw_env, this, "valueName", answer);
+    return this;
+}
+
+/// A class defined at run time whose prototype has `[Symbol.for(name)]: 42`.
+pub fn defineSymbolClass(env: Env, name: []const u8) !Value {
+    const props = [_]c.napi_property_descriptor{
+        .{ .name = try symbolFor(env, name), .value = try napi.toJs(env, @as(u32, 42)), .attributes = c.napi_default_jsproperty },
+    };
+    var ctor: c.napi_value = null;
+    try env.check(c.napi_define_class(env.raw, "SymbolClass", 11, &symbolClassConstructor, null, props.len, &props, &ctor));
+    return .{ .env = env, .raw = ctor };
+}
+
 // --- handle scopes -------------------------------------------------------------------------
 
 /// The length of each string, 1 for objects, 0 otherwise; each element is

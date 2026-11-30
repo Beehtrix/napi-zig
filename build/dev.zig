@@ -257,6 +257,14 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi.Async(napi.Poll(u32)): a task is typed by what it resolves with: a work function that returns napi.Poll(u32) makes a napi.Async(u32)",
         },
         .{
+            .file = "unknown_member.zig",
+            .expected = "napi: unknown_member.Box.napi_members.sise does not name a field, accessor or method of unknown_member.Box",
+        },
+        .{
+            .file = "unknown_member_option.zig",
+            .expected = "napi: unknown option .readonly in unknown_member_option.Box.napi_members.size (expected .symbol, .symbol_for, .name, .writable, .enumerable or .configurable)",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,
