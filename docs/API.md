@@ -12,7 +12,20 @@ functions named below - is internal.
 
 ## Stable
 
-1.5 promotes the additions of 1.4 - the concurrent duplex
+1.6 promotes what 1.5 added - steps of a concurrent duplex that wait
+without a thread, `napi.Poll` / `napi.Waker` - after a release of green CI
+on every system, runtime and browser; their contract is unchanged in 1.6.
+1.6 also makes the CLI's `wasm32-wasi` / `wasm32-wasi-threads` target ids
+stable, now that `artifacts` and the generated `index.js` package and load
+a `.wasm` (tested end to end: build, `artifacts`, `npm pack`, install,
+`require`). What 1.6 adds on top - `napi.Poll` for `AsyncIterator` and
+`Sink`, and a `close` that waits - is listed under
+[Experimental](#experimental): it reuses the stable machinery, but its
+own contract (when a parked step ends on teardown or collection) is new
+and has not been through a release of CI on macOS, Windows and the
+browsers yet.
+
+1.5 promoted the additions of 1.4 - the concurrent duplex
 (`napi_duplex = .concurrent`), the shared `interface X<T>` of generic
 classes in the `.d.ts`, and the delay-loaded import binding on Windows -
 after a release of green CI on Linux, macOS and Windows, and the
@@ -20,9 +33,7 @@ WebAssembly targets (`wasm32-wasi` through emnapi, and
 `wasm32-wasi-threads`) with the limitations listed
 [below](#webassembly). (1.4 did the same for the additions of 1.3:
 `Sink`, `Duplex`, `AsyncIterator` read-ahead, `Bytes`, `spawnOnPool`,
-`Typed`, generic classes, static accessors, Bun and Deno.) What 1.5 adds
-on top - steps that wait without a thread, `napi.Poll` / `napi.Waker` - is
-listed under [Experimental](#experimental).
+`Typed`, generic classes, static accessors, Bun and Deno.)
 
 ### Registration and conventions
 
@@ -75,10 +86,11 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
-| `napi.AsyncIterator(Iter)` | fields `state`, `read_ahead` (1.3, default 0); same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration; `deinit` runs on the JS thread (from 1.3). With `read_ahead = n` the producer runs up to `n` items ahead of the consumer and pauses when the buffer is full. (1.2) |
-| `napi.Sink(S)` | Fields `state`, `high_water_mark` (default 1). `S.write(self, [Allocator,] chunk) !void` on the thread pool, optional `close(self, [Allocator]) !void`, `abort(self) void`, `deinit(self) void`. A `WritableStream<Chunk>` in JS; `Writable.fromWeb` for a Node.js stream. (1.3) |
-| `napi.Duplex(D)` | Fields `state`, `writable_high_water_mark`, `readable_high_water_mark` (default 1). `write` / `close` as for `Sink`, plus `next(self, [Allocator]) !?Out` (`null`: nothing until the next write; after `close`, the end). `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` in JS. A write runs once the output of the last one has been read; an error, abort or cancel on one side ends both. (1.3) |
-| Concurrent duplex: `pub const napi_duplex = .concurrent;` in `D`, `napi.DuplexMode` | Socket-style `napi.Duplex`: a read step and a write/close step run at the same time (the value synchronizes what they share), `next` may block and `null` ends the readable side, `close` is a half-close; `readable_high_water_mark` defaults to 0 (read on demand); on teardown (error, abort, cancel) `abort(self)` runs at once on the JS thread and must wake blocked calls. A step that blocks keeps its stream and a pool thread until it returns (see `napi.Poll` for steps that wait without one). (1.4; stable from 1.5) |
+| `napi.AsyncIterator(Iter)` | fields `state`, `read_ahead` (1.3, default 0); same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration; `deinit` runs on the JS thread (from 1.3). With `read_ahead = n` the producer runs up to `n` items ahead of the consumer and pauses when the buffer is full. (1.2; `next` may also wait without a thread from 1.6, see [Experimental](#experimental)) |
+| `napi.Sink(S)` | Fields `state`, `high_water_mark` (default 1). `S.write(self, [Allocator,] chunk) !void` on the thread pool, optional `close(self, [Allocator]) !void`, `abort(self) void`, `deinit(self) void`. A `WritableStream<Chunk>` in JS; `Writable.fromWeb` for a Node.js stream. (1.3) A write or close in flight when the stream is torn down rejects with the reason of the teardown if it fails or is cut short (from 1.6; before, a write woken by the teardown could reject with its own error, e.g. `Aborted`). |
+| `napi.Duplex(D)` | Fields `state`, `writable_high_water_mark`, `readable_high_water_mark` (default 1). `write` / `close` as for `Sink`, plus `next(self, [Allocator]) !?Out` (`null`: nothing until the next write; after `close`, the end). `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` in JS. A write runs once the output of the last one has been read; an error, abort or cancel on one side ends both, and a write or close cut short by it rejects with its reason (from 1.6). (1.3) |
+| Concurrent duplex: `pub const napi_duplex = .concurrent;` in `D`, `napi.DuplexMode` | Socket-style `napi.Duplex`: a read step and a write/close step run at the same time (the value synchronizes what they share), `next` may block and `null` ends the readable side, `close` is a half-close; `readable_high_water_mark` defaults to 0 (read on demand); on teardown (error, abort, cancel) `abort(self)` runs at once on the JS thread and must wake blocked calls - from 1.6 also as `writer.abort()` is called, even while a write is in flight (the streams only call the sink's `abort` once it is over). A step that blocks keeps its stream and a pool thread until it returns (see `napi.Poll` for steps that wait without one). (1.4; stable from 1.5) |
+| `napi.Poll(T)`, `napi.Waker` in a concurrent duplex | `next(self, [allocator,] waker) !napi.Poll(?Out)` and `write(self, [allocator,] waker, chunk) !napi.Poll(void)` may return `.pending` after arranging for `waker.wake()` (any thread, any number of times) to be called; the step then gives its pool thread back and runs again on a wake (a wake during the step is not lost; spurious wakes are harmless). Each step may use either form; a pending write keeps its chunk. A parked step keeps its stream - and the process - alive like a pending socket read; error, abort and cancel end it without running it again, the write rejected with the reason. The waker is the same for every step of a stream and valid until `deinit` returns. Misuse (`Poll` without a `Waker` or the reverse, `Poll` in a transform) is a compile error. (1.5; stable from 1.6) |
 | `napi.Bytes` | Field `data`: bytes copied from a string, typed array or `ArrayBuffer` into the call's arena; a `Uint8Array` as a result. (1.3) |
 | `napi.Typed(T, "ts")` | Converted like `T`, spelled `ts` in the `.d.ts`; a pub constant of the root becomes `export type Name = ts`. (1.3) |
 | `napi.Symbol` | `create(env, ?description)`, `forKey(env, key)`, `wellKnown(env, .iterator \| .async_iterator \| ...)`, `description(arena)`, `value()`; maps to `symbol` (1.2) |
@@ -106,8 +118,15 @@ numbers, `err.code` = Zig error name for error unions).
 Commands `new`, `build`, `artifacts`, `publish`, `targets` and their flags as
 printed by `napi-zig help`; the `napi` section of `package.json` (`name`,
 `targets`, `dts`); output naming `<name>.<target>.node`; the target ids
-listed by `napi-zig targets` (except those marked experimental: `wasm32-wasi` and `wasm32-wasi-threads` build, but `artifacts` and the generated `index.js` package and load native binaries only); the
-`npm/<target>/` package layout; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
+listed by `napi-zig targets`, including `wasm32-wasi` and `wasm32-wasi-threads`
+(stable from 1.6); the `npm/<target>/` package layout - for a wasm target
+`<name>.<target>.wasm`, the loader `<name>.<target>.cjs` as `main` (plus
+`<name>.<target>.worker.cjs` when threaded), dependencies on `@emnapi/core`
+and `@emnapi/runtime` (and `@emnapi/wasi-threads`), and no `os`/`cpu`, so
+it installs everywhere; the generated `index.js` loading order: the local
+or prebuilt native binary for the platform, then `wasm32-wasi-threads`,
+then `wasm32-wasi`; `napi.wasm` (`initialMemory`, `maxMemory`) in
+`package.json` for the threaded loader's memory bounds; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
 environment variables.
 
 ### WebAssembly
@@ -145,10 +164,9 @@ Chromium, Firefox and WebKit (`test-browser`).
 
 | API | Why |
 | --- | --- |
-| Steps that wait without a thread: `napi.Poll(T)`, `napi.Waker` (1.5) | In a concurrent duplex, `next(self, [allocator,] waker) !napi.Poll(?Out)` and `write(self, [allocator,] waker, chunk) !napi.Poll(void)` may return `.pending` after arranging for `waker.wake()` (any thread) to be called; the step then gives its pool thread back and runs again on a wake. A parked step keeps its stream - and the process - alive like a pending socket read; teardown ends it without running it again. The waker is valid until `deinit` returns. New; the contract (which steps may poll, the waker's lifetime) may be refined. |
+| `napi.Poll` for `AsyncIterator` and `Sink`, and a `close` that waits (1.6) | `AsyncIterator`: `next(self, [allocator,] waker) !napi.Poll(?Item)`; a parked step that a `next()` waits for keeps the process alive, `return()` ends it (every waiting `next()` resolves `done`), and collecting the iterator ends one nobody waits for (a read-ahead step). `Sink`: `write(self, [allocator,] waker, chunk) !napi.Poll(void)`, and in a `Sink` or a concurrent duplex `close(self, [allocator,] waker) !napi.Poll(void)` (e.g. a flush); `writer.abort(reason)` ends a parked or running write or close with `reason` as it is called (through the controller's `signal`, where the host has it), then the sink's `abort` runs. Same waker as the duplex (valid until `deinit` returns); misuse is a compile error. New: when parked steps end on teardown and collection may be refined. |
 | `AddonOptions.delay_load` | A testing aid: the Windows delay-load path on other platforms. |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
-| CLI target ids `wasm32-wasi`, `wasm32-wasi-threads` | `napi-zig build` produces the module (stable through `addAddon`), but `artifacts` / `publish` and the generated `index.js` handle native binaries only: there is no packaged loader for a `.wasm` yet. |
 | `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
 | `napi.Class(T)` (`define`, `defineIn`, `unwrap`, `wrapNew`, `existing`) | Escape hatch for manual class handling (`defineIn(env, Root)` is the naming-aware `define`, 1.3); the automatic path is the stable one. |
 | `napi.typegen` (`describe`, `render`, `declarations`, `SourceInfo`) | The generated `.d.ts` *content* for stable features is stable; this Zig API for producing it is not. |
