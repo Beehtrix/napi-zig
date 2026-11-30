@@ -177,6 +177,37 @@ describe('napi-zig', () => {
     assert.equal(pkg.optionalDependencies['@acme/hello-zig-win32-x64'], '0.1.0')
   })
 
+  test('artifacts points browser.mjs at the wasm flavour in napi.targets', () => {
+    const packagePath = join(project, 'package.json')
+    const original = readFileSync(packagePath, 'utf8')
+    const browserPath = join(project, 'browser.mjs')
+    const originalBrowser = readFileSync(browserPath, 'utf8')
+    try {
+      const pkg = JSON.parse(original)
+      pkg.napi.targets = [hostTargetId(), 'wasm32-wasi-threads']
+      writeFileSync(packagePath, JSON.stringify(pkg, null, 2))
+      let result = napiZig(['artifacts', '--target', hostTargetId()], project)
+      assert.equal(result.status, 0, result.output)
+      assert.match(readFileSync(browserPath, 'utf8'), /^export \{ default, load \} from '@acme\/hello-zig-wasm32-wasi-threads'$/m)
+      // Both flavours: the single-threaded one, which needs no isolation.
+      pkg.napi.targets = [hostTargetId(), 'wasm32-wasi-threads', 'wasm32-wasi']
+      writeFileSync(packagePath, JSON.stringify(pkg, null, 2))
+      result = napiZig(['artifacts', '--target', hostTargetId()], project)
+      assert.equal(result.status, 0, result.output)
+      assert.equal(readFileSync(browserPath, 'utf8'), originalBrowser)
+      // A browser.mjs written by hand stays as it is.
+      writeFileSync(browserPath, "export { default } from './my-loader.mjs'\n")
+      pkg.napi.targets = [hostTargetId(), 'wasm32-wasi-threads']
+      writeFileSync(packagePath, JSON.stringify(pkg, null, 2))
+      result = napiZig(['artifacts', '--target', hostTargetId()], project)
+      assert.equal(result.status, 0, result.output)
+      assert.equal(readFileSync(browserPath, 'utf8'), "export { default } from './my-loader.mjs'\n")
+    } finally {
+      writeFileSync(packagePath, original)
+      writeFileSync(browserPath, originalBrowser)
+    }
+  })
+
   test('publish refuses an incomplete release', () => {
     const result = napiZig(['publish', '--dry-run'], project)
     assert.equal(result.status, 1)

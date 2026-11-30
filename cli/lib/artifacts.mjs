@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
@@ -83,8 +83,41 @@ export function artifacts(options) {
     ...Object.fromEntries(targets.map((id) => [platformPackageName(pkg, id), pkg.version])),
   }
   writeFileSync(project.packagePath, JSON.stringify(pkg, null, 2) + '\n')
+  const browser = updateBrowserEntry(project)
+  if (browser) console.log(`napi-zig: browser.mjs now loads ${browser}`)
 
   for (const dir of created) console.log(`napi-zig: prepared ${dir}`)
   for (const binary of missing) console.warn(`napi-zig: warning: ${binary} has not been built yet`)
   return { created, missing }
+}
+
+/**
+ * The WebAssembly flavour the browser entry should load, from
+ * "napi.targets": `wasm32-wasi` if it is built, else `wasm32-wasi-threads`
+ * (which needs a cross-origin isolated page), else none. (1.8)
+ */
+export function browserFlavour(targets) {
+  if (targets.includes('wasm32-wasi')) return 'wasm32-wasi'
+  if (targets.includes('wasm32-wasi-threads')) return 'wasm32-wasi-threads'
+  return null
+}
+
+/**
+ * Points the project's browser.mjs, as `napi-zig new` wrote it (a re-export
+ * of one wasm package), at the flavour in "napi.targets". A browser.mjs
+ * changed by hand is left alone. Returns the package it now loads, if it
+ * changed.
+ */
+export function updateBrowserEntry(project) {
+  const path = join(project.dir, 'browser.mjs')
+  const flavour = browserFlavour(project.targets)
+  if (!flavour || !existsSync(path)) return null
+  const text = readFileSync(path, 'utf8')
+  const escaped = project.pkg.name.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+  const generated = new RegExp(`^export \\{ default, load \\} from '${escaped}-(wasm32-wasi(?:-threads)?)'$`, 'm')
+  const match = text.match(generated)
+  if (!match || match[1] === flavour) return null
+  const target = platformPackageName(project.pkg, flavour)
+  writeFileSync(path, text.replace(generated, `export { default, load } from '${target}'`))
+  return target
 }
