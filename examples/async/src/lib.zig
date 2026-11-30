@@ -256,7 +256,7 @@ pub fn countThenFail(fail_at: u32, read_ahead: u32) napi.AsyncIterator(FailingCo
 
 /// What a `Tally` and the sinks it hands out share.
 const TallyShared = struct {
-    bytes: std.atomic.Value(u64) = .init(0),
+    bytes: std.atomic.Value(usize) = .init(0),
     chunks: std.atomic.Value(u32) = .init(0),
     checksum: std.atomic.Value(u32) = .init(0),
     closed: std.atomic.Value(bool) = .init(false),
@@ -322,7 +322,7 @@ pub const Tally = struct {
         };
     }
 
-    pub fn bytes(self: *const Tally) u64 {
+    pub fn bytes(self: *const Tally) usize {
         return self._shared.bytes.load(.monotonic);
     }
 
