@@ -115,6 +115,16 @@ Add a `CHANGELOG.md` entry under the next version.
 - By contributing you agree that your work is licensed under the
   [MIT license](LICENSE) of the project.
 
+## Releasing (maintainers)
+
+1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
+   and move the `CHANGELOG.md` entries under the new version; merge that to
+   `main`.
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.2.0`). It
+   runs the tests, checks the versions match, creates and pushes the tag, and
+   publishes `@napi-zig/cli` when the `NPM_TOKEN` secret is set. Pushing a
+   `v*` tag yourself does the same minus the tag creation.
+
 ## Reporting bugs and asking for features
 
 Use the issue templates. For a bug, the most useful thing is a minimal
