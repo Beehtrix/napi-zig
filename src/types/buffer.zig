@@ -17,12 +17,13 @@ pub const Buffer = struct {
     pub const napi_ts = .{ .literal = "Buffer" };
 
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Buffer {
-        var is_buffer = false;
-        try env.check(c.napi_is_buffer(env.raw, raw, &is_buffer));
-        if (!is_buffer) return env.throw(.type_error, "expected a Buffer or Uint8Array", .{});
+        // One call on the success path: asking for the contents of
+        // something that is not a buffer fails, which is the type check.
         var ptr: ?*anyopaque = null;
         var len: usize = 0;
-        try env.check(c.napi_get_buffer_info(env.raw, raw, &ptr, &len));
+        if (c.napi_get_buffer_info(env.raw, raw, &ptr, &len) != .ok) {
+            return env.throw(.type_error, "expected a Buffer or Uint8Array", .{});
+        }
         return .{ .data = bytes(ptr, len) };
     }
 

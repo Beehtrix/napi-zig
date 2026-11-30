@@ -28,6 +28,28 @@ pub fn range(alloc: std.mem.Allocator, n: u32) !napi.TypedArray(u32) {
     return .{ .data = data };
 }
 
+/// Sums the bytes of a buffer with explicit SIMD.
+///
+/// Zig does not auto-vectorize scalar loops the way C compilers do, so a
+/// hot loop over a large buffer is worth writing with `@Vector`: this one
+/// is several times faster than `for (data) |b| total += b`.
+pub fn sumBytes(input: napi.Buffer) u32 {
+    const lanes = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Bytes = @Vector(lanes, u8);
+    const Sums = @Vector(lanes, u32);
+
+    const data = input.data;
+    var sums: Sums = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= data.len) : (i += lanes) {
+        const block: Bytes = data[i..][0..lanes].*;
+        sums +%= @as(Sums, block);
+    }
+    var total: u32 = @reduce(.Add, sums);
+    for (data[i..]) |byte| total +%= byte; // the tail, shorter than one vector
+    return total;
+}
+
 pub fn arrayBufferLength(buffer: napi.ArrayBuffer) usize {
     return buffer.data.len;
 }

@@ -18,6 +18,20 @@ describe('binary data', () => {
     addon.fillBuffer(Buffer.alloc(0), 1)
   })
 
+  test('SIMD loops handle every length', () => {
+    for (const length of [0, 1, 15, 16, 17, 63, 64, 65, 1000, 64 * 1024 + 3]) {
+      const buf = Buffer.alloc(length)
+      let expected = 0
+      for (let i = 0; i < length; i++) {
+        buf[i] = (i * 31 + 7) & 0xff
+        expected += buf[i]
+      }
+      assert.equal(addon.sumBytes(buf), expected, `length ${length}`)
+    }
+    assert.equal(addon.sumBytes(new Uint8Array([255, 255])), 510)
+    assert.throws(() => addon.sumBytes([1, 2, 3]), { name: 'TypeError', message: /expected a Buffer or Uint8Array/ })
+  })
+
   test('typed arrays', () => {
     assert.equal(addon.sumFloat64(new Float64Array([1.5, 2.5])), 4)
     assert.throws(() => addon.sumFloat64(new Float32Array(1)), { name: 'TypeError', message: /expected a Float64Array/ })
