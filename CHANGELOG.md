@@ -5,6 +5,42 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.2.0]
+
+### Added
+- **`napi.AsyncIterator(Iter)`**: a Zig iterator whose `next` runs on the
+  thread pool, consumed with `for await`; it also feeds
+  `stream.Readable.from` and `ReadableStream.from`.
+- **`napi.Symbol`** (create, `Symbol.for`, description, well-known symbols)
+  and `Value.getProperty` / `setProperty` / `hasProperty` for keys of any
+  type.
+- **`napi.WeakRef`**: a weak reference whose `deref()` yields `?Value`.
+- **`napi.ExternalString(u8 | u16)`**: Latin-1 / UTF-16 string results
+  shared with the engine through Node-API 10, copied where that is not
+  available.
+- **A thread pool for `Async` on threaded WebAssembly** (bounded,
+  `pub const napi_wasm_pool_size`, default 4); tasks cancelled while queued
+  never run.
+- Browser tests: both WebAssembly examples run in headless Chromium
+  (`zig build test-browser`), the threaded one in a worker of a
+  cross-origin isolated page.
+- Electron tests: the Electron example is loaded in the main process, a
+  renderer and a utility process of a real Electron on Linux, macOS and
+  Windows (`zig build test-electron`).
+
+### Changed
+- **TypeScript declarations are generated for the addon's target** instead
+  of the build machine: the type model is computed inside an object file
+  compiled for the target and read back by a host tool. Root files with
+  platform-specific code, signatures that depend on the target, and
+  `imports` that pin a target now work, and cross-compiled addons get the
+  types of the platform they are built for.
+- On threaded WebAssembly `Async` no longer starts one thread per task.
+
+### Fixed
+- A malformed line in the generated `node.def` (the Windows import library
+  lacked `node_api_create_property_key_utf8`).
+
 ## [1.1.1]
 
 ### Changed

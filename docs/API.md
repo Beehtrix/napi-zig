@@ -60,6 +60,11 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
+| `napi.AsyncIterator(Iter)` | field `state`; same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration. (1.2) |
+| `napi.Symbol` | `create(env, ?description)`, `forKey(env, key)`, `wellKnown(env, .iterator \| .async_iterator \| ...)`, `description(arena)`, `value()`; maps to `symbol` (1.2) |
+| `napi.WeakRef` | `init(value)`, `deref(env) ?Value`, `deinit(env)`; as a parameter it accepts an object or function without keeping it alive; maps to `object` (1.2) |
+| `napi.ExternalString(u8 \| u16)` | fields `data`, `allocator`; `supported()`. Latin-1 / UTF-16 result shared with the engine via Node-API 10 (`.napi_version = 10`, or dynamic binding on a host that has it), copied otherwise; maps to `string` (1.2) |
+| `Value.getProperty / setProperty / hasProperty` | property access with a key of any convertible type, e.g. a `napi.Symbol` (1.2) |
 | `napi.spawnDetached(f, args)`, `napi.thread_config` | Portable fire-and-forget threads; spawn options for threads you join yourself (1.1) |
 | `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
 | custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
@@ -70,9 +75,9 @@ numbers, `err.code` = Zig error name for error unions).
 | --- | --- |
 | `napi.addAddon(b, options)` | Options: `name`, `root_source_file`, `target`, `optimize`, `napi`, `imports`, `dts`, `napi_version`, `host_binding`, `link_libc`, `strip` |
 | `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`; `install(b)`, `installTo(b, step, dir)` |
-| `HostBinding` | `.import` (default), `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in this mode on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. (Electron itself is not part of CI.) |
+| `HostBinding` | `.import` (default), `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in this mode on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. From 1.2 CI also loads the addon inside a real Electron (main, renderer and utility process) on all three systems. |
 | Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
-| Outputs | `<name>.node` and `index.d.ts` in the install prefix |
+| Outputs | `<name>.node` and `index.d.ts` in the install prefix. The declarations describe the addon **as built for `target`** (from 1.2 the type model is computed for the target, not the build machine), so target-specific root files and target-dependent signatures are supported. |
 | Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu` |
 
 ### CLI (`@hunghg255/napi-zig-cli`)
@@ -88,7 +93,7 @@ environment variables.
 
 | API | Why |
 | --- | --- |
-| Threaded WebAssembly: `wasm32-wasi` with `atomics` (`wasm32-wasi-threads` in the CLI), `wasm_initial_memory` / `wasm_max_memory` | New in 1.1. `Async`, `ThreadsafeFunction` and `spawnDetached` work; one thread per task, no pool. See [examples/wasm-threads](../examples/wasm-threads/README.md). |
+| Threaded WebAssembly: `wasm32-wasi` with `atomics` (`wasm32-wasi-threads` in the CLI), `wasm_initial_memory` / `wasm_max_memory` | New in 1.1; pool in 1.2. `Async`, `ThreadsafeFunction` and `spawnDetached` work; `Async` runs on a bounded pool (`pub const napi_wasm_pool_size`, default 4). Tested on Node.js and in headless Chromium. See [examples/wasm-threads](../examples/wasm-threads/README.md). |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
 | `wasm32-wasi` target (`addAddon` and the CLI's `wasm32-wasi` id) | Depends on emnapi's contract; single-threaded, so no `Async`/`ThreadsafeFunction`. See [examples/wasm/README.md](../examples/wasm/README.md). |
 | `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
