@@ -1,5 +1,6 @@
-//! Structs as JS classes: constructors, methods, properties, computed
-//! accessors, inheritance by composition and strong references.
+//! Structs as JS classes: constructors, methods, properties, computed and
+//! static accessors, generic classes, inheritance by composition and
+//! strong references.
 
 const std = @import("std");
 const napi = @import("napi");
@@ -86,6 +87,8 @@ pub const Vec2 = struct {
     }
 };
 
+var temperature_precision = std.atomic.Value(u8).init(1);
+
 /// Computed properties and returning an existing instance.
 pub const Temperature = struct {
     celsius: f64,
@@ -94,6 +97,31 @@ pub const Temperature = struct {
         .fahrenheit = .{ .get = getFahrenheit, .set = setFahrenheit },
         .is_freezing = .{ .get = isFreezing },
     };
+
+    /// Properties of the class itself: `Temperature.precision`.
+    pub const napi_static_accessors = .{
+        .precision = .{ .get = getPrecision, .set = setPrecision },
+        .absolute_zero = .{ .get = absoluteZero },
+    };
+
+    /// Decimal places `format` prints.
+    fn getPrecision() u8 {
+        return temperature_precision.load(.monotonic);
+    }
+
+    fn setPrecision(digits: u8) !void {
+        if (digits > 6) return error.TooPrecise;
+        temperature_precision.store(digits, .monotonic);
+    }
+
+    /// In degrees Celsius.
+    fn absoluteZero() f64 {
+        return -273.15;
+    }
+
+    pub fn format(self: *const Temperature, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{d:.[1]} °C", .{ self.celsius, temperature_precision.load(.monotonic) });
+    }
 
     pub fn init(celsius: f64) Temperature {
         return .{ .celsius = celsius };
@@ -198,6 +226,64 @@ pub const Leash = struct {
         return self.dog.ptr.learn();
     }
 };
+
+// --- generic classes ---------------------------------------------------------
+
+/// A type function: each instantiation that the root file exports is a
+/// class of its own, named after the declaration that exports it.
+fn Stack(comptime T: type) type {
+    return struct {
+        items: std.ArrayList(T) = .empty,
+
+        const Self = @This();
+
+        pub fn init() Self {
+            return .{};
+        }
+
+        pub fn deinit(self: *Self) void {
+            if (T == []const u8) {
+                for (self.items.items) |item| napi.allocator.free(item);
+            }
+            self.items.deinit(napi.allocator);
+        }
+
+        pub fn push(self: *Self, item: T) !void {
+            const owned = if (T == []const u8) try napi.allocator.dupe(u8, item) else item;
+            try self.items.append(napi.allocator, owned);
+        }
+
+        /// The last item, removed; null when empty.
+        pub fn pop(self: *Self, alloc: std.mem.Allocator) !?T {
+            const item = self.items.pop() orelse return null;
+            if (T != []const u8) return item;
+            defer napi.allocator.free(item);
+            return try alloc.dupe(u8, item);
+        }
+
+        pub fn size(self: *const Self) usize {
+            return self.items.items.len;
+        }
+
+        /// Moves every item of `other` (of the same class) onto this stack.
+        pub fn takeAll(self: *Self, other: *Self) !void {
+            try self.items.appendSlice(napi.allocator, other.items.items);
+            other.items.clearRetainingCapacity();
+        }
+    };
+}
+
+pub const NumberStack = Stack(f64);
+pub const StringStack = Stack([]const u8);
+/// A second name for the same class.
+pub const FloatStack = NumberStack;
+
+/// Generic classes in signatures are named after their export, too.
+pub fn sumStack(stack: *const NumberStack) f64 {
+    var total: f64 = 0;
+    for (stack.items.items) |item| total += item;
+    return total;
+}
 
 pub fn sumCounters(a: *const Counter, b: *const Counter) i64 {
     return a.value + b.value;

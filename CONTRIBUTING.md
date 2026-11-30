@@ -29,12 +29,12 @@ src/sys        raw Node-API declarations (the `napi-sys` module), host lookup
 src/core       Env, Value, config, naming
 src/convert    Zig <-> JS conversion engine
 src/types      Buffer, BigInt, Date, Record/Map, Function, Iterator
-src/async      Async, Promise/Deferred, ThreadsafeFunction, spawnDetached
+src/async      Async, Promise/Deferred, ThreadsafeFunction, spawnDetached, AsyncIterator, streams
 src/binding    function wrapping, classes, module registration
 src/typegen    .d.ts generation
 build/         addon.zig = public addAddon API, dev.zig = this repo's build steps
 examples/      one focused, standalone project per feature area, with its tests
-tests/         Node.js runner, TypeScript checker, compile-error fixtures
+tests/         Node.js / Bun / Deno runners, browser harness, TypeScript checker, compile-error fixtures
 cli/           @hunghg255/napi-zig-cli
 ```
 
@@ -51,7 +51,8 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs` |
 | `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi |
-| `zig build test-browser` | both wasm examples in headless Chromium; needs `npm install --no-save playwright && npx playwright install chromium` |
+| `zig build test-browser` | both wasm examples in every headless browser Playwright has (Chromium, Firefox, WebKit; `NAPI_ZIG_BROWSERS=firefox` picks); needs `npm install --no-save playwright && npx playwright install chromium firefox webkit` |
+| `zig build test-bun`, `zig build test-deno` | the example suites (native with both host bindings, and wasm) under Bun or Deno; needs the runtime on PATH or `npm install --no-save bun deno`, skipped otherwise |
 | `zig build test-electron` | `examples/electron` inside a real Electron; needs `npm install --no-save electron`, and a display on Linux (`xvfb-run -a zig build test-electron`) |
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
 | `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |
@@ -122,7 +123,7 @@ Add a `CHANGELOG.md` entry under the next version.
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
    and move the `CHANGELOG.md` entries under the new version; merge that to
    `main`.
-2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.2.0`). It
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.3.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
    token: the package's npm settings trust `release.yml` of this repository).

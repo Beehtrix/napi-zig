@@ -62,10 +62,15 @@ pub const SourceInfo = struct {
                     const param_name = if (param.name_token) |t| identifier(tree.tokenSlice(t)) else "";
                     try names.append(arena, try arena.dupe(u8, param_name));
                 }
-                try info.put(container, identifier(tree.tokenSlice(name_token)), .{
+                const fn_name = identifier(tree.tokenSlice(name_token));
+                try info.put(container, fn_name, .{
                     .doc = try docBefore(arena, tree, proto.firstToken()),
                     .params = names.items,
                 });
+                // A type function, `fn Stack(comptime T: type) type {
+                // return struct { ... }; }`: its members are those of every
+                // class made from it, keyed under the function's name.
+                if (container == null) try info.walkReturned(tree, tree.nodeData(node).node_and_node[1], fn_name);
             } else if (tree.fullVarDecl(node)) |var_decl| {
                 const name = identifier(tree.tokenSlice(var_decl.ast.mut_token + 1));
                 try info.put(container, name, .{ .doc = try docBefore(arena, tree, var_decl.firstToken()) });
@@ -80,6 +85,19 @@ pub const SourceInfo = struct {
                 const name = identifier(tree.tokenSlice(field.ast.main_token));
                 try info.put(container, name, .{ .doc = try docBefore(arena, tree, field.firstToken()) });
             }
+        }
+    }
+
+    /// Walks the members of the container a function body returns.
+    fn walkReturned(info: *SourceInfo, tree: *const Ast, body: Ast.Node.Index, name: []const u8) Allocator.Error!void {
+        var block_buf: [2]Ast.Node.Index = undefined;
+        const statements = tree.blockStatements(&block_buf, body) orelse return;
+        for (statements) |statement| {
+            if (tree.nodeTag(statement) != .@"return") continue;
+            const value = tree.nodeData(statement).opt_node.unwrap() orelse continue;
+            var container_buf: [2]Ast.Node.Index = undefined;
+            const decl = tree.fullContainerDecl(&container_buf, value) orelse continue;
+            return info.walk(tree, decl.ast.members, name);
         }
     }
 
@@ -149,6 +167,13 @@ test SourceInfo {
         \\        self.value += by;
         \\    }
         \\};
+        \\
+        \\fn Stack(comptime T: type) type {
+        \\    return struct {
+        \\        /// Adds one.
+        \\        pub fn push(self: *@This(), item: T) void {}
+        \\    };
+        \\}
     );
     defer info.deinit();
 
@@ -161,4 +186,6 @@ test SourceInfo {
     try std.testing.expectEqualStrings("by", info.paramNames("Counter", "inc")[1]);
     try std.testing.expectEqualStrings("Increments.", info.doc("Counter", "inc").?);
     try std.testing.expect(info.doc("Counter", "init") == null);
+    try std.testing.expectEqualStrings("item", info.paramNames("Stack", "push")[1]);
+    try std.testing.expectEqualStrings("Adds one.", info.doc("Stack", "push").?);
 }

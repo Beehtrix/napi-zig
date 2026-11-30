@@ -66,3 +66,16 @@ export const utf16: string = addon.utf16String('ab', 2)
 addon.symbolDescription('x')
 // @ts-expect-error a weak reference needs an object
 addon.observe(1)
+
+// napi.Typed: custom TypeScript types for raw values and conversions
+export const describedValues: string = addon.describeValue(1) + addon.describeValue('a') + addon.describeValue(null)
+export const value: addon.Describable = true
+export const record: Record<string, number> = addon.singleton('k', 1)
+export const hex: `#${string}` = addon.hexColor(1, 2, 3)
+export const named: addon.Color | null = addon.colorOf('transparent')
+// @ts-expect-error objects are not Describable
+addon.describeValue({})
+// @ts-expect-error not a color name
+addon.colorOf('pink')
+// @ts-expect-error the result is a `#...` string
+export const notHex: `rgb(${string})` = addon.hexColor(1, 2, 3)

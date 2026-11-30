@@ -1,10 +1,12 @@
 //! Binary data: `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const c = @import("napi-sys");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
+const convert = @import("../convert/convert.zig");
 
 /// A Node.js `Buffer` (any `Uint8Array` is accepted as input).
 ///
@@ -104,10 +106,28 @@ pub const ArrayBuffer = struct {
         var result: c.napi_value = null;
         var ptr: ?*anyopaque = null;
         try env.check(c.napi_create_arraybuffer(env.raw, self.data.len, &ptr, &result));
-        if (self.data.len != 0) @memcpy(bytes(ptr, self.data.len), self.data);
+        try fill(env, result, ptr, self.data);
         return result;
     }
 };
+
+/// Copies `data` into a new `ArrayBuffer`, through the `ptr` that
+/// `napi_create_arraybuffer` returned for it.
+fn fill(env: Env, arraybuffer: c.napi_value, ptr: ?*anyopaque, data: []const u8) Error!void {
+    if (data.len == 0) return;
+    @memcpy(bytes(ptr, data.len), data);
+    if (builtin.cpu.arch.isWasm()) {
+        // emnapi keeps the contents of a JS ArrayBuffer outside the wasm
+        // memory: `ptr` is a copy in wasm memory that has to be written
+        // back explicitly.
+        const sync = @extern(*const fn (c.napi_env, bool, *c.napi_value, usize, usize) callconv(.c) c.napi_status, .{
+            .name = "emnapi_sync_memory",
+            .library_name = "emnapi",
+        });
+        var handle = arraybuffer;
+        try env.check(sync(env.raw, false, &handle, 0, data.len));
+    }
+}
 
 fn bytes(ptr: ?*anyopaque, len: usize) []u8 {
     if (len == 0 or ptr == null) return &.{};
@@ -156,10 +176,73 @@ pub fn TypedArray(comptime T: type) type {
             var ptr: ?*anyopaque = null;
             const byte_len = self.data.len * @sizeOf(T);
             try env.check(c.napi_create_arraybuffer(env.raw, byte_len, &ptr, &buffer));
-            if (byte_len != 0) @memcpy(bytes(ptr, byte_len), std.mem.sliceAsBytes(self.data));
+            try fill(env, buffer, ptr, std.mem.sliceAsBytes(self.data));
             var result: c.napi_value = null;
             try env.check(c.napi_create_typedarray(env.raw, kind, self.data.len, buffer, 0, &result));
             return result;
         }
+    };
+}
+
+/// Bytes that are *owned* by Zig, for data that outlives the call - most
+/// of all stream chunks, which are processed on another thread.
+///
+/// As a parameter, a string (as UTF-8), any typed array (a `Buffer`, a
+/// `Uint8Array`, ...) or an `ArrayBuffer` is accepted and copied into the
+/// call's arena, so `data` lives as long as the arena: until the call - or
+/// the `Async` task, or the stream write - is over. As a result, `data` is
+/// copied into a new `Uint8Array` (a plain one: also on hosts without
+/// `Buffer`, such as a browser). (1.3, experimental)
+pub const Bytes = struct {
+    data: []const u8,
+
+    pub const napi_ts = .{ .literal = "Uint8Array" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Bytes {
+        // (Decoding a string copies it into the arena already.)
+        if (try env.typeOf(raw) == .string) return .{ .data = try convert.fromJs([]const u8, env, raw, arena) };
+        return .{ .data = try arena.dupe(u8, try view(env, raw)) };
+    }
+
+    /// The bytes of a typed array or `ArrayBuffer`, borrowed from JS.
+    fn view(env: Env, raw: c.napi_value) Error![]const u8 {
+        var is_view = false;
+        try env.check(c.napi_is_typedarray(env.raw, raw, &is_view));
+        if (is_view) {
+            var kind: c.napi_typedarray_type = undefined;
+            var len: usize = 0;
+            var ptr: ?*anyopaque = null;
+            try env.check(c.napi_get_typedarray_info(env.raw, raw, &kind, &len, &ptr, null, null));
+            return bytes(ptr, len * elementSize(kind));
+        }
+        var is_ab = false;
+        try env.check(c.napi_is_arraybuffer(env.raw, raw, &is_ab));
+        if (is_ab) {
+            var ptr: ?*anyopaque = null;
+            var len: usize = 0;
+            try env.check(c.napi_get_arraybuffer_info(env.raw, raw, &ptr, &len));
+            return bytes(ptr, len);
+        }
+        return env.throw(.type_error, "expected a string, a typed array or an ArrayBuffer", .{});
+    }
+
+    pub fn toNapi(self: Bytes, env: Env) Error!c.napi_value {
+        var buffer: c.napi_value = null;
+        var ptr: ?*anyopaque = null;
+        try env.check(c.napi_create_arraybuffer(env.raw, self.data.len, &ptr, &buffer));
+        try fill(env, buffer, ptr, self.data);
+        var result: c.napi_value = null;
+        try env.check(c.napi_create_typedarray(env.raw, .uint8_array, self.data.len, buffer, 0, &result));
+        return result;
+    }
+};
+
+fn elementSize(kind: c.napi_typedarray_type) usize {
+    return switch (kind) {
+        .int8_array, .uint8_array, .uint8_clamped_array => 1,
+        .int16_array, .uint16_array, .float16_array => 2,
+        .int32_array, .uint32_array, .float32_array => 4,
+        .float64_array, .bigint64_array, .biguint64_array => 8,
+        _ => 1,
     };
 }

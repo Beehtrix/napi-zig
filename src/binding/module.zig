@@ -30,7 +30,9 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
         .type => {
             const T = @field(Root, name);
             return switch (@typeInfo(T)) {
-                .@"struct" => |s| if (class.isClass(T))
+                .@"struct" => |s| if (@hasDecl(T, "napi_typed"))
+                    .type_only
+                else if (class.isClass(T))
                     .class
                 else if (s.field_names.len > 0 and !s.is_tuple and convert.structKind(T) == .object)
                     .type_only
@@ -50,6 +52,15 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
 fn validateClass(comptime Root: type, comptime T: type) void {
     const type_name = convert.shortName(T);
     if (@hasDecl(T, "init")) function.validate("constructor '" ++ type_name ++ ".init'", @TypeOf(T.init), null, Root);
+    for (class.staticAccessorNames(T)) |name| {
+        const A = class.StaticAccessor(T, name);
+        if (function.jsParamCount(@TypeOf(A.get), null) != 0) @compileError("napi: static getter '" ++ type_name ++ "." ++ name ++ "' must take no JS arguments");
+        function.validate("static getter '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(A.get), null, Root);
+        if (A.has_set) {
+            if (function.jsParamCount(@TypeOf(A.set), null) != 1) @compileError("napi: static setter '" ++ type_name ++ "." ++ name ++ "' must take one JS argument");
+            function.validate("static setter '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(A.set), null, Root);
+        }
+    }
     for (@typeInfo(T).@"struct".decl_names) |name| {
         if (class.memberKind(T, name) == .skip) continue;
         function.validate("method '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(@field(T, name)), T, Root);
@@ -90,6 +101,19 @@ fn hostIsUsable(raw_env: c.napi_env) bool {
     return false;
 }
 
+/// Whether the host rejects a foreign `this` before a class method's
+/// callback runs, as V8 does for Node.js and Electron. Bun (JavaScriptCore),
+/// Deno and emnapi do not, so napi-zig checks the receiver itself there.
+fn hostChecksReceivers(env: Env) bool {
+    if (@import("builtin").cpu.arch.isWasm()) return false;
+    const global = env.getGlobal() catch return false;
+    for ([_][:0]const u8{ "Bun", "Deno" }) |name| {
+        var has = false;
+        if (c.napi_has_named_property(env.raw, global, name.ptr, &has) != .ok or has) return false;
+    }
+    return true;
+}
+
 /// `malloc`/`free` over napi-zig's allocator, with the size kept in front of
 /// each block.
 const WasmHeap = struct {
@@ -120,6 +144,7 @@ pub fn module(comptime Root: type) void {
             c.bindHost();
             if (config.dynamic_host and !hostIsUsable(raw_env)) return null;
             const env: Env = .{ .raw = raw_env };
+            class.check_receivers.store(!hostChecksReceivers(env), .monotonic);
             populate(env, exports) catch |err| {
                 env.throwZigError(err);
                 return null;
@@ -145,7 +170,7 @@ pub fn module(comptime Root: type) void {
                     },
                     .class => blk: {
                         comptime validateClass(Root, @field(Root, name));
-                        break :blk try class.Class(@field(Root, name)).define(env);
+                        break :blk try class.Class(@field(Root, name)).defineIn(env, Root);
                     },
                     .constant => try convert.toJs(env, @field(Root, name)),
                 };

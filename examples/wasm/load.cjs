@@ -8,8 +8,21 @@ const { WASI } = require('node:wasi')
 const { instantiateNapiModuleSync } = require('@emnapi/core')
 const { getDefaultContext } = require('@emnapi/runtime')
 
-module.exports = function loadWasmAddon(path) {
+// Bun's node:wasi has no `initialize` (the entry point of reactor modules
+// such as this one); do what it does there.
+function newWasi() {
   const wasi = new WASI({ version: 'preview1' })
+  if (typeof wasi.initialize !== 'function') {
+    wasi.initialize = (instance) => {
+      wasi.setMemory(instance.exports.memory)
+      instance.exports._initialize?.()
+    }
+  }
+  return wasi
+}
+
+module.exports = function loadWasmAddon(path) {
+  const wasi = newWasi()
   const { napiModule } = instantiateNapiModuleSync(readFileSync(path), {
     context: getDefaultContext(),
     wasi,

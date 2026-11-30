@@ -26,6 +26,18 @@ describe('ThreadsafeFunction', () => {
     assert.deepEqual(totals, [6, 11, 21])
   })
 
+  test('called from jobs on the thread pool', async () => {
+    const totals = await Promise.all([3, 6, 9, 12].map((from) => new Promise((resolve) => {
+      const seen = []
+      addon.countdownPooled(from, (remaining) => {
+        seen.push(remaining)
+        if (remaining === 0) resolve(seen)
+      })
+    })))
+    assert.deepEqual(totals, [3, 6, 9, 12].map((from) => Array.from({ length: from + 1 }, (_, i) => from - i)))
+    assert.throws(() => addon.countdownPooled(1, 'x'), TypeError)
+  })
+
   test('is released when a later argument is invalid', () => {
     // If the function leaked here it would keep the event loop (and so
     // this test process) alive forever.

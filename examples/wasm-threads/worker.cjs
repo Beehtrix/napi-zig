@@ -7,6 +7,19 @@ const { parentPort } = require('node:worker_threads')
 const { WASI } = require('node:wasi')
 const { instantiateNapiModuleSync, MessageHandler } = require('@emnapi/core')
 
+// Bun's node:wasi has no `initialize` (the entry point of reactor modules
+// such as this one); do what it does there.
+function newWasi() {
+  const wasi = new WASI({ version: 'preview1' })
+  if (typeof wasi.initialize !== 'function') {
+    wasi.initialize = (instance) => {
+      wasi.setMemory(instance.exports.memory)
+      instance.exports._initialize?.()
+    }
+  }
+  return wasi
+}
+
 const postMessage = (message) => parentPort.postMessage(message)
 // emnapi's thread-side code talks to the main thread through the web
 // worker globals; give it those names on Node.js.
@@ -15,7 +28,7 @@ Object.assign(globalThis, { self: globalThis, postMessage })
 const handler = new MessageHandler({
   postMessage,
   onLoad({ wasmModule, wasmMemory }) {
-    const wasi = new WASI({ version: 'preview1' })
+    const wasi = newWasi()
     return instantiateNapiModuleSync(wasmModule, {
       childThread: true,
       wasi,

@@ -19,6 +19,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const dynamic_step = b.step("example-dynamic", "Build the examples with dynamic host binding into zig-out/examples-dynamic/<name>");
     const node_step = b.step("test-node", "Run the examples' Node.js test suites");
     const node_dynamic_step = b.step("test-node-dynamic", "Run the same suites against dynamically bound addons");
+    // The same suites under the other runtimes that implement Node-API.
+    // Not part of `test`: they need the runtime installed (skipped if not).
+    const runtime_steps: RuntimeSteps = .{
+        .bun = b.step("test-bun", "Run the examples' suites under Bun, native (both host bindings) and wasm (skips if bun is not installed)"),
+        .deno = b.step("test-deno", "Run the examples' suites under Deno, native (both host bindings) and wasm (skips if deno is not installed)"),
+    };
     b.getInstallStep().dependOn(example_step);
 
     for (node_examples) |name| {
@@ -35,6 +41,14 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             example.installTo(b, if (binding == .import) example_step else dynamic_step, .{ .custom = dir });
             const tests = nodeTests(b, b.fmt("examples/{s}/test", .{name}), example);
             (if (binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
+            // On Windows an import-bound addon names `node.exe` as the
+            // library that provides Node-API, which bun.exe and deno.exe
+            // are not: only dynamic host binding works there.
+            if (binding == .dynamic or target.result.os.tag != .windows) {
+                inline for (.{ "bun", "deno" }) |runtime| {
+                    @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example).step);
+                }
+            }
         }
     }
 
@@ -54,6 +68,9 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const dir = if (lookup == .auto) "examples-dynamic/electron" else "examples-dynamic/electron-scan";
         electron.installTo(b, dynamic_step, .{ .custom = dir });
         node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+        inline for (.{ "bun", "deno" }) |runtime| {
+            @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/electron/test", electron).step);
+        }
         if (lookup == .auto) {
             // Inside a real Electron (main, renderer and utility process).
             // Not part of `test`: it needs the `electron` package and, on
@@ -67,7 +84,7 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         }
     }
 
-    const wasm_test_step = addWasm(b);
+    const wasm_test_step = addWasm(b, runtime_steps);
     addBench(b, target);
 
     const test_step = b.step("test", "Run all tests");
@@ -81,6 +98,20 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 fn nodeTests(b: *std.Build, test_dir: []const u8, example: *const addon_api.Addon) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{"node"});
     run.addFileArg(b.path("tests/run.mjs"));
+    run.addDirectoryArg(b.path(test_dir));
+    run.addFileArg(example.node_file);
+    if (example.dts_file) |dts| run.addFileArg(dts);
+    run.has_side_effects = true;
+    return run;
+}
+
+const RuntimeSteps = struct { bun: *std.Build.Step, deno: *std.Build.Step };
+
+/// `node tests/runtime.mjs <bun|deno> <test-dir> <addon> [index.d.ts]`
+fn runtimeTests(b: *std.Build, runtime: []const u8, test_dir: []const u8, example: *const addon_api.Addon) *std.Build.Step.Run {
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg(b.path("tests/runtime.mjs"));
+    run.addArg(runtime);
     run.addDirectoryArg(b.path(test_dir));
     run.addFileArg(example.node_file);
     if (example.dts_file) |dts| run.addFileArg(dts);
@@ -110,6 +141,10 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{
             .file = "bad_return.zig",
             .expected = "napi: method 'Image.pixels': return type '[*]u8': '[*]u8' cannot be converted to a JS value." ++ hint,
+        },
+        .{
+            .file = "bad_static_getter.zig",
+            .expected = "napi: static getter 'Config.default_level' must take no JS arguments",
         },
         .{
             .file = "unexported_class.zig",
@@ -161,7 +196,7 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 
 /// The WebAssembly example, run through emnapi when its runtime is
 /// installed (`npm install` at the repository root).
-fn addWasm(b: *std.Build) *std.Build.Step {
+fn addWasm(b: *std.Build, runtime_steps: RuntimeSteps) *std.Build.Step {
     const wasm = addAddonFrom(b, b, .{
         .name = "wasm",
         .root_source_file = b.path("examples/wasm/src/lib.zig"),
@@ -189,15 +224,20 @@ fn addWasm(b: *std.Build) *std.Build.Step {
     const wasm_test_step = b.step("test-wasm", "Run the WebAssembly example under emnapi (skips if emnapi is not installed)");
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm/test", wasm).step);
     wasm_test_step.dependOn(&nodeTests(b, "examples/wasm-threads/test", threads).step);
+    inline for (.{ "bun", "deno" }) |runtime| {
+        @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/wasm/test", wasm).step);
+        @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/wasm-threads/test", threads).step);
+    }
 
-    // Both modules in headless Chromium (Playwright). Not part of `test`:
-    // it needs the `playwright` package and a browser download.
+    // Both modules in headless Chromium, Firefox and WebKit (whichever
+    // Playwright has installed; NAPI_ZIG_BROWSERS picks). Not part of
+    // `test`: it needs the `playwright` package and browser downloads.
     const browser_run = b.addSystemCommand(&.{"node"});
     browser_run.addFileArg(b.path("tests/browser/run.mjs"));
     browser_run.addFileArg(wasm.node_file);
     browser_run.addFileArg(threads.node_file);
     browser_run.has_side_effects = true;
-    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium (needs playwright)");
+    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium, Firefox and WebKit (needs playwright)");
     browser_step.dependOn(&browser_run.step);
     return wasm_test_step;
 }

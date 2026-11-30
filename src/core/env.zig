@@ -198,7 +198,15 @@ pub const InstanceData = struct {
     /// `*T` returned from Zig maps back to the object that owns it.
     instances: std.AutoHashMapUnmanaged(usize, c.napi_ref) = .empty,
 
-    pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref };
+    /// `name`: what the class is called in JS (its export name).
+    pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };
+
+    pub fn constructorName(data: *InstanceData, id: *const anyopaque) ?[]const u8 {
+        for (data.constructors.items) |entry| {
+            if (entry.id == id) return entry.name;
+        }
+        return null;
+    }
 
     pub fn findConstructor(data: *InstanceData, id: *const anyopaque) ?c.napi_ref {
         for (data.constructors.items) |entry| {

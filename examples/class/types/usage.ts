@@ -15,6 +15,9 @@ const temperature = new addon.Temperature(20)
 temperature.fahrenheit = temperature.fahrenheit + 1
 export const freezing: boolean = temperature.isFreezing
 export const chained: addon.Temperature = temperature.warm(1).warm(2)
+addon.Temperature.precision = addon.Temperature.precision + 1
+export const zero: number = addon.Temperature.absoluteZero
+export const formatted: string = temperature.format()
 const dog = new addon.Dog('Rex')
 export const animal: addon.Animal = dog
 export const dogName: string = dog.name
@@ -30,3 +33,19 @@ counter._allocator
 temperature.isFreezing = true
 // @ts-expect-error an Animal is not a Dog
 new addon.Leash(new addon.Animal('cat', 4), 1)
+// @ts-expect-error getter-only static property
+addon.Temperature.absoluteZero = 0
+
+// Generic classes: one concrete class per exported instantiation.
+const numbers = new addon.NumberStack()
+numbers.push(1)
+export const popped: number | null = numbers.pop()
+const strings = new addon.StringStack()
+strings.push('a')
+export const poppedString: string | null = strings.pop()
+export const total: number = addon.sumStack(new addon.FloatStack())
+export const alias: addon.FloatStack = numbers
+// @ts-expect-error a StringStack holds strings
+strings.push(1)
+// @ts-expect-error the instantiations are different classes
+addon.sumStack(strings)

@@ -200,6 +200,41 @@ pub fn makeObject(env: napi.Env, key: [:0]const u8, value: napi.Value) !napi.Val
     return object;
 }
 
+// --- custom TypeScript types ----------------------------------------------------
+
+/// What `describeValue` accepts: a raw value with a narrower TS type.
+pub const Describable = napi.Typed(napi.Value, "string | number | boolean | null");
+
+/// Typed raw values: unconverted in Zig, a precise type in TypeScript.
+pub fn describeValue(alloc: std.mem.Allocator, value: Describable) ![]const u8 {
+    const v = value.value;
+    return switch (try v.typeOf()) {
+        .string => std.fmt.allocPrint(alloc, "string {s}", .{try v.as([]const u8, alloc)}),
+        .number => std.fmt.allocPrint(alloc, "number {d}", .{try v.as(f64, alloc)}),
+        .boolean => if (try v.as(bool, alloc)) "true" else "false",
+        else => "null",
+    };
+}
+
+/// Builds `{ [key]: value }`; the result type names the shape for TS.
+pub fn singleton(env: napi.Env, key: [:0]const u8, value: f64) !napi.Typed(napi.Value, "Record<string, number>") {
+    const object: napi.Value = .{ .env = env, .raw = try env.createObject() };
+    try object.set(key, value);
+    return .{ .value = object };
+}
+
+/// Any convertible type can be re-spelled: a checked string that TS sees
+/// as a template literal type.
+pub fn hexColor(alloc: std.mem.Allocator, r: u8, g: u8, b: u8) !napi.Typed([]const u8, "`#${string}`") {
+    return .{ .value = try std.fmt.allocPrint(alloc, "#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b }) };
+}
+
+/// Names of other exported declarations work too.
+pub fn colorOf(name: napi.Typed([]const u8, "Color | 'transparent'")) !?Color {
+    if (std.mem.eql(u8, name.value, "transparent")) return null;
+    return std.meta.stringToEnum(Color, name.value) orelse error.UnknownColor;
+}
+
 pub fn mapInts(alloc: std.mem.Allocator, items: []const i32, f: napi.Function(fn (i32, u32) i32)) ![]i32 {
     const out = try alloc.alloc(i32, items.len);
     for (items, 0..) |item, i| out[i] = try f.call(.{ item, @intCast(i) });

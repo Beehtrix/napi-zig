@@ -42,6 +42,10 @@ pub const Field = struct {
 
 pub const ClassDecl = struct {
     name: []const u8,
+    /// Where the members are declared in the source: the struct's own
+    /// name, or that of the type function that made it (`Stack` for
+    /// `pub const IntStack = Stack(i32);`).
+    source_name: []const u8 = "",
     /// Name of the base class, for `extends`.
     extends: ?[]const u8 = null,
     /// Parameters of `init`, or null when the class is constructed from an
@@ -51,6 +55,8 @@ pub const ClassDecl = struct {
     shape: []const Field,
     /// Fields exposed as properties.
     fields: []const Field,
+    /// Static properties (`napi_static_accessors`).
+    statics: []const Field = &.{},
     methods: []const Func,
 };
 
@@ -59,6 +65,8 @@ pub const Decl = union(enum) {
     class: ClassDecl,
     interface: struct { name: []const u8, fields: []const Field },
     alias: struct { name: []const u8, ts: []const u8 },
+    /// A second export of a class already declared under `target`.
+    class_alias: struct { name: []const u8, target: []const u8 },
     constant: struct { name: []const u8, ts: []const u8 },
 };
 
@@ -73,11 +81,21 @@ pub fn describe(comptime Root: type) []const Decl {
             switch (module.declKind(Root, name)) {
                 .skip => continue,
                 .function => list[n] = .{ .function = describeFn(Root, name, @field(Root, name), null) },
-                .class => list[n] = .{ .class = describeClass(Root, @field(Root, name)) },
+                .class => {
+                    const T = @field(Root, name);
+                    const first = class.exportName(Root, T).?;
+                    list[n] = if (std.mem.eql(u8, first, name))
+                        .{ .class = describeClass(Root, T) }
+                    else
+                        .{ .class_alias = .{ .name = name, .target = first } };
+                },
                 .type_only => {
                     const T = @field(Root, name);
                     list[n] = switch (@typeInfo(T)) {
-                        .@"struct" => .{ .interface = .{ .name = name, .fields = objectFields(Root, T) } },
+                        .@"struct" => if (@hasDecl(T, "napi_typed"))
+                            .{ .alias = .{ .name = name, .ts = T.napi_ts.literal } }
+                        else
+                            .{ .interface = .{ .name = name, .fields = objectFields(Root, T) } },
                         else => .{ .alias = .{ .name = name, .ts = structuralType(Root, T) } },
                     };
                 },
@@ -149,6 +167,18 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
         field_count += 1;
     }
 
+    var statics: [class.staticAccessorNames(T).len]Field = undefined;
+    for (class.staticAccessorNames(T), &statics) |name, *slot| {
+        const A = class.StaticAccessor(T, name);
+        slot.* = .{
+            .zig_name = name,
+            .js_name = naming.jsName(name),
+            .ts = tsType(Root, A.Type),
+            .readonly = !A.has_set,
+        };
+    }
+    const final_statics = statics;
+
     var methods: [s.decl_names.len]Func = undefined;
     var method_count: usize = 0;
     for (s.decl_names) |name| {
@@ -163,13 +193,21 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
     const final_methods = methods[0..method_count].*;
     const has_init = @hasDecl(T, "init");
     return .{
-        .name = convert.shortName(T),
+        .name = exportedName(Root, T) orelse convert.shortName(T),
+        .source_name = sourceName(T),
+        .statics = &final_statics,
         .extends = if (class.baseOf(T)) |B| (exportedName(Root, B) orelse convert.shortName(B)) else null,
         .init = if (has_init) params(Root, @TypeOf(T.init), null) else null,
         .shape = if (has_init) &.{} else objectFields(Root, T),
         .fields = &final_fields,
         .methods = &final_methods,
     };
+}
+
+/// `Stack` for `lib.Stack(i32)`, `Counter` for `lib.Counter`.
+fn sourceName(comptime T: type) []const u8 {
+    const short = convert.shortName(T);
+    return short[0 .. std.mem.indexOfScalar(u8, short, '(') orelse short.len];
 }
 
 fn objectFields(comptime Root: type, comptime T: type) []const Field {
@@ -220,6 +258,9 @@ fn fixedArray(comptime element: []const u8, comptime len: usize) []const u8 {
 
 /// The TypeScript spelling of a Zig type as seen from JS.
 pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
+    if (convert.hasHook(T, "napi_typed")) {
+        if (exportedName(Root, T)) |name| return name;
+    }
     if (convert.hasHook(T, "napi_ts")) {
         const d = T.napi_ts;
         const D = @TypeOf(d);
@@ -227,6 +268,8 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         if (@hasField(D, "type")) return tsType(Root, d.type);
         if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
+        if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsType(Root, d.writable_stream) ++ ">";
+        if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsType(Root, d.duplex[1]) ++ ">; writable: WritableStream<" ++ tsType(Root, d.duplex[0]) ++ "> }";
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsType(Root, d.async_iterator) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsType(Root, d.promise) ++ ">";
@@ -328,13 +371,15 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
         },
         .class => |cls| {
             try renderDoc(w, source, null, cls.name, "");
+            // (Members are documented where they are declared.)
+            const members = if (cls.source_name.len != 0) cls.source_name else cls.name;
             try w.print("export declare class {s}", .{cls.name});
             if (cls.extends) |base| try w.print(" extends {s}", .{base});
             try w.writeAll(" {\n");
             if (cls.init) |init_params| {
-                try renderDoc(w, source, cls.name, "init", "  ");
+                try renderDoc(w, source, members, "init", "  ");
                 try w.writeAll("  constructor(");
-                try renderParams(w, source, cls.name, "init", init_params);
+                try renderParams(w, source, members, "init", init_params);
                 try w.writeAll(")\n");
             } else {
                 try w.writeAll("  constructor(fields");
@@ -348,14 +393,18 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
                 }
                 try w.writeAll(" })\n");
             }
+            for (cls.statics) |f| {
+                try renderDoc(w, source, members, f.zig_name, "  ");
+                try w.print("  static {s}{s}: {s}\n", .{ if (f.readonly) "readonly " else "", f.js_name, f.ts });
+            }
             for (cls.fields) |f| {
-                try renderDoc(w, source, cls.name, f.zig_name, "  ");
+                try renderDoc(w, source, members, f.zig_name, "  ");
                 try w.print("  {s}{s}: {s}\n", .{ if (f.readonly) "readonly " else "", f.js_name, f.ts });
             }
             for (cls.methods) |m| {
-                try renderDoc(w, source, cls.name, m.zig_name, "  ");
+                try renderDoc(w, source, members, m.zig_name, "  ");
                 try w.print("  {s}{s}(", .{ if (m.static) "static " else "", m.js_name });
-                try renderParams(w, source, cls.name, m.zig_name, m.params);
+                try renderParams(w, source, members, m.zig_name, m.params);
                 try w.print("): {s}\n", .{m.ret});
             }
             try w.writeAll("}\n");
@@ -368,6 +417,10 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
                 try w.print("  {s}{s}: {s}\n", .{ f.js_name, if (f.optional) "?" else "", f.ts });
             }
             try w.writeAll("}\n");
+        },
+        .class_alias => |alias| {
+            try renderDoc(w, source, null, alias.name, "");
+            try w.print("export declare const {s}: typeof {s}\nexport type {s} = {s}\n", .{ alias.name, alias.target, alias.name, alias.target });
         },
         .alias => |alias| {
             try renderDoc(w, source, null, alias.name, "");

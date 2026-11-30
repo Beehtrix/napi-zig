@@ -13,6 +13,11 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /export declare class Dog extends Animal \{/)
   assert.match(dts, /readonly isFreezing: boolean/)
   assert.doesNotMatch(dts, /_allocator/)
+  assert.match(dts, /static precision: number/)
+  assert.match(dts, /static readonly absoluteZero: number/)
+  assert.match(dts, /export declare class NumberStack \{/)
+  assert.match(dts, /  push\(item: string\): void/)
+  assert.match(dts, /export declare const FloatStack: typeof NumberStack/)
 })
 
 test('index.d.ts type-checks real usage', async (t) => {

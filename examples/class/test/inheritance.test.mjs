@@ -1,13 +1,8 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import vm from 'node:vm'
-import v8 from 'node:v8'
-import { addon } from '../load.mjs'
+import { addon, gc, runtime } from '../load.mjs'
 
 const { Temperature, Animal, Dog, Leash } = addon
-
-v8.setFlagsFromString('--expose-gc')
-const gc = vm.runInNewContext('gc')
 
 async function collectUntil(condition) {
   for (let attempt = 0; attempt < 30 && !condition(); attempt++) {
@@ -58,10 +53,16 @@ describe('inheritance', () => {
     assert.throws(() => Dog.prototype.learn.call(animal), TypeError)
     assert.throws(() => Dog.prototype.describe.call(animal), TypeError)
     assert.throws(() => Object.getOwnPropertyDescriptor(Dog.prototype, 'tricks').get.call(animal), TypeError)
-    // Known limitation: V8 ties each native method to its own class, so the
-    // base's function objects cannot be borrowed for a derived instance.
-    // (Derived instances get their own copies of inherited methods.)
-    assert.throws(() => Animal.prototype.describe.call(new Dog('Rex')), TypeError)
+    // Known limitation: V8 under Node.js ties each native method to its own
+    // class, so the base's function objects cannot be borrowed for a derived
+    // instance. (Derived instances get their own copies of inherited
+    // methods.) Bun and Deno do not, and napi-zig's own receiver check
+    // accepts a derived instance.
+    if (runtime === 'node') {
+      assert.throws(() => Animal.prototype.describe.call(new Dog('Rex')), TypeError)
+    } else {
+      assert.equal(Animal.prototype.describe.call(new Dog('Rex')), 'Rex has 4 legs')
+    }
   })
 
   test('JS subclasses of native classes', () => {
@@ -100,14 +101,17 @@ describe('Reference(T)', () => {
     // Settle garbage left by earlier tests so the count is a real baseline.
     await collectUntil(() => false)
     const before = Animal.liveCount()
-    let leash = (() => new Leash(new Dog('Ghost'), 1))()
+    // The leash is only reachable through `holder` (a heap object), and
+    // only touched in short-lived frames: Bun's collector scans the stack
+    // conservatively and could otherwise keep it alive.
+    const holder = { leash: (() => new Leash(new Dog('Ghost'), 1))() }
     for (let i = 0; i < 5; i++) {
       gc()
       await new Promise((resolve) => setImmediate(resolve))
     }
     assert.equal(Animal.liveCount(), before + 1, 'the dog is only reachable through the native reference')
-    assert.equal(leash.dog.name, 'Ghost')
-    leash = null
+    assert.equal((() => holder.leash.dog.name)(), 'Ghost')
+    holder.leash = null
     assert.ok(await collectUntil(() => Animal.liveCount() <= before), 'releasing the leash releases the dog')
   })
 })

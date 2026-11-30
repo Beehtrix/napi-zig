@@ -1,5 +1,6 @@
 // The application worker: loads the threaded WebAssembly example and
-// exercises Async and ThreadsafeFunction, then posts a report to the page.
+// exercises Async, ThreadsafeFunction and streams, then posts a report to
+// the page.
 /* global emnapi, emnapiCore */
 importScripts('/node_modules/@emnapi/runtime/dist/emnapi.js', '/node_modules/@emnapi/core/dist/emnapi-core.js')
 
@@ -56,6 +57,20 @@ async function main() {
       if (remaining === 0) resolve(calls)
     })
   })
+
+  // Eight jobs at once on a pool of two threads; with a Web Worker each
+  // they would not even fit in the four workers this page allows.
+  report.pooled_countdowns = await Promise.all(Array.from({ length: 8 }, () => new Promise((resolve) => {
+    let calls = 0
+    addon.countdownPooled(2, (remaining) => {
+      calls++
+      if (remaining === 0) resolve(calls)
+    })
+  })))
+  report.pooled_threads = addon.pooledThreadCount()
+
+  const upper = new Blob(['streams in a browser']).stream().pipeThrough(addon.upperStream())
+  report.stream = await new Response(upper).text()
   return report
 }
 

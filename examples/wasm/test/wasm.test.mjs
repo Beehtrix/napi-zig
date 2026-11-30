@@ -33,6 +33,9 @@ test('wasm addon under emnapi', { skip }, async (t) => {
   await t.test('callbacks and buffers', () => {
     assert.deepEqual(addon.mapInts([1, 2, 3], (v) => v * 2), [2, 4, 6])
     assert.deepEqual([...addon.reverse(Buffer.from([1, 2, 3]))], [3, 2, 1])
+    const scaled = addon.scale(new Float64Array([1, 2.5, -4]), 2)
+    assert.ok(scaled instanceof Float64Array)
+    assert.deepEqual([...scaled], [2, 5, -8])
   })
 
   await t.test('classes', () => {

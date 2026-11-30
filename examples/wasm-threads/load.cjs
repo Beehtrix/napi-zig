@@ -10,8 +10,21 @@ const { Worker } = require('node:worker_threads')
 const { instantiateNapiModuleSync } = require('@emnapi/core')
 const { getDefaultContext } = require('@emnapi/runtime')
 
-module.exports = function loadThreadedWasmAddon(path, options = {}) {
+// Bun's node:wasi has no `initialize` (the entry point of reactor modules
+// such as this one); do what it does there.
+function newWasi() {
   const wasi = new WASI({ version: 'preview1' })
+  if (typeof wasi.initialize !== 'function') {
+    wasi.initialize = (instance) => {
+      wasi.setMemory(instance.exports.memory)
+      instance.exports._initialize?.()
+    }
+  }
+  return wasi
+}
+
+module.exports = function loadThreadedWasmAddon(path, options = {}) {
+  const wasi = newWasi()
   // One memory shared by every thread. The bounds must cover what the
   // module was linked with (addAddon's wasm_initial_memory / wasm_max_memory).
   const memory = new WebAssembly.Memory({

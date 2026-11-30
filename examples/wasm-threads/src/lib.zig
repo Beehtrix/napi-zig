@@ -1,6 +1,6 @@
 //! Threads on WebAssembly: built for wasm32-wasi with the `atomics` and
-//! `bulk_memory` features, `std.Thread`, `napi.Async` and
-//! `napi.ThreadsafeFunction` work as they do natively.
+//! `bulk_memory` features, `std.Thread`, `napi.Async`,
+//! `napi.ThreadsafeFunction` and the streams work as they do natively.
 
 const std = @import("std");
 const napi = @import("napi");
@@ -98,6 +98,67 @@ pub fn countdown(from: u32, progress: Progress) !void {
     errdefer progress.release();
     // Like spawn + detach, but also safe on WebAssembly.
     try napi.spawnDetached(countdownThread, .{ from, progress });
+}
+
+// --- streams ---------------------------------------------------------------------
+
+/// Upper-cases text as it streams through; each step runs on the pool.
+const Upper = struct {
+    pending: ?[]u8 = null,
+
+    pub fn write(self: *Upper, chunk: napi.Bytes) !void {
+        self.pending = try std.ascii.allocUpperString(napi.allocator, chunk.data);
+    }
+
+    pub fn next(self: *Upper, alloc: std.mem.Allocator) !?napi.Bytes {
+        const out = self.pending orelse return null;
+        defer napi.allocator.free(out);
+        self.pending = null;
+        return .{ .data = try alloc.dupe(u8, out) };
+    }
+
+    pub fn deinit(self: *Upper) void {
+        if (self.pending) |p| napi.allocator.free(p);
+    }
+};
+
+/// A transform stream: `readable.pipeThrough(upperStream())`.
+pub fn upperStream() napi.Duplex(Upper) {
+    return .{ .state = .{} };
+}
+
+// --- ThreadsafeFunction from the pool -------------------------------------------
+
+/// Distinct threads that ran a pooled countdown.
+var pooled_threads: [64]std.atomic.Value(u32) = @splat(.init(0));
+var pooled_thread_count = std.atomic.Value(u32).init(0);
+
+fn notePooledThread() void {
+    const id: u32 = @truncate(std.Thread.getCurrentId());
+    const known = pooled_thread_count.load(.acquire);
+    for (pooled_threads[0..@min(known, pooled_threads.len)]) |*slot| {
+        if (slot.load(.acquire) == id +% 1) return;
+    }
+    const index = pooled_thread_count.fetchAdd(1, .acq_rel);
+    if (index < pooled_threads.len) pooled_threads[index].store(id +% 1, .release);
+}
+
+fn pooledCountdown(from: u32, progress: Progress) void {
+    notePooledThread();
+    countdownThread(from, progress);
+}
+
+/// `countdown`, but run as a job on the Async pool: no thread (on wasm: no
+/// Web Worker) is created for it.
+pub fn countdownPooled(env: napi.Env, from: u32, progress: Progress) !void {
+    errdefer progress.release();
+    try napi.spawnOnPool(env, pooledCountdown, .{ from, progress });
+}
+
+/// How many different threads have run pooled countdowns (at most the
+/// pool size).
+pub fn pooledThreadCount() u32 {
+    return pooled_thread_count.load(.acquire);
 }
 
 comptime {

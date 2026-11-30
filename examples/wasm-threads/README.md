@@ -19,6 +19,8 @@ What works, with the same source as a native build:
 | `napi.Async(T)` | a bounded thread pool (4 threads by default, `pub const napi_wasm_pool_size` in the root file); further tasks wait in a queue. Completion is delivered to the JS thread through a thread-safe function. `cancelOn(signal)` and `CancelToken` work; a task cancelled while queued never runs. |
 | `napi.ThreadsafeFunction` | callable from any wasm thread |
 | `napi.spawnDetached(f, args)` | fire-and-forget threads (see below) |
+| `napi.spawnOnPool(env, f, args)` | a fire-and-forget job on the `Async` pool: no new thread - here, no new Web Worker - for short jobs that report through a `ThreadsafeFunction` (`countdownPooled`) |
+| `napi.Sink`, `napi.Duplex`, `AsyncIterator` | every step on the pool (`upperStream`) |
 | `std.Thread.spawn(napi.thread_config, f, args)` + `join()` | threads you manage yourself |
 
 `load.cjs` and `worker.cjs` are a complete loader: the first creates the
@@ -40,7 +42,8 @@ every wasm thread.
   must create the shared memory with matching bounds.
 - The standard library has no allocator for threaded wasm, so napi-zig
   ships one (`src/core/wasm_heap.zig`) and installs it as the page allocator.
-- Tested on Node.js and in headless Chromium with emnapi 1.x.
+- Tested on Node.js, Bun and Deno and in headless Chromium, Firefox and
+  WebKit with emnapi 1.x.
 
 ## In the browser
 
@@ -54,5 +57,6 @@ every wasm thread.
   occasionally has to wait, which the main thread of a page may not do;
 - workers cannot start while their creator is busy, so let emnapi keep some
   ready: `reuseWorker: { size: N, strict: true }` with N >= the pool size
-  plus the threads you spawn yourself;
+  plus the threads you spawn yourself (jobs started with `spawnOnPool`
+  need none of their own);
 - no WASI is needed: pass a stub (`{ wasiImport: {}, initialize() {} }`).
