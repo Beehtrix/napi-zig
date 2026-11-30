@@ -13,4 +13,7 @@ To update: `npm pack node-api-headers`, copy `include/` and `def/`, then
 regenerate `def/node.def`:
 
     { echo "NAME NODE.EXE"; echo "EXPORTS"; \
-      cat def/js_native_api.def def/node_api.def | grep -v "^NAME\|^EXPORTS" | grep . | sort -u; } > def/node.def
+      for f in def/js_native_api.def def/node_api.def; do cat "$f"; echo; done \
+        | grep -v "^NAME\|^EXPORTS" | grep . | sort -u; } > def/node.def
+
+(The `echo` matters: the upstream files do not end with a newline.)

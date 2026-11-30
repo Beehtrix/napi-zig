@@ -227,6 +227,7 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         if (@hasField(D, "type")) return tsType(Root, d.type);
         if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
+        if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsType(Root, d.async_iterator) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsType(Root, d.promise) ++ ">";
         if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"));

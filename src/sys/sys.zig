@@ -170,6 +170,12 @@ pub const sig = struct {
     pub const napi_create_bigint_uint64 = fn (env: napi_env, value: u64, result: *napi_value) callconv(.c) napi_status;
     pub const napi_create_bigint_words = fn (env: napi_env, sign_bit: c_int, word_count: usize, words: [*]const u64, result: *napi_value) callconv(.c) napi_status;
     pub const napi_create_string_utf8 = fn (env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_create_string_latin1 = fn (env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) callconv(.c) napi_status;
+    pub const napi_create_string_utf16 = fn (env: napi_env, str: ?[*]const u16, length: usize, result: *napi_value) callconv(.c) napi_status;
+    // Node-API 10. Only referenced when the addon declares that version (or
+    // binds dynamically, where availability is checked at run time).
+    pub const node_api_create_external_string_latin1 = fn (env: napi_env, str: [*]u8, length: usize, finalize_callback: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value, copied: ?*bool) callconv(.c) napi_status;
+    pub const node_api_create_external_string_utf16 = fn (env: napi_env, str: [*]u16, length: usize, finalize_callback: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value, copied: ?*bool) callconv(.c) napi_status;
     pub const napi_create_symbol = fn (env: napi_env, description: napi_value, result: *napi_value) callconv(.c) napi_status;
 
     pub const napi_get_value_double = fn (env: napi_env, value: napi_value, result: *f64) callconv(.c) napi_status;
@@ -498,6 +504,22 @@ pub inline fn napi_create_bigint_words(env: napi_env, sign_bit: c_int, word_coun
 
 pub inline fn napi_create_string_utf8(env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) napi_status {
     return host("napi_create_string_utf8")(env, str, length, result);
+}
+
+pub inline fn napi_create_string_latin1(env: napi_env, str: ?[*]const u8, length: usize, result: *napi_value) napi_status {
+    return host("napi_create_string_latin1")(env, str, length, result);
+}
+
+pub inline fn napi_create_string_utf16(env: napi_env, str: ?[*]const u16, length: usize, result: *napi_value) napi_status {
+    return host("napi_create_string_utf16")(env, str, length, result);
+}
+
+pub inline fn node_api_create_external_string_latin1(env: napi_env, str: [*]u8, length: usize, finalize_callback: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value, copied: ?*bool) napi_status {
+    return host("node_api_create_external_string_latin1")(env, str, length, finalize_callback, finalize_hint, result, copied);
+}
+
+pub inline fn node_api_create_external_string_utf16(env: napi_env, str: [*]u16, length: usize, finalize_callback: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value, copied: ?*bool) napi_status {
+    return host("node_api_create_external_string_utf16")(env, str, length, finalize_callback, finalize_hint, result, copied);
 }
 
 pub inline fn napi_create_symbol(env: napi_env, description: napi_value, result: *napi_value) napi_status {

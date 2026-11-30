@@ -52,3 +52,17 @@ export const wrong: string = addon.sum(1, 2)
 addon.mapInts([1], (value: string) => 1)
 // @ts-expect-error Map key type is checked
 addon.invertMap(new Map([[1, 1]]))
+
+// Symbol, WeakRef, ExternalString
+export const sym: symbol = addon.makeSymbol('x')
+export const anonymous: symbol = addon.makeSymbol()
+export const described: string | null = addon.symbolDescription(Symbol.iterator)
+export const bumped: number = addon.bumpSymbolCounter({}, sym)
+addon.observe({ name: 'x' })
+export const observed: string | null = addon.observedName()
+export const latin1: string = addon.latin1String(3, 65)
+export const utf16: string = addon.utf16String('ab', 2)
+// @ts-expect-error a string is not a symbol
+addon.symbolDescription('x')
+// @ts-expect-error a weak reference needs an object
+addon.observe(1)

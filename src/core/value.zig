@@ -63,6 +63,29 @@ pub const Value = struct {
         try self.env.check(c.napi_set_named_property(self.env.raw, self.raw, name.ptr, raw));
     }
 
+    /// `object[key]` for any key: a `napi.Symbol`, a string, a number.
+    pub fn getProperty(self: Value, key: anytype) Error!Value {
+        const js_key = try convert.toJs(self.env, key);
+        var result: c.napi_value = null;
+        try self.env.check(c.napi_get_property(self.env.raw, self.raw, js_key, &result));
+        return .{ .env = self.env, .raw = result };
+    }
+
+    /// `object[key] = value` for any key.
+    pub fn setProperty(self: Value, key: anytype, value: anytype) Error!void {
+        const js_key = try convert.toJs(self.env, key);
+        const js_value = try convert.toJs(self.env, value);
+        try self.env.check(c.napi_set_property(self.env.raw, self.raw, js_key, js_value));
+    }
+
+    /// `key in object` for any key.
+    pub fn hasProperty(self: Value, key: anytype) Error!bool {
+        const js_key = try convert.toJs(self.env, key);
+        var result = false;
+        try self.env.check(c.napi_has_property(self.env.raw, self.raw, js_key, &result));
+        return result;
+    }
+
     pub fn has(self: Value, name: [:0]const u8) Error!bool {
         var result = false;
         try self.env.check(c.napi_has_named_property(self.env.raw, self.raw, name.ptr, &result));

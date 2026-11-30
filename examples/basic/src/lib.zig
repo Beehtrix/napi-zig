@@ -260,6 +260,101 @@ pub fn liveWordIterators() i32 {
     return live_word_iterators.load(.monotonic);
 }
 
+// --- symbols -------------------------------------------------------------------
+
+/// A fresh, unique symbol.
+pub fn makeSymbol(env: napi.Env, description: ?[]const u8) !napi.Symbol {
+    return napi.Symbol.create(env, description);
+}
+
+/// `Symbol.for(key)`: the same symbol for the same key, everywhere.
+pub fn registeredSymbol(env: napi.Env, key: []const u8) !napi.Symbol {
+    return napi.Symbol.forKey(env, key);
+}
+
+pub fn symbolDescription(alloc: std.mem.Allocator, symbol: napi.Symbol) !?[]const u8 {
+    return symbol.description(alloc);
+}
+
+/// Reads and writes a property whose key is a symbol.
+pub fn bumpSymbolCounter(object: napi.Value, key: napi.Symbol) !i32 {
+    const current: i32 = if (try object.hasProperty(key)) try (try object.getProperty(key)).as(i32, undefined) else 0;
+    try object.setProperty(key, current + 1);
+    return current + 1;
+}
+
+/// Uses a well-known symbol: is the value iterable?
+pub fn isIterable(env: napi.Env, value: napi.Value) !bool {
+    const t = try value.typeOf();
+    if (t != .object and t != .string and t != .function) return false;
+    const key = try napi.Symbol.wellKnown(env, .iterator);
+    return try (try value.getProperty(key)).typeOf() == .function;
+}
+
+// --- weak references -----------------------------------------------------------
+
+var observed: ?napi.WeakRef = null;
+
+/// Remembers `target` without keeping it alive.
+pub fn observe(env: napi.Env, target: napi.WeakRef) void {
+    if (observed) |previous| previous.deinit(env);
+    observed = target;
+}
+
+/// The observed object's `name`, or null once it has been collected.
+pub fn observedName(env: napi.Env, alloc: std.mem.Allocator) !?[]const u8 {
+    const weak = observed orelse return null;
+    const target = try weak.deref(env) orelse return null;
+    return try (try target.get("name")).as([]const u8, alloc);
+}
+
+// --- external strings ----------------------------------------------------------
+
+/// Counts the bytes handed to JS as external strings that are still alive.
+var external_bytes = std.atomic.Value(isize).init(0);
+
+const counting_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &.{
+    .alloc = countingAlloc,
+    .resize = std.mem.Allocator.noResize,
+    .remap = std.mem.Allocator.noRemap,
+    .free = countingFree,
+} };
+
+fn countingAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    const ptr = napi.allocator.rawAlloc(len, alignment, ra) orelse return null;
+    _ = external_bytes.fetchAdd(@intCast(len), .monotonic);
+    return ptr;
+}
+
+fn countingFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    _ = external_bytes.fetchSub(@intCast(memory.len), .monotonic);
+    napi.allocator.rawFree(memory, alignment, ra);
+}
+
+/// A Latin-1 string of `length` copies of `byte`, handed to JS without a
+/// copy where the host supports it.
+pub fn latin1String(length: u32, byte: u8) !napi.ExternalString(u8) {
+    const data = try counting_allocator.alloc(u8, length);
+    @memset(data, byte);
+    return .{ .data = data, .allocator = counting_allocator };
+}
+
+/// The same for UTF-16 code units.
+pub fn utf16String(alloc: std.mem.Allocator, text: []const u8, times: u32) !napi.ExternalString(u16) {
+    const unit = try std.unicode.utf8ToUtf16LeAlloc(alloc, text);
+    const data = try counting_allocator.alloc(u16, unit.len * times);
+    for (0..times) |i| @memcpy(data[i * unit.len ..][0..unit.len], unit);
+    return .{ .data = data, .allocator = counting_allocator };
+}
+
+pub fn externalStringsSupported() bool {
+    return napi.ExternalString(u8).supported();
+}
+
+pub fn externalBytesAlive() i64 {
+    return external_bytes.load(.monotonic);
+}
+
 comptime {
     napi.module(@This());
 }
