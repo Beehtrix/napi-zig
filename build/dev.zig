@@ -265,6 +265,10 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: unknown option .readonly in unknown_member_option.Box.napi_members.size (expected .symbol, .symbol_for, .name, .writable, .enumerable or .configurable)",
         },
         .{
+            .file = "namespace_member_option.zig",
+            .expected = "napi: napi_members of a namespace only takes .name (member 'hello' has .writable)",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,

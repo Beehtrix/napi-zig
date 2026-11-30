@@ -469,3 +469,67 @@ pub fn tallyAdd(tally: napi.External(Tally), n: u32) u32 {
 comptime {
     napi.module(@This());
 }
+
+// --- namespaces (1.9) ---------------------------------------------------
+
+/// Geometry helpers, exported as a nested object: `geometry.circleArea(1)`.
+pub const geometry = struct {
+    pub const napi_namespace = true;
+    /// Exact JS names for members the camelCase mapping would mangle.
+    pub const napi_members = .{ .area_v2 = .{ .name = "area_v2" } };
+
+    pub const UNIT: f64 = 1;
+
+    /// The area of a circle of radius `r`.
+    pub fn circle_area(r: f64) f64 {
+        return std.math.pi * r * r;
+    }
+
+    pub fn area_v2(w: f64, h: f64) f64 {
+        return w * h;
+    }
+
+    /// A plain object type, declared inside the namespace.
+    pub const Pos = struct { x: f64, y: f64 };
+
+    pub fn midpoint(a: Pos, b: Pos) Pos {
+        return .{ .x = (a.x + b.x) / 2, .y = (a.y + b.y) / 2 };
+    }
+
+    /// A class in a namespace.
+    pub const Ruler = struct {
+        length: f64,
+
+        pub fn init(length: f64) Ruler {
+            return .{ .length = length };
+        }
+
+        pub fn fits(self: *const Ruler, p: Pos) bool {
+            return @abs(p.x) <= self.length and @abs(p.y) <= self.length;
+        }
+    };
+
+    pub const shapes = struct {
+        pub const napi_namespace = true;
+
+        /// Uses a class of the enclosing namespace.
+        pub fn unit_ruler() Ruler {
+            return .{ .length = 1 };
+        }
+    };
+};
+
+/// A namespace that is also a function: `version()` and `version.major`.
+pub const version = struct {
+    pub const napi_namespace = versionString;
+
+    fn versionString() []const u8 {
+        return "2.1.0";
+    }
+
+    pub const major: u32 = 2;
+
+    pub fn at_least(m: u32) bool {
+        return major >= m;
+    }
+};

@@ -95,3 +95,12 @@ export const tallied: number = addon.tallyAdd(addon.tallyNew(), 1)
 addon.cursorNext(addon.tallyNew())
 // @ts-expect-error nor is a plain object
 addon.cursorNext({})
+// Namespaces (napi_namespace, 1.9).
+export const geoArea: number = addon.geometry.circleArea(1) + addon.geometry.area_v2(1, 2) + addon.geometry.UNIT
+export const mid: addon.geometry.Pos = addon.geometry.midpoint({ x: 0, y: 0 }, { x: 1, y: 1 })
+export const ruler: addon.geometry.Ruler = addon.geometry.shapes.unitRuler()
+export const fits: boolean = new addon.geometry.Ruler(1).fits(mid)
+export const versionText: string = addon.version()
+export const major: number = addon.version.major
+// @ts-expect-error the namespace has no such member
+addon.geometry.areaV2(1, 2)

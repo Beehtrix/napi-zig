@@ -1001,7 +1001,10 @@ pub const ClassWithFactory = struct {
 
     pub const napi_accessors = .{ .name = .{ .get = getName, .set = setNameProp } };
 
-    /// No `init`: `new ClassWithFactory()` must throw, as in napi-rs.
+    /// `new ClassWithFactory()` throws, as in napi-rs: instances come
+    /// from the factories.
+    pub const napi_constructor = false;
+
     pub fn deinit(self: *ClassWithFactory) void {
         napi.allocator.free(self._name);
     }
@@ -2974,3 +2977,119 @@ pub fn queuedCancelAtTeardownOutcome(env: Env, ms: u32) !napi.Async(TeardownOutc
     stash_lock.store(false, .release);
     return .spawn(waitQueued, .{ kept orelse return env.throw(.@"error", "no queued cancel kept", .{}), ms });
 }
+
+// --- namespaces (napi_namespace, 1.9) ---------------------------------------------------------
+// napi-rs `#[napi] mod xxh3` / `#[napi(namespace = "a.b")]`.
+
+fn byteSum(input: napi.Buffer) u64 {
+    var h: u64 = 0;
+    for (input.data) |b| h +%= b;
+    return h;
+}
+
+pub fn xxh64_alias(input: napi.Buffer) napi.BigInt(u64) {
+    return .{ .value = byteSum(input) };
+}
+
+pub const xxh3 = struct {
+    pub const napi_namespace = true;
+    pub const napi_members = .{ .xxh3_64 = .{ .name = "xxh3_64" } };
+
+    pub const ALIGNMENT: u32 = 16;
+
+    pub fn xxh3_64(input: napi.Buffer) napi.BigInt(u64) {
+        return .{ .value = byteSum(input) };
+    }
+
+    /// xxh128 function
+    pub fn xxh128(input: napi.Buffer) u128 {
+        var h: u128 = 0;
+        for (input.data) |b| h +%= b;
+        return h;
+    }
+
+    /// Xxh3 class
+    pub const Xxh3 = struct {
+        _inner: u64,
+
+        pub fn init() Xxh3 {
+            return .{ ._inner = 0 };
+        }
+
+        /// update
+        pub fn update(self: *Xxh3, input: napi.Buffer) void {
+            self._inner +%= byteSum(input);
+        }
+
+        pub fn digest(self: *const Xxh3) napi.BigInt(u64) {
+            return .{ .value = self._inner };
+        }
+    };
+
+    pub const nested = struct {
+        pub const napi_namespace = true;
+
+        pub fn xxh3_nested_plus(a: u32, b: u32) u32 {
+            return a + b;
+        }
+    };
+};
+
+pub const xxh2 = struct {
+    pub const napi_namespace = true;
+
+    pub fn xxh2_plus(a: u32, b: u32) u32 {
+        return a + b;
+    }
+
+    pub fn xxh3_xxh64_alias(input: napi.Buffer) napi.BigInt(u64) {
+        return .{ .value = byteSum(input) };
+    }
+};
+
+/// `deep` is also the root of the `deep.*` namespaces, which are set on this function.
+pub const deep = struct {
+    pub const napi_namespace = deepRoot;
+
+    fn deepRoot() []const u8 {
+        return "root";
+    }
+
+    pub const left = struct {
+        pub const napi_namespace = true;
+
+        pub fn deep_left() []const u8 {
+            return "left";
+        }
+
+        /// Uses `DeepRight` from another namespace.
+        pub fn deep_left_to_right(v: u32) right.DeepRight {
+            return .{ ._value = v };
+        }
+
+        pub const inner = struct {
+            pub const napi_namespace = true;
+            pub const DEEP_DEPTH: u32 = 3;
+        };
+    };
+
+    pub const right = struct {
+        pub const napi_namespace = true;
+
+        pub const DeepRight = struct {
+            _value: u32,
+
+            pub fn init(v: u32) DeepRight {
+                return .{ ._value = v };
+            }
+
+            pub fn value(self: *const DeepRight) u32 {
+                return self._value;
+            }
+
+            pub fn describe() []const u8 {
+                return "DeepRight";
+            }
+        };
+    };
+};

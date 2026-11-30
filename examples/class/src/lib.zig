@@ -411,3 +411,23 @@ const Primitive = union(enum) {
 comptime {
     napi.module(@This());
 }
+
+/// A class JS cannot construct (`napi_constructor = false`, 1.9): its
+/// instances come from `Voucher.issue`, which numbers them.
+pub const Voucher = struct {
+    number: u32,
+
+    pub const napi_constructor = false;
+
+    var issued: u32 = 0;
+
+    pub fn issue() Voucher {
+        issued += 1;
+        return .{ .number = issued };
+    }
+
+    pub fn next(self: *const Voucher) Voucher {
+        _ = self;
+        return issue();
+    }
+};

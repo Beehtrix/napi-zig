@@ -101,6 +101,18 @@ pub const Problem = struct {
     reason: []const u8,
 };
 
+/// Whether `T` is a pub declaration of `Scope` or of a namespace in it
+/// (`napi_namespace`, 1.9).
+pub fn exportedIn(comptime Scope: type, comptime T: type) bool {
+    for (@typeInfo(Scope).@"struct".decl_names) |name| {
+        if (@TypeOf(@field(Scope, name)) != type) continue;
+        const D = @field(Scope, name);
+        if (D == T) return true;
+        if (@typeInfo(D) == .@"struct" and @hasDecl(D, "napi_namespace") and exportedIn(D, T)) return true;
+    }
+    return false;
+}
+
 /// Like `canConvert`, but says what is wrong. With `Root`, class types must
 /// also be pub declarations of the addon root (otherwise JS would have no
 /// constructor for them).
@@ -140,9 +152,7 @@ pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) 
             .hooked => unreachable,
             .class => {
                 const R = Root orelse return null;
-                for (@typeInfo(R).@"struct".decl_names) |name| {
-                    if (@TypeOf(@field(R, name)) == type and @field(R, name) == T) return null;
-                }
+                if (exportedIn(R, T)) return null;
                 return .{
                     .culprit = T,
                     .reason = "is a struct with methods, so it would be a class, but it is not a pub declaration of the addon root file",

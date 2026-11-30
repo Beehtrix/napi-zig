@@ -50,12 +50,16 @@ pub const SourceInfo = struct {
         return entry.doc;
     }
 
+    /// The namespace being rendered (`ns.inner.`), which every lookup is
+    /// relative to (the `.d.ts` generator is single-threaded). (1.9)
+    pub var scope: []const u8 = "";
+
     fn find(info: *const SourceInfo, container: ?[]const u8, name: []const u8) ?Entry {
         var buf: [512]u8 = undefined;
         const key = if (container) |c_name|
-            std.fmt.bufPrint(&buf, "{s}.{s}", .{ c_name, name }) catch return null
+            std.fmt.bufPrint(&buf, "{s}{s}.{s}", .{ scope, c_name, name }) catch return null
         else
-            name;
+            std.fmt.bufPrint(&buf, "{s}{s}", .{ scope, name }) catch return null;
         return info.entries.get(key);
     }
 
@@ -91,12 +95,13 @@ pub const SourceInfo = struct {
             } else if (tree.fullVarDecl(node)) |var_decl| {
                 const name = identifier(tree.tokenSlice(var_decl.ast.mut_token + 1));
                 try info.put(container, name, .{ .doc = try docBefore(arena, tree, var_decl.firstToken()) });
-                // Only one level of nesting is exported, so only one is walked.
-                if (container != null) continue;
+                // Nested containers: classes in namespaces (1.9), keyed
+                // `ns.Class.member`.
                 const init_node = var_decl.ast.init_node.unwrap() orelse continue;
                 var container_buf: [2]Ast.Node.Index = undefined;
                 const decl = tree.fullContainerDecl(&container_buf, init_node) orelse continue;
-                try info.walk(tree, decl.ast.members, name);
+                const path = if (container) |c_name| try std.fmt.allocPrint(arena, "{s}.{s}", .{ c_name, name }) else name;
+                try info.walk(tree, decl.ast.members, path);
             } else if (tree.fullContainerField(node)) |field| {
                 if (field.ast.tuple_like) continue;
                 const name = identifier(tree.tokenSlice(field.ast.main_token));
