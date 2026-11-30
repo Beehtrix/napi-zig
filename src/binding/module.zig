@@ -19,7 +19,32 @@ pub fn isReservedDecl(comptime name: []const u8) bool {
         std.mem.eql(u8, name, "main");
 }
 
-pub const DeclKind = enum { function, class, constant, type_only, skip };
+pub const DeclKind = enum { function, class, constant, type_only, namespace, skip };
+
+/// Whether `T` is a namespace: a struct with `pub const napi_namespace`
+/// (`true`, or a function that is the namespace object itself). (1.9)
+pub fn isNamespace(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "napi_namespace");
+}
+
+/// The JS name of a function or namespace member `name` of `Scope`:
+/// `napi_members = .{ .name = .{ .name = "js" } }` in a namespace, else the
+/// usual mapping. (1.9)
+pub fn memberJsName(comptime Scope: type, comptime name: []const u8) [:0]const u8 {
+    if (isNamespace(Scope) and @hasDecl(Scope, "napi_members")) {
+        const M = @TypeOf(Scope.napi_members);
+        for (@typeInfo(M).@"struct".field_names) |member| {
+            if (!@hasDecl(Scope, member)) @compileError("napi: napi_members of namespace '" ++ @typeName(Scope) ++ "' names '" ++ member ++ "', which is not one of its pub declarations");
+            const opts = @field(Scope.napi_members, member);
+            for (@typeInfo(@TypeOf(opts)).@"struct".field_names) |opt| {
+                if (!std.mem.eql(u8, opt, "name")) @compileError("napi: napi_members of a namespace only takes .name (member '" ++ member ++ "' has ." ++ opt ++ ")");
+            }
+        }
+        if (@hasField(M, name)) return @field(Scope.napi_members, name).name ++ "";
+    }
+    const D = @TypeOf(@field(Scope, name));
+    return if (@typeInfo(D) == .@"fn") naming.jsName(name) else name ++ "";
+}
 
 /// How a pub decl of the root is exported. Shared with the `.d.ts` generator.
 pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
@@ -29,6 +54,7 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
         .@"fn" => |f| return if (f.is_generic) .skip else .function,
         .type => {
             const T = @field(Root, name);
+            if (isNamespace(T)) return .namespace;
             return switch (@typeInfo(T)) {
                 .@"struct" => |s| if (@hasDecl(T, "napi_typed"))
                     .type_only
@@ -159,25 +185,43 @@ pub fn module(comptime Root: type) void {
 
         fn populate(env: Env, exports: c.napi_value) Error!void {
             @setEvalBranchQuota(1_000_000);
-            inline for (@typeInfo(Root).@"struct".decl_names) |name| {
-                const value: c.napi_value = switch (comptime declKind(Root, name)) {
+            try populateScope(env, Root, exports);
+        }
+
+        /// The pub decls of `Scope` (the root, or a namespace in it) as
+        /// properties of `target`.
+        fn populateScope(env: Env, comptime Scope: type, target: c.napi_value) Error!void {
+            inline for (@typeInfo(Scope).@"struct".decl_names) |name| {
+                const export_name = comptime memberJsName(Scope, name);
+                const value: c.napi_value = switch (comptime declKind(Scope, name)) {
                     .skip, .type_only => continue,
-                    .function => blk: {
-                        comptime function.validate("function '" ++ name ++ "'", @TypeOf(@field(Root, name)), null, Root);
-                        const js_name = comptime naming.jsName(name);
-                        var result: c.napi_value = null;
-                        try env.check(c.napi_create_function(env.raw, js_name.ptr, js_name.len, function.callback(@field(Root, name), null), null, &result));
-                        break :blk result;
-                    },
+                    .function => try makeFunction(env, export_name, @field(Scope, name)),
                     .class => blk: {
-                        comptime validateClass(Root, @field(Root, name));
-                        break :blk try class.Class(@field(Root, name)).defineIn(env, Root);
+                        comptime validateClass(Root, @field(Scope, name));
+                        break :blk try class.Class(@field(Scope, name)).defineIn(env, Scope);
                     },
-                    .constant => try convert.toJs(env, @field(Root, name)),
+                    .constant => try convert.toJs(env, @field(Scope, name)),
+                    .namespace => blk: {
+                        const NS = @field(Scope, name);
+                        // A namespace that is a function: its members are
+                        // set on it.
+                        const holder = if (comptime @typeInfo(@TypeOf(NS.napi_namespace)) == .@"fn")
+                            try makeFunction(env, export_name, NS.napi_namespace)
+                        else
+                            try env.createObject();
+                        try populateScope(env, NS, holder);
+                        break :blk holder;
+                    },
                 };
-                const export_name = comptime if (declKind(Root, name) == .function) naming.jsName(name) else name ++ "";
-                try env.check(c.napi_set_named_property(env.raw, exports, export_name.ptr, value));
+                try env.check(c.napi_set_named_property(env.raw, target, export_name.ptr, value));
             }
+        }
+
+        fn makeFunction(env: Env, comptime js_name: [:0]const u8, comptime func: anytype) Error!c.napi_value {
+            comptime function.validate("function '" ++ js_name ++ "'", @TypeOf(func), null, Root);
+            var result: c.napi_value = null;
+            try env.check(c.napi_create_function(env.raw, js_name.ptr, js_name.len, function.callback(func, null), null, &result));
+            return result;
         }
     };
 

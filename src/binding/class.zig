@@ -171,6 +171,17 @@ pub fn isReserved(comptime name: []const u8) bool {
     return std.mem.startsWith(u8, name, "napi_");
 }
 
+/// `pub const napi_constructor = false;`: instances come only from Zig
+/// (factories, results); `new` throws a `TypeError`. (1.9)
+pub fn isFactoryOnly(comptime T: type) bool {
+    if (!@hasDecl(T, "napi_constructor")) return false;
+    if (@TypeOf(T.napi_constructor) != bool or T.napi_constructor) {
+        @compileError("napi: " ++ @typeName(T) ++ ".napi_constructor can only be `false` (a class JS cannot construct)");
+    }
+    if (@hasDecl(T, "init")) @compileError("napi: " ++ @typeName(T) ++ " has both `init` and `napi_constructor = false`");
+    return true;
+}
+
 pub fn isClass(comptime T: type) bool {
     const s = switch (@typeInfo(T)) {
         .@"struct" => |s| s,
@@ -179,7 +190,7 @@ pub fn isClass(comptime T: type) bool {
     if (s.is_tuple) return false;
     if (@hasDecl(T, "fromNapi") or @hasDecl(T, "toNapi")) return false;
     if (@hasDecl(T, "napi_kind")) return @as(Kind, T.napi_kind) == .class;
-    if (s.field_names.len == 0 and !@hasDecl(T, "init")) return false;
+    if (s.field_names.len == 0 and !@hasDecl(T, "init") and !@hasDecl(T, "napi_constructor")) return false;
     for (s.decl_names) |name| {
         if (@typeInfo(@TypeOf(@field(T, name))) == .@"fn") return true;
     }
@@ -657,6 +668,8 @@ pub fn Class(comptime T: type) type {
             const box: *Box = if (data.pending_native) |pending| blk: {
                 data.pending_native = null;
                 break :blk @ptrCast(@alignCast(pending));
+            } else if (comptime isFactoryOnly(T)) {
+                return env.throw(.type_error, "{s} cannot be constructed with 'new': its instances come from the addon", .{displayName(env)});
             } else blk: {
                 var arena: ArenaAllocator = .init(config.allocator);
                 defer arena.deinit();

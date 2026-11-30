@@ -1001,7 +1001,10 @@ pub const ClassWithFactory = struct {
 
     pub const napi_accessors = .{ .name = .{ .get = getName, .set = setNameProp } };
 
-    /// No `init`: `new ClassWithFactory()` must throw, as in napi-rs.
+    /// `new ClassWithFactory()` throws, as in napi-rs: instances come
+    /// from the factories.
+    pub const napi_constructor = false;
+
     pub fn deinit(self: *ClassWithFactory) void {
         napi.allocator.free(self._name);
     }
@@ -2574,3 +2577,519 @@ pub fn arrayParams(arr: []const napi.Value) u32 {
 comptime {
     napi.module(@This());
 }
+
+// --- reading a JS ReadableStream (napi.ReadableStreamReader, 1.9) ----------------------------
+// napi-rs `ReadableStream<T>` input, `Reader`, `ReaderCancelHandle`. A
+// polling `napi.Async` task reads the stream (no thread waits for JS); the
+// reader is owned by the task it is handed to. A shared handle
+// (`reader.share()`) plays the part of napi-rs's cancel handle.
+
+const ByteReader = napi.ReadableStreamReader(napi.Bytes);
+const PromiseTsfn = napi.ThreadsafeFunction(fn () void);
+const PromiseWait = PromiseTsfn.Pending;
+
+/// The message of a captured error, on the JS thread (released).
+fn capturedMessage(env: Env, thrown: napi.Captured) !c.napi_value {
+    defer thrown.deinitOnJsThread(env);
+    const value = try thrown.value(env);
+    const message = value.get("message") catch {
+        _ = env.takeException();
+        return env.getNull();
+    };
+    return message.raw;
+}
+
+/// `null` when a cancel fulfilled, else the message of its rejection.
+const CancelMessage = struct {
+    thrown: ?napi.Captured,
+
+    pub const napi_ts = .{ .literal = "string | null" };
+
+    pub fn toNapi(self: CancelMessage, env: Env) napi.Error!c.napi_value {
+        const thrown = self.thrown orelse return env.getNull();
+        return capturedMessage(env, thrown);
+    }
+
+    fn of(result: napi.ReadError!napi.Outcome(void)) CancelMessage {
+        const outcome = result catch return .{ .thrown = null };
+        return .{ .thrown = if (outcome == .threw) outcome.threw else null };
+    }
+};
+
+fn AcceptStream() type {
+    return struct {
+        fn run(alloc: Allocator, waker: napi.Waker, reader: ByteReader, acc: *std.ArrayList(u8)) !napi.Poll(napi.Outcome(napi.Buffer)) {
+            while (true) switch (reader.next(alloc, waker)) {
+                .pending => return .pending,
+                .ready => |step| switch (try step) {
+                    .returned => |chunk| {
+                        const bytes = chunk orelse return .{ .ready = .{ .returned = .{ .data = acc.items } } };
+                        try acc.appendSlice(alloc, bytes.data);
+                    },
+                    .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+                },
+            };
+        }
+    };
+}
+
+/// Concatenates the chunks of a byte stream into a `Buffer`.
+pub fn acceptStream(alloc: Allocator, stream: ByteReader) !napi.Async(napi.Outcome(napi.Buffer)) {
+    const acc = try alloc.create(std.ArrayList(u8));
+    acc.* = .empty;
+    return .spawn(AcceptStream().run, .{ stream, acc });
+}
+
+fn drainCount(alloc: Allocator, waker: napi.Waker, reader: ByteReader, count: *u32) !napi.Poll(u32) {
+    while (true) switch (reader.next(alloc, waker)) {
+        .pending => return .pending,
+        .ready => |step| switch (try step) {
+            .returned => |chunk| if (chunk == null) return .{ .ready = count.* } else {
+                count.* += 1;
+            },
+            // Dropped on the pool thread.
+            .threw => |thrown| {
+                thrown.deinit();
+                return .{ .ready = count.* };
+            },
+        },
+    };
+}
+
+/// Counts the chunks read, swallowing a read error.
+pub fn drainStreamCount(alloc: Allocator, stream: ByteReader) !napi.Async(u32) {
+    const count = try alloc.create(u32);
+    count.* = 0;
+    return .spawn(drainCount, .{ stream, count });
+}
+
+/// What `readThenCancel` / `cancelPendingRead` saw (null fields left out).
+pub const ReaderCancelOutcome = struct {
+    chunks: u32 = 0,
+    cancel_error: ?napi.Captured = null,
+    second_cancel_error: ?napi.Captured = null,
+    ended: bool = false,
+    stays_ended: bool = false,
+
+    pub const napi_ts = .{ .literal = "{ chunks: number; cancelError?: string; secondCancelError?: string; ended: boolean; staysEnded: boolean }" };
+
+    pub fn toNapi(self: ReaderCancelOutcome, env: Env) napi.Error!c.napi_value {
+        const obj = try newObject(env);
+        try obj.set("chunks", self.chunks);
+        if (self.cancel_error) |e| try obj.set("cancelError", Value{ .env = env, .raw = try capturedMessage(env, e) });
+        if (self.second_cancel_error) |e| try obj.set("secondCancelError", Value{ .env = env, .raw = try capturedMessage(env, e) });
+        try obj.set("ended", self.ended);
+        try obj.set("staysEnded", self.stays_ended);
+        return obj.raw;
+    }
+};
+
+const ReadThenCancel = struct {
+    want: u32,
+    reason: ?[]const u8,
+    out: ReaderCancelOutcome = .{},
+    phase: enum { reading, first, second } = .reading,
+    cancel: ?ByteReader.Cancel = null,
+
+    fn run(alloc: Allocator, waker: napi.Waker, reader: ByteReader, self: *ReadThenCancel) !napi.Poll(napi.Outcome(ReaderCancelOutcome)) {
+        while (self.phase == .reading and self.out.chunks < self.want) switch (reader.next(alloc, waker)) {
+            .pending => return .pending,
+            .ready => |step| switch (try step) {
+                .returned => |chunk| if (chunk == null) break else {
+                    self.out.chunks += 1;
+                },
+                .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+            },
+        };
+        while (true) {
+            if (self.cancel == null) self.cancel = try reader.cancel(self.reason);
+            const settled = switch (self.cancel.?.poll(alloc, waker)) {
+                .pending => return .pending,
+                .ready => |r| CancelMessage.of(r).thrown,
+            };
+            self.cancel = null;
+            switch (self.phase) {
+                .reading => {
+                    self.out.cancel_error = settled;
+                    self.phase = .first;
+                },
+                .first, .second => {
+                    self.out.second_cancel_error = settled;
+                    break;
+                },
+            }
+        }
+        self.out.ended = isEnd(reader.next(alloc, waker));
+        self.out.stays_ended = isEnd(reader.next(alloc, waker));
+        return .{ .ready = .{ .returned = self.out } };
+    }
+};
+
+fn isEnd(poll: napi.Poll(napi.ReadError!napi.Outcome(?napi.Bytes))) bool {
+    return switch (poll) {
+        .pending => false,
+        .ready => |r| if (r) |o| (o == .returned and o.returned == null) else |_| false,
+    };
+}
+
+/// Reads up to `chunks` chunks, cancels twice through the reader, then
+/// reads again.
+pub fn readThenCancel(alloc: Allocator, stream: ByteReader, chunks: u32, reason: ?[]const u8) !napi.Async(napi.Outcome(ReaderCancelOutcome)) {
+    const state = try alloc.create(ReadThenCancel);
+    state.* = .{ .want = chunks, .reason = reason };
+    return .spawn(ReadThenCancel.run, .{ stream, state });
+}
+
+const CancelPendingRead = struct {
+    reason: ?[]const u8,
+    pulled: ?PromiseWait,
+    out: ReaderCancelOutcome = .{},
+    reads: u2 = 0,
+    first: ?ByteReader.Cancel = null,
+    second: ?ByteReader.Cancel = null,
+    cancels_settled: u2 = 0,
+
+    /// Reads twice (`ended`, `stays_ended`) while, once `pulled` has
+    /// resolved, cancelling twice through the other handle.
+    fn run(alloc: Allocator, waker: napi.Waker, reader: ByteReader, handle: ByteReader, self: *CancelPendingRead) !napi.Poll(napi.Outcome(ReaderCancelOutcome)) {
+        while (self.reads < 2) switch (reader.next(alloc, waker)) {
+            .pending => break,
+            .ready => |step| {
+                const ended = if (step) |o| (o == .returned and o.returned == null) else |_| false;
+                if (step) |o| o.deinit() else |_| {}
+                if (self.reads == 0) self.out.ended = ended else self.out.stays_ended = ended;
+                self.reads += 1;
+            },
+        };
+        if (self.pulled) |pulled| switch (pulled.poll(alloc, waker)) {
+            .pending => return .pending,
+            .ready => |r| {
+                self.pulled = null;
+                if (r) |o| switch (o) {
+                    .returned => {},
+                    .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+                } else |err| return err;
+                // Both are sent before either is waited for.
+                self.first = try handle.cancel(self.reason);
+                self.second = try handle.cancel(self.reason);
+                // (The cancel ended the reader: read on.)
+                return run(alloc, waker, reader, handle, self);
+            },
+        };
+        if (self.first) |p| switch (p.poll(alloc, waker)) {
+            .pending => return .pending,
+            .ready => |r| {
+                self.first = null;
+                self.out.cancel_error = CancelMessage.of(r).thrown;
+            },
+        };
+        if (self.second) |p| switch (p.poll(alloc, waker)) {
+            .pending => return .pending,
+            .ready => |r| {
+                self.second = null;
+                self.out.second_cancel_error = CancelMessage.of(r).thrown;
+            },
+        };
+        if (self.reads < 2) return .pending;
+        return .{ .ready = .{ .returned = self.out } };
+    }
+};
+
+/// Starts reading, waits until JS has a read in flight (`pulled`), then
+/// cancels twice through a shared handle while that read is pending.
+pub fn cancelPendingRead(env: Env, alloc: Allocator, stream: ByteReader, pulled: napi.Typed(Value, "Promise<undefined>"), reason: ?[]const u8) !napi.Async(napi.Outcome(ReaderCancelOutcome)) {
+    const state = try alloc.create(CancelPendingRead);
+    // (napi-zig's own way of following a promise from a task: the same
+    // machinery as a thread-safe function's result.)
+    state.* = .{ .reason = reason, .pulled = try PromiseTsfn.pendingFor(env, pulled.value.raw) };
+    return .spawn(CancelPendingRead.run, .{ stream, stream.share(), state });
+}
+
+fn awaitCancel(alloc: Allocator, waker: napi.Waker, cancel: ByteReader.Cancel) napi.Poll(CancelMessage) {
+    return switch (cancel.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |r| .{ .ready = CancelMessage.of(r) },
+    };
+}
+
+/// `stream.cancel(reason)`: rejects on a locked stream.
+pub fn cancelReadableStream(stream: napi.Typed(Value, "ReadableStream<Uint8Array>"), reason: ?[]const u8) !Value {
+    const s = stream.value;
+    const cancel = try s.get("cancel");
+    const env = s.env;
+    const arg: Value = .{ .env = env, .raw = if (reason) |r| try env.createString(r) else try env.getUndefined() };
+    return cancel.call(s, .{arg});
+}
+
+var stash_lock: std.atomic.Value(bool) = .init(false);
+var stashed_handle: ?ByteReader = null;
+
+fn takeStash() ?ByteReader {
+    while (stash_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer stash_lock.store(false, .release);
+    const h = stashed_handle;
+    stashed_handle = null;
+    return h;
+}
+
+fn putStash(handle: ?ByteReader) void {
+    while (stash_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    const old = stashed_handle;
+    stashed_handle = handle;
+    stash_lock.store(false, .release);
+    if (old) |h| h.deinit();
+}
+
+fn readToEndWork(alloc: Allocator, waker: napi.Waker, reader: ByteReader, count: *u32) !napi.Poll(napi.Outcome(u32)) {
+    while (true) switch (reader.next(alloc, waker)) {
+        .pending => return .pending,
+        .ready => |step| switch (try step) {
+            .returned => |chunk| if (chunk == null) return .{ .ready = .{ .returned = count.* } } else {
+                count.* += 1;
+            },
+            .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+        },
+    };
+}
+
+/// Reads a stream on a task and cancels it from a JS call, like a decoder
+/// whose `close()` cancels the stream it reads.
+pub const ClosableStreamRead = struct {
+    _reader: ?ByteReader,
+    _cancel: ByteReader,
+
+    pub fn init(stream: ByteReader) ClosableStreamRead {
+        return .{ ._reader = stream, ._cancel = stream.share() };
+    }
+
+    pub fn deinit(self: *ClosableStreamRead) void {
+        if (self._reader) |r| r.deinit();
+        self._cancel.deinit();
+    }
+
+    /// Reads to the end; resolves with the number of chunks.
+    pub fn readToEnd(self: *ClosableStreamRead, env: Env, alloc: Allocator) !napi.Async(napi.Outcome(u32)) {
+        const reader = self._reader orelse return env.throw(.@"error", "readToEnd was already called", .{});
+        self._reader = null;
+        const count = try alloc.create(u32);
+        count.* = 0;
+        return .spawn(readToEndWork, .{ reader, count });
+    }
+
+    /// Cancels on the JS thread (`cancelNow`), throwing at once what it
+    /// throws; resolves with `null` or the message of the rejection.
+    pub fn close(self: *ClosableStreamRead, env: Env, reason: ?[]const u8) !napi.Async(CancelMessage) {
+        return .spawn(awaitCancel, .{try self._cancel.cancelNow(env, reason)});
+    }
+
+    /// The same with the queued `cancel`.
+    pub fn closeQueued(self: *ClosableStreamRead, reason: ?[]const u8) !napi.Async(CancelMessage) {
+        return .spawn(awaitCancel, .{try self._cancel.cancel(reason)});
+    }
+
+    /// Cancels through a handle of its own as this env is torn down (see
+    /// `closeQueuedAtEnvTeardownHook`).
+    pub fn closeQueuedAtEnvTeardown(self: *ClosableStreamRead, env: Env) !void {
+        const handle = try napi.allocator.create(ByteReader);
+        handle.* = self._cancel.share();
+        try env.addCleanupHook(handle, closeQueuedAtEnvTeardownHook);
+    }
+
+    /// Keeps a handle in a global, for `cancelStashedOnJsThread`.
+    pub fn stashCancelHandle(self: *ClosableStreamRead) void {
+        putStash(self._cancel.share());
+    }
+};
+
+/// `cancelNow` with this env on the stashed handle: the error message, or
+/// `null` if it was accepted.
+pub fn cancelStashedOnJsThread(env: Env) !?Value {
+    const handle = takeStash() orelse return env.throw(.@"error", "no cancel handle stashed", .{});
+    const mine = handle.share();
+    putStash(handle);
+    defer mine.deinit();
+    const cancel = mine.cancelNow(env, null) catch |err| {
+        if (err != error.PendingException) return err;
+        const thrown = env.takeException() orelse return null;
+        return try (Value{ .env = env, .raw = thrown }).get("message");
+    };
+    cancel.deinit();
+    return null;
+}
+
+/// Drops the stashed handle.
+pub fn dropStashedCancelHandle() void {
+    putStash(null);
+}
+
+/// Makes a queued `cancel` from an env cleanup hook, as the env is torn
+/// down, and keeps it for `queuedCancelAtTeardownOutcome`.
+fn closeQueuedAtEnvTeardownHook(handle: *ByteReader) void {
+    const kept: QueuedCancel = if (handle.cancel(null)) |p| .{ .pending = p } else |_| .dropped;
+    handle.deinit();
+    napi.allocator.destroy(handle);
+    while (stash_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    defer stash_lock.store(false, .release);
+    queued_at_teardown = kept;
+}
+
+const QueuedCancel = union(enum) { pending: ByteReader.Cancel, dropped };
+var queued_at_teardown: ?QueuedCancel = null;
+
+/// `null`, the message of the rejection, "still pending", or the message
+/// for a cancel that never ran.
+const TeardownOutcome = union(enum) {
+    settled: CancelMessage,
+    text: []const u8,
+
+    pub const napi_ts = .{ .literal = "string | null" };
+
+    pub fn toNapi(self: TeardownOutcome, env: Env) napi.Error!c.napi_value {
+        return switch (self) {
+            .settled => |m| m.toNapi(env),
+            .text => |t| env.createString(t),
+        };
+    }
+};
+
+const dropped_text = "ReadableStream cancel was dropped before it settled";
+
+fn waitQueued(alloc: Allocator, kept: QueuedCancel, ms: u32) TeardownOutcome {
+    const pending = switch (kept) {
+        .pending => |p| p,
+        .dropped => return .{ .text = dropped_text },
+    };
+    const result = pending.timedWait(alloc, @as(u64, ms) * std.time.ns_per_ms) catch |err| switch (err) {
+        error.Timeout => {
+            pending.deinit();
+            return .{ .text = "still pending" };
+        },
+        else => return .{ .text = dropped_text },
+    };
+    return .{ .settled = CancelMessage.of(result) };
+}
+
+/// Waits up to `ms` for the cancel kept by `closeQueuedAtEnvTeardown`.
+pub fn queuedCancelAtTeardownOutcome(env: Env, ms: u32) !napi.Async(TeardownOutcome) {
+    while (stash_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    const kept = queued_at_teardown;
+    queued_at_teardown = null;
+    stash_lock.store(false, .release);
+    return .spawn(waitQueued, .{ kept orelse return env.throw(.@"error", "no queued cancel kept", .{}), ms });
+}
+
+// --- namespaces (napi_namespace, 1.9) ---------------------------------------------------------
+// napi-rs `#[napi] mod xxh3` / `#[napi(namespace = "a.b")]`.
+
+fn byteSum(input: napi.Buffer) u64 {
+    var h: u64 = 0;
+    for (input.data) |b| h +%= b;
+    return h;
+}
+
+pub fn xxh64_alias(input: napi.Buffer) napi.BigInt(u64) {
+    return .{ .value = byteSum(input) };
+}
+
+pub const xxh3 = struct {
+    pub const napi_namespace = true;
+    pub const napi_members = .{ .xxh3_64 = .{ .name = "xxh3_64" } };
+
+    pub const ALIGNMENT: u32 = 16;
+
+    pub fn xxh3_64(input: napi.Buffer) napi.BigInt(u64) {
+        return .{ .value = byteSum(input) };
+    }
+
+    /// xxh128 function
+    pub fn xxh128(input: napi.Buffer) u128 {
+        var h: u128 = 0;
+        for (input.data) |b| h +%= b;
+        return h;
+    }
+
+    /// Xxh3 class
+    pub const Xxh3 = struct {
+        _inner: u64,
+
+        pub fn init() Xxh3 {
+            return .{ ._inner = 0 };
+        }
+
+        /// update
+        pub fn update(self: *Xxh3, input: napi.Buffer) void {
+            self._inner +%= byteSum(input);
+        }
+
+        pub fn digest(self: *const Xxh3) napi.BigInt(u64) {
+            return .{ .value = self._inner };
+        }
+    };
+
+    pub const nested = struct {
+        pub const napi_namespace = true;
+
+        pub fn xxh3_nested_plus(a: u32, b: u32) u32 {
+            return a + b;
+        }
+    };
+};
+
+pub const xxh2 = struct {
+    pub const napi_namespace = true;
+
+    pub fn xxh2_plus(a: u32, b: u32) u32 {
+        return a + b;
+    }
+
+    pub fn xxh3_xxh64_alias(input: napi.Buffer) napi.BigInt(u64) {
+        return .{ .value = byteSum(input) };
+    }
+};
+
+/// `deep` is also the root of the `deep.*` namespaces, which are set on this function.
+pub const deep = struct {
+    pub const napi_namespace = deepRoot;
+
+    fn deepRoot() []const u8 {
+        return "root";
+    }
+
+    pub const left = struct {
+        pub const napi_namespace = true;
+
+        pub fn deep_left() []const u8 {
+            return "left";
+        }
+
+        /// Uses `DeepRight` from another namespace.
+        pub fn deep_left_to_right(v: u32) right.DeepRight {
+            return .{ ._value = v };
+        }
+
+        pub const inner = struct {
+            pub const napi_namespace = true;
+            pub const DEEP_DEPTH: u32 = 3;
+        };
+    };
+
+    pub const right = struct {
+        pub const napi_namespace = true;
+
+        pub const DeepRight = struct {
+            _value: u32,
+
+            pub fn init(v: u32) DeepRight {
+                return .{ ._value = v };
+            }
+
+            pub fn value(self: *const DeepRight) u32 {
+                return self._value;
+            }
+
+            pub fn describe() []const u8 {
+                return "DeepRight";
+            }
+        };
+    };
+};

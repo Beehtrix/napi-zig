@@ -7,6 +7,47 @@ what the version number covers.
 
 ## [Unreleased]
 
+## [1.9.0]
+
+### Added
+
+- **`napi.ReadableStreamReader(T)`** (experimental): read a JS
+  `ReadableStream` handed in, from Zig. As a parameter it locks the stream
+  (`getReader()`); `next(alloc, waker)` in the work function of a polling
+  `napi.Async` task starts one `reader.read()` at a time and returns
+  `.pending` while it is in flight, then the chunk (converted as `T` on the
+  JS thread, e.g. `napi.Bytes`), `null` at the end, or the stream's error
+  as a `napi.Captured`, so the task rejects with that very error.
+  `cancel(reason)` (any thread) and `cancelNow(env, reason)` (JS thread:
+  the source's `cancel` has run when it returns, a synchronous throw is
+  thrown) end the reader at once, even while a read that never settles is
+  in flight; both return what `reader.cancel()` did, to poll or wait for.
+  `share()` gives another handle; a task the reader is handed to owns it.
+- **Namespaces** (experimental): `pub const napi_namespace = true;` in a
+  pub struct exports it as a nested object of its declarations (functions,
+  classes, constants, namespaces); `napi_namespace = someFn` makes the
+  namespace that function. `napi_members` in a namespace renames members
+  (`.name`). The `.d.ts` declares `export declare namespace`, with types in
+  namespaces spelled qualified wherever they are used.
+- **Factory-only classes** (experimental): `pub const napi_constructor =
+  false;` makes `new` throw a `TypeError`; instances come from Zig. The
+  `.d.ts` says `private constructor()`.
+- `napi.Bytes` can be an argument or result of a thread-safe function call.
+
+### Changed
+
+- A thread-safe function call's returned value is followed as `await`
+  follows it: a `then` getter that throws rejects the call (before, the
+  value counted as not thenable), and a native promise is followed with
+  `Promise.prototype.then` even if its own `then` was replaced.
+- Stable now (unchanged since 1.8, after a release of green CI):
+  `napi.Outcome`, `napi.Captured`, `napi_members`, `napi.External`, and the
+  `napi.Waker` of a `napi.spawnOnPool` job. Thread-safe function results
+  stay experimental for one more release because of the change above.
+- The napi-rs compatibility suite passes 193 tests (from 173): the 18
+  stream-reading tests and both namespace tests; its remaining gaps went
+  from 31 to 10.
+
 ## [1.8.0]
 
 ### Added

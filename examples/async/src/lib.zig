@@ -1367,3 +1367,159 @@ pub fn threadWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
 comptime {
     napi.module(@This());
 }
+
+// --- reading a JS ReadableStream (napi.ReadableStreamReader, 1.9) ---------------------------
+
+const ByteStream = napi.ReadableStreamReader(napi.Bytes);
+const TextStream = napi.ReadableStreamReader([]const u8);
+
+/// What a polling read loop does with each chunk; `null` keeps reading.
+fn ReadLoop(comptime Chunk: type, comptime R: type, comptime State: type, comptime onChunk: fn (*State, std.mem.Allocator, Chunk) anyerror!?R, comptime onEnd: fn (*State) R) type {
+    return struct {
+        fn run(alloc: std.mem.Allocator, waker: napi.Waker, reader: napi.ReadableStreamReader(Chunk), state: *State) !napi.Poll(napi.Outcome(R)) {
+            while (true) switch (reader.next(alloc, waker)) {
+                .pending => return .pending,
+                .ready => |step| switch (try step) {
+                    .returned => |chunk| {
+                        const c = chunk orelse return .{ .ready = .{ .returned = onEnd(state) } };
+                        if (try onChunk(state, alloc, c)) |done| return .{ .ready = .{ .returned = done } };
+                    },
+                    // The promise rejects with the stream's own error.
+                    .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+                },
+            };
+        }
+    };
+}
+
+const ByteCount = struct {
+    total: u32 = 0,
+    chunks: u32 = 0,
+
+    fn add(self: *ByteCount, _: std.mem.Allocator, chunk: napi.Bytes) !?ByteCount {
+        self.total += @intCast(chunk.data.len);
+        self.chunks += 1;
+        return null;
+    }
+
+    fn end(self: *ByteCount) ByteCount {
+        return self.*;
+    }
+};
+
+/// Reads a byte stream to the end: `{ total, chunks }`. No thread waits
+/// while JS produces the chunks.
+pub fn countBytes(alloc: std.mem.Allocator, stream: ByteStream) !napi.Async(napi.Outcome(ByteCount)) {
+    const state = try alloc.create(ByteCount);
+    state.* = .{};
+    return .spawn(ReadLoop(napi.Bytes, ByteCount, ByteCount, ByteCount.add, ByteCount.end).run, .{ stream, state });
+}
+
+const Joined = struct {
+    text: std.ArrayList(u8) = .empty,
+    alloc: std.mem.Allocator,
+
+    fn add(self: *Joined, _: std.mem.Allocator, chunk: []const u8) !?[]const u8 {
+        if (self.text.items.len > 0) try self.text.append(self.alloc, ',');
+        try self.text.appendSlice(self.alloc, chunk);
+        return null;
+    }
+
+    fn end(self: *Joined) []const u8 {
+        return self.text.items;
+    }
+};
+
+/// Joins a stream of strings with commas (chunks converted like any
+/// argument: a chunk that is not a string rejects with a TypeError).
+pub fn joinStrings(alloc: std.mem.Allocator, stream: TextStream) !napi.Async(napi.Outcome([]const u8)) {
+    const state = try alloc.create(Joined);
+    state.* = .{ .alloc = alloc };
+    return .spawn(ReadLoop([]const u8, []const u8, Joined, Joined.add, Joined.end).run, .{ stream, state });
+}
+
+const FirstN = struct {
+    want: u32,
+    read: u32 = 0,
+    reason: ?[]const u8,
+    cancel: ?ByteStream.Cancel = null,
+};
+
+fn firstNWork(alloc: std.mem.Allocator, waker: napi.Waker, reader: ByteStream, state: *FirstN) !napi.Poll(napi.Outcome(u32)) {
+    while (state.cancel == null) {
+        if (state.read == state.want) {
+            state.cancel = try reader.cancel(state.reason);
+            break;
+        }
+        switch (reader.next(alloc, waker)) {
+            .pending => return .pending,
+            .ready => |step| switch (try step) {
+                .returned => |chunk| if (chunk == null) return .{ .ready = .{ .returned = state.read } } else {
+                    state.read += 1;
+                },
+                .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+            },
+        }
+    }
+    // What `reader.cancel()` did: a rejection rejects the task.
+    switch (state.cancel.?.poll(alloc, waker)) {
+        .pending => return .pending,
+        .ready => |r| switch (try r) {
+            .returned => {
+                // Ended: no more chunks, whatever the source has.
+                std.debug.assert(reader.isEnded());
+                return .{ .ready = .{ .returned = state.read } };
+            },
+            .threw => |thrown| return .{ .ready = .{ .threw = thrown } },
+        },
+    }
+}
+
+/// Reads `n` chunks, then cancels the stream with `reason` (from the pool
+/// thread) and resolves with the number read once the cancel settled.
+pub fn readFirst(alloc: std.mem.Allocator, stream: ByteStream, n: u32, reason: ?[]const u8) !napi.Async(napi.Outcome(u32)) {
+    const state = try alloc.create(FirstN);
+    state.* = .{ .want = n, .reason = reason };
+    return .spawn(firstNWork, .{ stream, state });
+}
+
+fn awaitCancel(alloc: std.mem.Allocator, waker: napi.Waker, cancel: ByteStream.Cancel) !napi.Poll(napi.Outcome(void)) {
+    return switch (cancel.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |r| .{ .ready = try r },
+    };
+}
+
+/// A stream read on a task, which a later JS call can stop: `close()`
+/// cancels on the JS thread at once (`cancelNow`), ending a read that
+/// waits even if it never settles.
+pub const StreamCounter = struct {
+    _reader: ?ByteStream,
+    _cancel: ByteStream,
+
+    pub fn init(stream: ByteStream) StreamCounter {
+        return .{ ._reader = stream, ._cancel = stream.share() };
+    }
+
+    pub fn deinit(self: *StreamCounter) void {
+        if (self._reader) |r| r.deinit();
+        self._cancel.deinit();
+    }
+
+    /// Counts the bytes until the end (or a close).
+    pub fn count(self: *StreamCounter, env: napi.Env, alloc: std.mem.Allocator) !napi.Async(napi.Outcome(ByteCount)) {
+        const reader = self._reader orelse return env.throw(.@"error", "count() was already called", .{});
+        self._reader = null;
+        return countBytes(alloc, reader);
+    }
+
+    /// Cancels the stream now (the source's `cancel` has run when this
+    /// returns); resolves once `reader.cancel()` settled.
+    pub fn close(self: *StreamCounter, env: napi.Env, reason: ?[]const u8) !napi.Async(napi.Outcome(void)) {
+        return .spawn(awaitCancel, .{try self._cancel.cancelNow(env, reason)});
+    }
+
+    pub fn ended(self: *StreamCounter) bool {
+        return self._cancel.isEnded();
+    }
+};

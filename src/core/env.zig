@@ -192,14 +192,21 @@ pub const Env = struct {
         try env.check(c.napi_get_instance_data(env.raw, &raw));
         if (raw) |p| return @ptrCast(@alignCast(p));
         const data = try config.allocator.create(InstanceData);
-        data.* = .{};
+        data.* = .{ .serial = next_serial.fetchAdd(1, .monotonic) };
         errdefer config.allocator.destroy(data);
         try env.check(c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null));
         return data;
     }
 };
 
+/// The serial of the next env's `InstanceData` (32 bits: some targets have
+/// no 64-bit atomics).
+var next_serial: std.atomic.Value(u32) = .init(1);
+
 pub const InstanceData = struct {
+    /// Tells envs apart even when a new one reuses the address of one that
+    /// is gone (worker threads): unique for the life of the process.
+    serial: u32,
     /// Set while a native value is being wrapped into a fresh JS instance;
     /// the class constructor adopts it instead of calling `init`.
     pending_native: ?*anyopaque = null,

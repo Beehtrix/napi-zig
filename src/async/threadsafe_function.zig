@@ -105,6 +105,33 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
         }
 
+        /// A thread-safe function for `js_fn` whose `finalize(data)` runs
+        /// on the JS thread once it is released for good or the env goes
+        /// away; it does not keep the event loop alive. Internal (the
+        /// building block of `napi.ReadableStreamReader`).
+        pub fn createInternal(
+            env: Env,
+            js_fn: c.napi_value,
+            data: ?*anyopaque,
+            finalize: *const fn (env: c.napi_env, data: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void,
+        ) Error!Self {
+            const name = try env.createString("napi-zig:tsfn");
+            var result: c.napi_threadsafe_function = null;
+            try env.check(c.napi_create_threadsafe_function(env.raw, js_fn, null, name, 0, 1, data, finalize, null, &callJs, &result));
+            _ = c.napi_unref_threadsafe_function(env.raw, result);
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
+        }
+
+        /// A `Pending` for a value JS already returned (JS thread): settled
+        /// like the result of a call - a promise or thenable is followed as
+        /// `await` follows it. Internal.
+        pub fn pendingFor(env: Env, value: c.napi_value) Error!Pending {
+            const reply = try config.allocator.create(Reply);
+            reply.* = .{ .arena = .init(config.allocator), .js_thread = std.Thread.getCurrentId() };
+            reply.settleWith(env, value);
+            return .{ .reply = reply };
+        }
+
         /// Called by the binding layer when a later argument fails to
         /// convert, so the exported function never sees this handle.
         pub fn napiAbandon(self: Self, _: Env) void {
@@ -272,11 +299,12 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             /// JS thread: the callback returned `value`. A promise (or
             /// thenable) is waited for.
             fn settleWith(r: *Reply, env: Env, value: c.napi_value) void {
-                if (isThenable(env, value)) {
-                    r.adopt(env, value) catch r.settleWithException(env);
-                    return;
+                switch (thenable(env, value)) {
+                    .yes => r.adopt(env, value) catch r.settleWithException(env),
+                    .no => r.settleWithValue(env, value),
+                    // As for `await`: a `then` getter that throws rejects.
+                    .threw => r.settleWithException(env),
                 }
-                r.settleWithValue(env, value);
             }
 
             fn settleWithValue(r: *Reply, env: Env, value: c.napi_value) void {
@@ -298,16 +326,19 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
                 r.complete(.{ .threw = thrown });
             }
 
-            /// `Promise.resolve(value).then(onFulfilled, onRejected)`.
+            /// `Promise.prototype.then.call(Promise.resolve(value),
+            /// onFulfilled, onRejected)`: like `await`, a native promise is
+            /// followed without looking up its own `then`.
             fn adopt(r: *Reply, env: Env, value: c.napi_value) Error!void {
                 const global: Value = .{ .env = env, .raw = try env.getGlobal() };
                 const promise_ctor = try global.get("Promise");
                 const promise = try (try promise_ctor.get("resolve")).call(promise_ctor, .{Value{ .env = env, .raw = value }});
+                const then = try (try promise_ctor.get("prototype")).get("then");
                 var on_fulfilled: c.napi_value = null;
                 var on_rejected: c.napi_value = null;
                 try env.check(c.napi_create_function(env.raw, "", 0, &fulfilled, r, &on_fulfilled));
                 try env.check(c.napi_create_function(env.raw, "", 0, &rejected, r, &on_rejected));
-                _ = try (try promise.get("then")).call(promise, .{ Value{ .env = env, .raw = on_fulfilled }, Value{ .env = env, .raw = on_rejected } });
+                _ = try then.call(promise, .{ Value{ .env = env, .raw = on_fulfilled }, Value{ .env = env, .raw = on_rejected } });
             }
 
             fn fulfilled(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -436,16 +467,15 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 /// instance; the futexes of the process-wide one work from any thread.
 const io = std.Io.Threaded.global_single_threaded.io();
 
-fn isThenable(env: Env, value: c.napi_value) bool {
-    const kind = env.typeOf(value) catch return false;
-    if (kind != .object and kind != .function) return false;
+/// Whether `await` would follow `value`. `.threw`: reading its `then`
+/// threw, and the exception is pending.
+fn thenable(env: Env, value: c.napi_value) enum { yes, no, threw } {
+    const kind = env.typeOf(value) catch return .no;
+    if (kind != .object and kind != .function) return .no;
     var is_promise = false;
-    if (c.napi_is_promise(env.raw, value, &is_promise) == .ok and is_promise) return true;
-    const then = (Value{ .env = env, .raw = value }).get("then") catch {
-        _ = env.takeException();
-        return false;
-    };
-    return (then.typeOf() catch return false) == .function;
+    if (c.napi_is_promise(env.raw, value, &is_promise) == .ok and is_promise) return .yes;
+    const then = (Value{ .env = env, .raw = value }).get("then") catch return .threw;
+    return if ((then.typeOf() catch return .no) == .function) .yes else .no;
 }
 
 /// Deep-copies `value` into `arena` so it can cross threads.
@@ -474,7 +504,9 @@ pub fn clone(comptime T: type, arena: Allocator, value: T) Allocator.Error!T {
         .@"struct" => |s| {
             // A handle made on the JS thread for exactly this: moved as is.
             if (comptime convert.hasHook(T, "napi_sendable")) return value;
-            if (comptime convert.hasHook(T, "toNapi")) {
+            // Plain data with conversion hooks (`napi.Bytes`): copied field
+            // by field.
+            if (comptime convert.hasHook(T, "toNapi") and !convert.hasHook(T, "napi_plain_data")) {
                 @compileError("napi: '" ++ @typeName(T) ++ "' cannot be sent to a thread-safe function; send plain data instead");
             }
             var out: T = undefined;

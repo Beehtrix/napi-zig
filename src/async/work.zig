@@ -593,6 +593,11 @@ pub fn Async(comptime T: type) type {
 
                 fn destroy(task: *Task) void {
                     const job: *J = @alignCast(@fieldParentPtr("task", task));
+                    // Handles the task owns (`napi.ReadableStreamReader`)
+                    // go with it.
+                    inline for (0..job.args.len) |i| {
+                        if (comptime convert.hasHook(@TypeOf(job.args[i]), "napi_task_owned")) job.args[i].deinit();
+                    }
                     config.allocator.destroy(job);
                 }
             };

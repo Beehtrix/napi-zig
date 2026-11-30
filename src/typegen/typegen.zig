@@ -53,6 +53,8 @@ pub const ClassDecl = struct {
     init: ?[]const Param,
     /// All fields (the shape accepted by the field-wise constructor).
     shape: []const Field,
+    /// `napi_constructor = false`: `private constructor()`. (1.9)
+    factory_only: bool = false,
     /// Fields exposed as properties.
     fields: []const Field,
     /// Static properties (`napi_static_accessors`).
@@ -91,29 +93,57 @@ pub const Decl = union(enum) {
     class_alias: struct { name: []const u8, target: []const u8 },
     generic_interface: GenericInterface,
     constant: struct { name: []const u8, ts: []const u8 },
+    /// `export declare namespace name { ... }` (1.9); `call`: the namespace
+    /// is also this function.
+    namespace: Namespace,
+};
+
+pub const Namespace = struct {
+    name: []const u8,
+    call: ?Func,
+    decls: []const Decl,
 };
 
 /// Describes everything `napi.module(Root)` exports.
 pub fn describe(comptime Root: type) []const Decl {
+    return describeScope(Root, Root);
+}
+
+/// The decls of `Scope` (the root or a namespace in it); types are spelled
+/// as seen from `Root`.
+fn describeScope(comptime Root: type, comptime Scope: type) []const Decl {
     comptime {
         @setEvalBranchQuota(200_000);
-        const names = @typeInfo(Root).@"struct".decl_names;
+        const names = @typeInfo(Scope).@"struct".decl_names;
         // (Room for a generic interface in front of every class.)
         var list: [2 * names.len]Decl = undefined;
         var n: usize = 0;
         var families: []const []const u8 = &.{};
         for (names) |name| {
-            switch (module.declKind(Root, name)) {
+            switch (module.declKind(Scope, name)) {
                 .skip => continue,
-                .function => list[n] = .{ .function = describeFn(Root, name, @field(Root, name), null, null) },
+                .function => {
+                    var f = describeFn(Root, name, @field(Scope, name), null, null);
+                    f.js_name = module.memberJsName(Scope, name);
+                    list[n] = .{ .function = f };
+                },
+                .namespace => {
+                    const NS = @field(Scope, name);
+                    const call: ?Func = if (@typeInfo(@TypeOf(NS.napi_namespace)) == .@"fn")
+                        describeFn(Root, name, NS.napi_namespace, null, null)
+                    else
+                        null;
+                    list[n] = .{ .namespace = .{ .name = name, .call = call, .decls = describeScope(Root, NS) } };
+                },
                 .class => {
-                    const T = @field(Root, name);
-                    const first = class.exportName(Root, T).?;
+                    const T = @field(Scope, name);
+                    const first = class.exportName(Scope, T).?;
                     if (!std.mem.eql(u8, first, name)) {
                         list[n] = .{ .class_alias = .{ .name = name, .target = first } };
                     } else {
                         var decl = describeClass(Root, T, null);
-                        if (genericFamily(Root, T)) |family| {
+                        decl.name = name;
+                        if (Scope == Root) if (genericFamily(Root, T)) |family| {
                             const seen = for (families) |prefix| {
                                 if (std.mem.eql(u8, prefix, family.prefix)) break true;
                             } else false;
@@ -123,12 +153,12 @@ pub fn describe(comptime Root: type) []const Decl {
                                 n += 1;
                             }
                             decl.generic = .{ .name = family.name, .args = genericArgs(Root, T) };
-                        }
+                        };
                         list[n] = .{ .class = decl };
                     }
                 },
                 .type_only => {
-                    const T = @field(Root, name);
+                    const T = @field(Scope, name);
                     list[n] = switch (@typeInfo(T)) {
                         .@"struct" => if (@hasDecl(T, "napi_typed"))
                             .{ .alias = .{ .name = name, .ts = T.napi_ts.literal } }
@@ -137,7 +167,7 @@ pub fn describe(comptime Root: type) []const Decl {
                         else => .{ .alias = .{ .name = name, .ts = structuralType(Root, T, null) } },
                     };
                 },
-                .constant => list[n] = .{ .constant = .{ .name = name, .ts = tsType(Root, @TypeOf(@field(Root, name))) } },
+                .constant => list[n] = .{ .constant = .{ .name = name, .ts = tsType(Root, @TypeOf(@field(Scope, name))) } },
             }
             n += 1;
         }
@@ -239,7 +269,8 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         .statics = &final_statics,
         .extends = if (class.baseOf(T)) |B| (exportedName(Root, B) orelse convert.shortName(B)) else null,
         .init = if (has_init) params(Root, @TypeOf(T.init), null, subst) else null,
-        .shape = if (has_init) &.{} else objectFields(Root, T, subst),
+        .shape = if (has_init or class.isFactoryOnly(T)) &.{} else objectFields(Root, T, subst),
+        .factory_only = class.isFactoryOnly(T),
         .fields = &final_fields,
         .methods = &final_methods,
     };
@@ -492,7 +523,8 @@ fn objectFields(comptime Root: type, comptime T: type, comptime subst: ?Subst) [
     return &final;
 }
 
-/// The name under which `T` is exported from `Root`, if it is.
+/// The name under which `T` is exported from `Root`, if it is: qualified
+/// (`ns.inner.Name`) for a type in a namespace.
 fn exportedName(comptime Root: type, comptime T: type) ?[]const u8 {
     for (@typeInfo(Root).@"struct".decl_names) |name| {
         if (@TypeOf(@field(Root, name)) != type) continue;
@@ -501,6 +533,11 @@ fn exportedName(comptime Root: type, comptime T: type) ?[]const u8 {
             .class, .type_only => name,
             else => null,
         };
+    }
+    for (@typeInfo(Root).@"struct".decl_names) |name| {
+        if (@TypeOf(@field(Root, name)) != type) continue;
+        if (module.declKind(Root, name) != .namespace) continue;
+        if (exportedName(@field(Root, name), T)) |inner| return name ++ "." ++ inner;
     }
     return null;
 }
@@ -546,6 +583,7 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         if (@hasField(D, "type")) return tsTypeIn(Root, d.type, subst);
         if (@hasField(D, "record")) return "Record<string, " ++ tsTypeIn(Root, d.record, subst) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsTypeIn(Root, d.map[0], subst) ++ ", " ++ tsTypeIn(Root, d.map[1], subst) ++ ">";
+        if (@hasField(D, "readable_stream")) return "ReadableStream<" ++ tsTypeIn(Root, d.readable_stream, subst) ++ ">";
         if (@hasField(D, "writable_stream")) return "WritableStream<" ++ tsTypeIn(Root, d.writable_stream, subst) ++ ">";
         if (@hasField(D, "duplex")) return "{ readable: ReadableStream<" ++ tsTypeIn(Root, d.duplex[1], subst) ++ ">; writable: WritableStream<" ++ tsTypeIn(Root, d.duplex[0], subst) ++ "> }";
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsTypeIn(Root, d.async_iterator, subst) ++ ">";
@@ -686,6 +724,10 @@ fn mentions(decls: []const Decl, needle: []const u8) bool {
             for (g.methods) |m| if (has.func(m, needle)) return true;
         },
         .class_alias => {},
+        .namespace => |ns| {
+            if (ns.call) |f| if (has.func(f, needle)) return true;
+            if (mentions(ns.decls, needle)) return true;
+        },
     };
     return false;
 }
@@ -694,7 +736,46 @@ fn mentions(decls: []const Decl, needle: []const u8) bool {
 pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo) std.Io.Writer.Error!void {
     try w.writeAll(header);
     if (mentions(decls, "ExternalObject<")) try w.writeAll(external_object);
+    try renderDecls(w, decls, source);
+}
+
+/// A namespace: its decls rendered as at the top level, then indented and
+/// without `declare` (the namespace is the ambient context).
+fn renderNamespace(w: *std.Io.Writer, ns: Namespace, source: ?*const SourceInfo) std.Io.Writer.Error!void {
+    if (ns.call) |f| {
+        try renderDoc(w, source, null, ns.name, "");
+        try w.print("export declare function {s}(", .{ns.name});
+        try renderParams(w, source, null, ns.name, f.params);
+        try w.print("): {s}\n", .{f.ret});
+    } else {
+        try renderDoc(w, source, null, ns.name, "");
+    }
+    var inner: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer inner.deinit();
+    // Docs and parameter names of the members are looked up under
+    // `ns.`.
+    const outer = SourceInfo.scope;
+    defer SourceInfo.scope = outer;
+    var scope_buf: [512]u8 = undefined;
+    SourceInfo.scope = std.fmt.bufPrint(&scope_buf, "{s}{s}.", .{ outer, ns.name }) catch outer;
+    renderDecls(&inner.writer, ns.decls, source) catch return error.WriteFailed;
+    try w.print("export declare namespace {s} {{\n", .{ns.name});
+    var lines = std.mem.splitScalar(u8, inner.written(), '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const declare = "export declare ";
+        if (std.mem.startsWith(u8, line, declare)) {
+            try w.print("  export {s}\n", .{line[declare.len..]});
+        } else {
+            try w.print("  {s}\n", .{line});
+        }
+    }
+    try w.writeAll("}\n");
+}
+
+fn renderDecls(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo) std.Io.Writer.Error!void {
     for (decls) |decl| switch (decl) {
+        .namespace => |ns| try renderNamespace(w, ns, source),
         .function => |f| {
             try renderDoc(w, source, null, f.zig_name, "");
             try w.print("export declare function {s}(", .{f.js_name});
@@ -719,7 +800,9 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
                 try w.writeAll(">");
             }
             try w.writeAll(" {\n");
-            if (cls.init) |init_params| {
+            if (cls.factory_only) {
+                try w.writeAll("  private constructor()\n");
+            } else if (cls.init) |init_params| {
                 try renderDoc(w, source, members, "init", "  ");
                 try w.writeAll("  constructor(");
                 try renderParams(w, source, members, "init", init_params);

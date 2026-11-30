@@ -79,3 +79,8 @@ export const isTicket: boolean = addon.Ticket[Symbol.hasInstance]({ id: 1 })
 ticket.id = 2
 // @ts-expect-error renamed: `punch` in JS
 ticket.useOnce()
+// A factory-only class (napi_constructor = false, 1.9).
+export const voucher: addon.Voucher = addon.Voucher.issue()
+export const voucherNumber: number = voucher.next().number
+// @ts-expect-error its constructor is private
+new addon.Voucher()
