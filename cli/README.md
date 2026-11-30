@@ -35,8 +35,29 @@ too: `npm/wasm32-wasi/` holds `<name>.wasm32-wasi.wasm` and the loader
 `@emnapi/runtime`, and installs on every platform; `wasm32-wasi-threads`
 adds a worker script and `@emnapi/wasi-threads`. `index.js` tries the native
 binary for the platform first, then `wasm32-wasi-threads`, then
-`wasm32-wasi`. If `build.zig` changes the threaded module's memory bounds
-(`wasm_initial_memory` / `wasm_max_memory`), give the loader the same ones:
-`"napi": { "wasm": { "initialMemory": ..., "maxMemory": ... } }` (bytes).
+`wasm32-wasi`. The threaded loader reads the shared memory's bounds
+(`wasm_initial_memory` / `wasm_max_memory` in `build.zig`) from the module
+itself; `"napi": { "wasm": { "initialMemory": ..., "maxMemory": ... } }`
+(bytes) still overrides them, but is no longer needed (1.7).
+
+Browsers and bundlers (1.7, experimental): each wasm package also carries
+`<name>.<target>.browser.mjs`, an ES module that fetches the `.wasm` with
+`new URL('./<file>.wasm', import.meta.url)` (which webpack, Vite, Rollup and
+Parcel turn into an asset), instantiates it on import and exports
+`load(options)` for more instances (`wasm`, `wasi`, `context`; threaded also
+`memory`, `reuseWorker`, `onCreateWorker`). The package's `exports` map
+sends Node.js, Bun and Deno (condition `node`) to the CommonJS loader and
+browsers and bundlers (`browser`, `import`) to the ES module. A minimal
+WASI (console, clocks, random bytes, no files) is built in; pass a full one
+as `wasi` if the addon needs it. The threaded flavour starts each thread as
+a module worker (`<name>.<target>.browser-worker.mjs`), needs
+`SharedArrayBuffer` - serve the page with `Cross-Origin-Opener-Policy:
+same-origin` and `Cross-Origin-Embedder-Policy: require-corp` - and should
+be imported in a worker, as the page's main thread may not block. New
+projects get a `browser.mjs` that re-exports the `wasm32-wasi` package and
+an `exports` map that keeps Node.js on `index.js`. Tested in Chromium
+without a bundler; no bundler is tested yet (esbuild does not handle
+`new Worker(new URL(...))`, so the threaded flavour needs a bundler that
+does, or `load({ onCreateWorker })`).
 
 The `zig` executable is taken from `PATH` (override with `NAPI_ZIG_ZIG`).

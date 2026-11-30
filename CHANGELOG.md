@@ -5,6 +5,55 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.7.0]
+
+### Added
+- **`napi.Poll` for `napi.Async`**: a work function may take a
+  `napi.Waker` (injected like the allocator and `napi.CancelToken`) and
+  return `napi.Poll(T)` or `!napi.Poll(T)`. `.pending` gives the pool
+  thread back; the task is parked and runs again (same arguments, same
+  arena) after `waker.wake()` from any thread, so any number of tasks can
+  wait for external events whatever the size of the libuv or wasm pool.
+  A wake during a run is not lost; a parked task keeps the process alive;
+  aborting its `cancelOn` signal rejects it at once with `signal.reason`
+  without running it again. A task's waker may be called even after the
+  task settled (wakers of tasks are pooled per env and never freed, so a
+  late wake is ignored or spurious). Examples: `latchWait`/`latchText`,
+  `selfWakeAsync`/`threadWakeAsync` in `examples/async` (also on threaded
+  wasm, and in a child with `UV_THREADPOOL_SIZE=2`), `gateWait` in
+  `examples/wasm-threads` and in the Chromium page. Compile errors for
+  `Poll` without a `Waker`, a `Waker` without `Poll`, and
+  `napi.Async(napi.Poll(T))`. (Experimental.)
+- **Browser/bundler entry of the CLI's wasm packages**:
+  `<name>.<target>.browser.mjs` fetches the `.wasm` through
+  `new URL('./<file>.wasm', import.meta.url)`, instantiates it through
+  emnapi on import (`export default`) and exports `load(options)`; the
+  threaded one starts its threads as module workers
+  (`<name>.<target>.browser-worker.mjs`) and needs a cross-origin isolated
+  page. A minimal browser WASI (console, clocks, random bytes) is built
+  in. The wasm packages get a `browser` field and an `exports` map
+  (`node` -> the CommonJS loader, `browser` / `import` -> the ES module);
+  new projects get `browser.mjs` and an `exports` map with Node.js still
+  on `index.js`. Tested in Chromium (unbundled) by the browser harness.
+  (Experimental.)
+- `cli/lib/wasm-memory.mjs`: reads the limits of a module's `env.memory`
+  import from its binary (min, max, shared, memory64, page size).
+- The example `async` counts the live allocations of `napi.allocator`
+  (`liveAllocations()`), for leak checks.
+
+### Changed
+- **Stable**: `napi.Poll` / `napi.Waker` for `AsyncIterator` (`next`) and
+  `Sink` (`write`, `close`), and a concurrent duplex's `close` that waits,
+  unchanged since 1.6.
+- The wasm loaders - the reference `examples/wasm-threads/load.cjs` and
+  the ones `napi-zig build` writes - size the shared memory from the
+  module's own import instead of assuming `addAddon`'s defaults.
+  `{ initialMemory, maxMemory }` and `"napi": { "wasm": ... }` are now
+  optional overrides.
+- `Async`'s `start` listens to the `AbortSignal` before queuing the
+  task, so a failing listener can no longer free a task that is already
+  on the threaded-wasm pool.
+
 ## [1.6.0]
 
 ### Added

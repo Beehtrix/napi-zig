@@ -59,13 +59,13 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
 | `types/symbol.zig`, `types/weak_ref.zig`, `types/external_string.zig` | `Symbol`; `WeakRef`; `ExternalString(u8 \| u16)` (Node-API 10, with a copying fallback). |
 | **`src/async/`** | |
-| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`. libuv pool natively, one thread per task on threaded wasm. |
+| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool. |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). |
 | `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
-| `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams to the JS thread). |
+| `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) and `Async` work functions that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams and tasks to the JS thread). |
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
@@ -248,6 +248,20 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     `next()` waits for it - a read-ahead step nobody can observe must not
     keep the process alive) and a `Sink`'s `write` and `close` (the write
     lane; a parked close is a flush).
+    From 1.7 it also serves `Async` work functions (one lane per task).
+    The run/park/rerun loop lives in the task, so libuv's pool and the
+    threaded-wasm pool share it: a run that returned `.pending` is parked
+    (or re-queued at once if the epoch moved), and a rerun is a fresh
+    async work (or completion function on wasm) - Node-API does not
+    promise that a completed one can be queued again. A task's waker has
+    no `deinit` to bound it, and an aborted parked task settles without
+    its work function running again to withdraw the waker, so whatever
+    holds it may call it late: task hubs are pooled per env, reused and
+    never freed. A late wake lands on a free hub (ignored), on another
+    task's (a spurious wake, which `Poll` allows) or, after the env's
+    teardown, on a hub whose parked bits were cleared (a no-op); parked
+    tasks are freed at teardown. The cost is a few bytes per task that
+    ever waited at the same time.
 18. **A teardown has one reason (1.6).** The first error, abort or cancel
     is recorded with its reason, and a write or close that was in flight -
     running or parked - and fails or is cut short is rejected with it,
@@ -263,7 +277,15 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     reference loaders) as `main` and emnapi as dependencies, and with no
     `os`/`cpu`, so it installs everywhere. The generated `index.js` tries
     the native package of the platform first and only then wasm, threaded
-    first: a fallback, never a replacement.
+    first: a fallback, never a replacement. From 1.7 a wasm package also
+    has a browser entry (an ES module: `new URL('./x.wasm',
+    import.meta.url)`, which bundlers turn into an asset, module workers
+    for the threads, a minimal WASI) selected by the `browser` condition
+    of its `exports`, while `node` - which Node.js, Bun and Deno all
+    match - keeps the CommonJS loader. The loaders read the shared
+    memory's bounds from the module's import section
+    (`cli/lib/wasm-memory.mjs`) instead of trusting `package.json` to
+    repeat `build.zig`: the JS API reports imports without their limits.
 20. **WebAssembly is emnapi's contract.** The same sources build for
     `wasm32-wasi` and run under emnapi, which implements Node-API in JS.
     Where emnapi differs, napi-zig adapts rather than the addon: it copies
@@ -277,12 +299,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 
 | Thing | Lives until |
 | --- | --- |
-| Per-call arena (`Allocator` parameter, decoded strings/slices) | the return value has been converted; for `Async(T)`, until the promise settles |
+| Per-call arena (`Allocator` parameter, decoded strings/slices) | the return value has been converted; for `Async(T)`, until the promise settles (across every run of a work function that polls) |
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()` |
 | `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle (an async iterator's parked step only while a `next()` waits for it) |
-| `napi.Waker` | the stream's `deinit` returns |
+| `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored) |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
 
@@ -356,13 +378,15 @@ tests/
   runtime.mjs                the same suites under Bun / Deno (`zig build test-bun`, `test-deno`)
   typecheck.mjs              compiles an example's types/usage.ts against its generated index.d.ts
   electron.mjs               runs examples/electron/app in a real Electron
-  browser/                   Playwright harness: both wasm examples in headless Chromium, Firefox, WebKit
+  browser/                   Playwright harness: both wasm examples in headless Chromium, Firefox, WebKit,
+                             by hand and through the CLI's generated browser entries
   typegen_target/            a Windows-only root with target-dependent signatures (typegen fixture)
   pe_imports/                checker for the import directories of Windows builds, and its control
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
 cli/                         @hunghg255/napi-zig-cli: new / build / artifacts / publish (bin, lib, template, test);
-                             lib/wasm.mjs generates the emnapi loaders of wasm packages
+                             lib/wasm.mjs generates the emnapi loaders of wasm packages (Node.js and browser),
+                             lib/wasm-memory.mjs reads a module's memory bounds, lib/browser-wasi.mjs is their WASI
 tools/gen_c_wrappers.py      regenerates the call wrappers in src/sys/sys.zig
 docs/API.md                  public API: stable vs experimental
 vendor/node-api-headers/     upstream headers + .def files (MIT)

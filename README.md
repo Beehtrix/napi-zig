@@ -297,7 +297,7 @@ producer tiếp tục chạy trên pool trong lúc consumer bận, tới khi có
 chờ sẵn thì dừng (không giữ thread nào) và chạy tiếp ngay khi consumer lấy bớt.
 Mặc định (`0`) mỗi `next()` chạy đúng một bước.
 
-**Chờ mà không giữ thread (1.6, thử nghiệm).** Producer phải chờ (tin nhắn,
+**Chờ mà không giữ thread (1.6; ổn định từ 1.7).** Producer phải chờ (tin nhắn,
 timer, socket) có thể nhận `napi.Waker` và trả `napi.Poll`, như stream bên dưới:
 
 ```zig
@@ -394,7 +394,7 @@ chờ cùng lúc cũng được, bất kể kích thước pool; lỗi/abort/can
 bước đang chờ. Ví dụ: `channel()` trong `examples/async`, `mailbox()` trong
 `examples/wasm-threads`.
 
-Từ 1.6 (thử nghiệm) `napi.Sink` cũng vậy: `write(self, [alloc,] waker, chunk) !napi.Poll(void)`
+Từ 1.6 (ổn định từ 1.7) `napi.Sink` cũng vậy: `write(self, [alloc,] waker, chunk) !napi.Poll(void)`
 chờ chỗ trống, và `close(self, [alloc,] waker) !napi.Poll(void)` - ở Sink và
 duplex đồng thời - có thể chờ dữ liệu được xả hết (flush). `writer.abort(lý do)`
 kết thúc bước đang chờ ngay (qua `controller.signal`), rồi `abort` của Sink
@@ -451,6 +451,32 @@ pub fn search(data: []const u8, signal: ?napi.AbortSignal) napi.Async(usize) {
 ```
 
 Khi signal abort, Promise reject với `signal.reason`; task còn trong hàng đợi sẽ không chạy.
+
+**Task chờ mà không giữ thread (1.7, thử nghiệm).** Hàm work nhận thêm
+`napi.Waker` và trả `napi.Poll(T)` có thể trả `.pending` khi phải chờ một
+sự kiện bên ngoài (tin nhắn, thiết bị, thread khác): thread của pool được
+trả lại, và hàm work chạy lại (cùng đối số, cùng arena) khi có ai gọi
+`waker.wake()` - từ thread bất kỳ:
+
+```zig
+fn nextJobWork(waker: napi.Waker, queue: *JobQueue) !napi.Poll(Job) {
+    queue.mutex.lock(); defer queue.mutex.unlock();
+    if (queue.pop()) |job| return .{ .ready = job };
+    queue.waiter = waker;          // ai đẩy job vào sẽ gọi waiter.wake()
+    return .pending;               // trả thread về pool
+}
+
+pub fn nextJob(signal: ?napi.AbortSignal) napi.Async(Job) {
+    return napi.Async(Job).spawn(nextJobWork, .{&queue}).cancelOn(signal);
+}
+```
+
+Bao nhiêu task chờ cùng lúc cũng được, bất kể kích thước pool (libuv hay pool
+wasm). Wake đến khi hàm còn đang chạy không bị mất; task đang chờ giữ process
+sống; abort `signal` thì Promise reject ngay với `signal.reason` mà không chạy
+lại hàm. Waker gọi muộn (sau khi task xong) là vô hại, nên có thể để nó đăng ký
+ở nơi gọi. Ví dụ: `latchWait` trong `examples/async`, `gateWait` trong
+`examples/wasm-threads`.
 
 **Promise từ phía Zig:** `napi.Promise(T)` làm tham số (nhận promise, thenable
 hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Deferred(T)`
@@ -546,6 +572,22 @@ trước, gói chính sau cùng.
 | `wasm32-wasi` | chạy qua emnapi trên mọi nền tảng — xem [examples/wasm](examples/wasm/README.md). Ổn định (trong CLI từ 1.6) |
 | `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
+**Trình duyệt và bundler (1.7, thử nghiệm).** Gói wasm còn có
+`<name>.<target>.browser.mjs`: một ES module tải `.wasm` qua
+`new URL('./<file>.wasm', import.meta.url)` (mẫu mà webpack, Vite, Rollup
+hiểu), khởi tạo khi import (`import addon from '<gói>'`, top-level await)
+và export `load(options)` để tạo instance khác; kèm một WASI tối giản cho
+trình duyệt (console, đồng hồ, số ngẫu nhiên; không có file). `exports` của
+gói chọn loader CommonJS cho Node.js, Bun, Deno (điều kiện `node`) và ES
+module cho trình duyệt/bundler (`browser`, `import`). Project mới có thêm
+`browser.mjs` (re-export gói `wasm32-wasi`) và `exports` tương ứng: Node.js
+vẫn dùng `index.js` (native trước, wasm sau). Bản threads trên trình duyệt:
+thread là Web Worker dạng module (`<name>.<target>.browser-worker.mjs`),
+trang phải cross-origin isolated (header `Cross-Origin-Opener-Policy:
+same-origin` và `Cross-Origin-Embedder-Policy: require-corp`, để có
+`SharedArrayBuffer`), và nên import addon trong một worker vì main thread
+của trang không được chặn.
+
 **Gói WebAssembly (1.6).** `napi-zig build --target wasm32-wasi` ghi
 `<name>.wasm32-wasi.wasm` kèm loader `<name>.wasm32-wasi.cjs`; `artifacts` tạo
 gói `<name>-wasm32-wasi` (file `.wasm`, loader là `main`, phụ thuộc
@@ -553,8 +595,10 @@ gói `<name>-wasm32-wasi` (file `.wasm`, loader là `main`, phụ thuộc
 `@emnapi/wasi-threads`). Gói wasm không giới hạn `os`/`cpu` nên cài được ở
 mọi nơi, và `index.js` thử binary native của nền tảng trước, rồi
 `wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên FreeBSD hay một CPU
-không có bản build. Nếu `build.zig` đổi giới hạn bộ nhớ của bản threads,
-khai báo giống vậy trong `"napi": { "wasm": { "initialMemory", "maxMemory" } }`.
+không có bản build. Từ 1.7 loader đọc giới hạn bộ nhớ của bản threads
+(`wasm_initial_memory` / `wasm_max_memory` trong `build.zig`) từ chính file
+`.wasm`, nên không cần khai báo lại; `"napi": { "wasm": { "initialMemory",
+"maxMemory" } }` vẫn được nhận, nhưng chỉ để ghi đè.
 
 **Electron / host đổi tên:** build với `--dynamic-host`
 (`host_binding = .dynamic` trong `addAddon`). Addon sẽ tự tìm mọi hàm Node-API
@@ -642,9 +686,10 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (`napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ - 1.6;
-`napi-sys`, API typegen). Từ 1.6 `napi.Poll`/`napi.Waker` của duplex đồng thời
-và target wasm trong CLI (đóng gói `.wasm`) là ổn định. Lịch sử thay đổi:
+**thử nghiệm** (`napi.Poll` cho `napi.Async` và bản trình duyệt của gói
+wasm - 1.7; `napi-sys`, API typegen). Từ 1.6 `napi.Poll`/`napi.Waker` của
+duplex đồng thời và target wasm trong CLI (đóng gói `.wasm`) là ổn định; từ
+1.7 cả `napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ. Lịch sử thay đổi:
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Giới hạn hiện tại
@@ -660,9 +705,10 @@ và target wasm trong CLI (đóng gói `.wasm`) là ổn định. Lịch sử th
 - `napi.Typed` là lời hứa với TypeScript: napi-zig không kiểm tra kiểu TS khớp với giá trị.
 - `napi.Duplex` kiểu transform: `next` không được chờ dữ liệu mà chính writable side của nó
   chưa nhận (mọi bước chạy lần lượt) - dùng `napi_duplex = .concurrent` cho việc đó.
-- Duplex đồng thời, `AsyncIterator`, `Sink`: một bước đang *chặn* giữ một thread của pool tới
-  khi nó trả về, nên đừng để số bước chặn cùng lúc vượt số thread của pool (libuv mặc định 4) -
-  hoặc dùng `napi.Poll` để chờ mà không giữ thread. Bước đang chờ (chặn hay `.pending`) giữ stream
+- Duplex đồng thời, `AsyncIterator`, `Sink`, `Async`: một bước/task đang *chặn* giữ một thread
+  của pool tới khi nó trả về, nên đừng để số bước chặn cùng lúc vượt số thread của pool (libuv
+  mặc định 4) - hoặc dùng `napi.Poll` để chờ mà không giữ thread. Task `Async` đang chờ
+  (`.pending`) cũng giữ process sống tới khi được wake hoặc bị abort. Bước đang chờ (chặn hay `.pending`) giữ stream
   và cả process sống (như socket đang đọc) - hãy `close`/`cancel`/`abort`/`return()` thay vì bỏ
   mặc (riêng bước đọc trước của `AsyncIterator` không ai chờ thì kết thúc khi iterator bị thu gom).
 - `Sink` có bước chặn (không `napi.Poll`): `writer.abort()` chờ `write` đang chạy xong rồi mới
@@ -675,6 +721,10 @@ và target wasm trong CLI (đóng gói `.wasm`) là ổn định. Lịch sử th
   và addon khai báo `.napi_version = 10` hoặc dùng dynamic host binding; còn lại sẽ copy.
 - WebAssembly đa luồng: không được `detach()` thread — dùng `napi.spawnDetached`;
   trên trình duyệt addon phải chạy trong Web Worker của trang cross-origin isolated.
+- Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
+  thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
+  `new Worker(new URL(...))`, nên bản threads cần bundler có hỗ trợ). WASI trên trình duyệt chỉ
+  tối giản: addon đọc/ghi file cần truyền một WASI đầy đủ (`load({ wasi })`).
 - WebAssembly (emnapi): bản đơn luồng không có `Async`/`ThreadsafeFunction`/stream; buffer
   truyền vào là bản copy trong bộ nhớ wasm (napi-zig chép lại phần đã ghi khi hàm trả về, nhưng
   không đồng bộ về sau); lỗi Node-API chỉ báo mã trạng thái; mỗi lần `load()` là một instance
@@ -685,6 +735,13 @@ và target wasm trong CLI (đóng gói `.wasm`) là ổn định. Lịch sử th
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.7: `napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ lên
+mức ổn định; `napi.Async` có thể chờ mà không giữ thread (hàm work nhận
+`napi.Waker`, trả `napi.Poll(T)`; abort khi đang chờ, pool libuv và pool wasm);
+gói wasm có bản cho trình duyệt và bundler (ES module, Web Worker, WASI tối
+giản, `exports` theo điều kiện `node`/`browser`); loader đọc giới hạn bộ nhớ
+của bản wasm threads từ chính file `.wasm`.
 
 Đã xong trong 1.6: `napi.Poll`/`napi.Waker` của duplex đồng thời lên mức ổn
 định; `napi.Poll` cho `AsyncIterator` (`next`) và `Sink` (`write`, `close`),
@@ -720,12 +777,13 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa `napi.Poll` cho `AsyncIterator`/`Sink` và `close` chờ lên mức ổn định
-  sau một chu kỳ release CI xanh.
-- `napi.Async` có thể trả `napi.Poll` (job chờ mà không giữ thread).
-- Gói wasm cho trình duyệt và bundler (loader ESM, Web Worker) trong CLI.
-- Lấy giới hạn bộ nhớ của bản wasm threads từ chính file `.wasm` thay vì
-  `napi.wasm` trong `package.json`.
+- Đưa `napi.Poll` cho `napi.Async` và bản trình duyệt của gói wasm lên mức ổn
+  định sau một chu kỳ release CI xanh (Firefox, WebKit, macOS, Windows).
+- Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
+  một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
+- `napi.Waker` cho `napi.spawnOnPool` và một tiện ích "chờ một sự kiện" sẵn có
+  (kiểu latch/channel) để không phải tự viết phần đăng ký waker.
+- Chọn bản wasm cho `browser.mjs` theo `napi.targets` (hiện mặc định `wasm32-wasi`).
 
 ---
 
@@ -755,7 +813,8 @@ reflects over the root file's `pub` declarations at comptime:
   writes run at the same time - and, returning `napi.Poll` with a
   `napi.Waker` (1.5; stable from 1.6), wait without holding a pool thread,
   as can an async iterator's `next` and a sink's `write` and `close`
-  (1.6, experimental); a write or close cut short by an error, abort or
+  (1.6; stable from 1.7) and, from 1.7 (experimental), the work function
+  of a `napi.Async` task; a write or close cut short by an error, abort or
   cancel rejects with its reason; `napi.Symbol`, `napi.WeakRef` and
   zero-copy `napi.ExternalString` cover the rest of the value model,
 - classes support computed and static properties (`napi_accessors`,
@@ -787,7 +846,13 @@ WebKit). Addons are tested inside a real Electron with both host bindings. `@hun
 every target, lays out per-platform npm packages - from 1.6 also a
 `<name>-wasm32-wasi[-threads]` package with the `.wasm` and an emnapi
 loader, which the generated `index.js` falls back to where no native binary
-fits - and publishes them (`napi-zig publish --dry-run` to rehearse). Call overhead is within about
+fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
+`.wasm` through `new URL(..., import.meta.url)`, Web Workers for threads,
+a minimal browser WASI; experimental) selected by the package's `exports`
+for browsers while Node.js keeps the native-then-wasm loader - and
+publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
+the threaded module's memory bounds from the `.wasm` itself (1.7), so
+`"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
@@ -810,18 +875,29 @@ shared interface is type-only and leaves out members it cannot generalize);
 `napi.Typed` is not checked against the value; a transform `Duplex`'s
 `next` must not wait for input its own writable side has yet to receive
 (use the concurrent mode); a blocking step (concurrent duplex,
-`AsyncIterator`, `Sink`) holds a pool thread until it returns (return
-`napi.Poll` to wait without one), and a waiting step keeps its stream and
-the process alive (except a read-ahead step nobody waits for, which ends
+`AsyncIterator`, `Sink`, `Async`) holds a pool thread until it returns
+(return `napi.Poll` to wait without one), and a waiting step or task keeps
+its stream and the process alive (except a read-ahead step nobody waits for, which ends
 when its iterator is collected); a blocking sink's `writer.abort()` waits
 for the write in flight, as for any `WritableStream`; wasm packages install
 on every platform, so list wasm targets only when you want the fallback;
+the browser entry of the wasm packages (1.7) is tested in Chromium (and
+Firefox/WebKit in CI) without a bundler - no bundler is tested yet, esbuild
+does not understand `new Worker(new URL(...))` for the threaded flavour,
+and its WASI has no files (pass a full one to `load({ wasi })`);
 on WebAssembly single-threaded builds have no threads, buffer arguments
 are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.6: the concurrent duplex's `napi.Poll` /
+**Roadmap.** Done in 1.7: the 1.6 `napi.Poll` additions (`AsyncIterator`
+`next`, `Sink` `write`/`close`, a concurrent duplex's `close`) are stable;
+`napi.Async` work functions can wait without a pool thread (`napi.Waker`
+in, `napi.Poll(T)` out; abort while parked; libuv and wasm pools); a
+browser/bundler flavour of the wasm packages (ES module entry, module
+workers for threads, a minimal browser WASI, `node`/`browser` export
+conditions); the loaders read the threaded module's memory bounds from the
+module. Done in 1.6: the concurrent duplex's `napi.Poll` /
 `napi.Waker` are stable; `napi.Poll` for `AsyncIterator` (`next`) and
 `Sink` (`write`, `close`), and a `close` that waits in a concurrent duplex
 (experimental); `.wasm` packaging in the CLI (a `<name>-wasm32-wasi[-threads]`
@@ -843,11 +919,13 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote the 1.6
-`napi.Poll` additions after a release of green CI, `napi.Poll` for
-`napi.Async` jobs, a browser/bundler flavour of the wasm package (an ESM
-loader, Web Workers), and reading the threaded wasm module's memory bounds
-from the module instead of `napi.wasm` in package.json.
+`napi.Typed`, generic classes, static accessors. Next: promote `napi.Poll`
+for `napi.Async` and the browser entry after a release of green CI;
+bundler tests (Vite, webpack, Rollup) in CI and a way to use the threaded
+flavour with esbuild; a `napi.Waker` for `napi.spawnOnPool` and a ready-made
+"wait for an event" helper (latch/channel) so addons need not write the
+waker bookkeeping; picking `browser.mjs`'s wasm flavour from
+`napi.targets`.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
