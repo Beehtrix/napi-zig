@@ -90,6 +90,19 @@ fn hostIsUsable(raw_env: c.napi_env) bool {
     return false;
 }
 
+/// Whether the host rejects a foreign `this` before a class method's
+/// callback runs, as V8 does for Node.js and Electron. Bun (JavaScriptCore),
+/// Deno and emnapi do not, so napi-zig checks the receiver itself there.
+fn hostChecksReceivers(env: Env) bool {
+    if (@import("builtin").cpu.arch.isWasm()) return false;
+    const global = env.getGlobal() catch return false;
+    for ([_][:0]const u8{ "Bun", "Deno" }) |name| {
+        var has = false;
+        if (c.napi_has_named_property(env.raw, global, name.ptr, &has) != .ok or has) return false;
+    }
+    return true;
+}
+
 /// `malloc`/`free` over napi-zig's allocator, with the size kept in front of
 /// each block.
 const WasmHeap = struct {
@@ -120,6 +133,7 @@ pub fn module(comptime Root: type) void {
             c.bindHost();
             if (config.dynamic_host and !hostIsUsable(raw_env)) return null;
             const env: Env = .{ .raw = raw_env };
+            class.check_receivers.store(!hostChecksReceivers(env), .monotonic);
             populate(env, exports) catch |err| {
                 env.throwZigError(err);
                 return null;

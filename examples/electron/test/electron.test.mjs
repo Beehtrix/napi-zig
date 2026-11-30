@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { addon, addonPath } from '../load.mjs'
+import { addon, addonPath, runtime } from '../load.mjs'
 
 test('the addon resolves Node-API at load time', () => {
   assert.equal(addon.bindingMode(), 'dynamic')
@@ -20,7 +20,8 @@ test('hostInfo describes the running host', () => {
   const info = addon.hostInfo()
   const [major, minor, patch] = process.versions.node.split('.').map(Number)
   assert.deepEqual({ major: info.major, minor: info.minor, patch: info.patch }, { major, minor, patch })
-  assert.equal(info.release, process.release.name)
+  // (Deno reports its own name; Node.js, Electron and Bun say "node".)
+  assert.equal(info.release, runtime === 'deno' ? 'Deno' : process.release.name)
   assert.equal(info.napiVersion, Number(process.versions.napi))
 })
 
@@ -31,8 +32,11 @@ test('loads in a host executable that is not called node', { timeout: 60_000 }, 
   try {
     const host = join(dir, process.platform === 'win32' ? 'my-electron.exe' : 'my-electron')
     copyFileSync(process.execPath, host)
-    const script = `const a = require(${JSON.stringify(addonPath)}); console.log(JSON.stringify([a.bindingMode(), a.add(40, 2), a.hostInfo().major, a.hostSource()]))`
-    const result = spawnSync(host, ['-e', script], { encoding: 'utf8' })
+    const load = runtime === 'deno'
+      ? `(await import('node:module')).createRequire(import.meta.url)`
+      : 'require'
+    const script = `const a = ${load}(${JSON.stringify(addonPath)}); console.log(JSON.stringify([a.bindingMode(), a.add(40, 2), a.hostInfo().major, a.hostSource()]))`
+    const result = spawnSync(host, runtime === 'deno' ? ['eval', script] : ['-e', script], { encoding: 'utf8' })
     assert.equal(result.status, 0, result.stderr)
     assert.deepEqual(JSON.parse(result.stdout), ['dynamic', 42, Number(process.versions.node.split('.')[0]), addon.hostSource()])
   } finally {

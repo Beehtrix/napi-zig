@@ -7,3 +7,6 @@ export const addonPath = process.env.NAPI_ZIG_ADDON ?? fileURLToPath(new URL('./
 export const dtsPath = process.env.NAPI_ZIG_DTS ?? fileURLToPath(new URL('./zig-out/index.d.ts', import.meta.url))
 
 export const addon = createRequire(import.meta.url)(addonPath)
+
+// The JS runtime the tests run in (the suites also run under Bun and Deno).
+export const runtime = globalThis.Bun ? 'bun' : globalThis.Deno ? 'deno' : 'node'

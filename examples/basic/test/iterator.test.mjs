@@ -1,11 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import vm from 'node:vm'
-import v8 from 'node:v8'
-import { addon } from '../load.mjs'
-
-v8.setFlagsFromString('--expose-gc')
-const gc = vm.runInNewContext('gc')
+import { addon, gc } from '../load.mjs'
 
 async function collectUntil(condition) {
   for (let attempt = 0; attempt < 30 && !condition(); attempt++) {

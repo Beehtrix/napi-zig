@@ -1,9 +1,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import vm from 'node:vm'
-import v8 from 'node:v8'
 import { Worker } from 'node:worker_threads'
-import { addon, addonPath } from '../load.mjs'
+import { addon, addonPath, gc } from '../load.mjs'
 
 const { Counter, Vec2 } = addon
 
@@ -88,8 +86,6 @@ describe('classes', () => {
   })
 
   test('deinit runs when instances are collected', async () => {
-    v8.setFlagsFromString('--expose-gc')
-    const gc = vm.runInNewContext('gc')
     const before = Counter.liveCount()
     ;(() => {
       for (let i = 0; i < 50; i++) new Counter(i, 'temp')

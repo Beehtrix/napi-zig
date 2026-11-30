@@ -150,6 +150,14 @@ pub const ClassInfo = struct {
     value_delta: isize,
 };
 
+/// Whether the receiver of a method or accessor has to be type-checked by
+/// napi-zig. V8 under Node.js and Electron checks it before the callback
+/// runs; Bun, Deno and emnapi call the callback with any `this`, which may
+/// even be an object wrapped by another addon. Starts out safe; module
+/// registration clears it on hosts known to check. (A process-wide flag:
+/// every env of a process runs on the same host.)
+pub var check_receivers: std.atomic.Value(bool) = .init(true);
+
 /// What `napi_wrap` actually stores: a header followed by the struct.
 const Header = struct {
     info: *const ClassInfo,
@@ -320,11 +328,13 @@ pub fn Class(comptime T: type) type {
         }
 
         /// `unwrap` for the receiver of a method or accessor defined by
-        /// `napi_define_class`. V8 only lets those run on objects created
-        /// by the class's own constructor (anything else is an "Illegal
-        /// invocation" before native code is reached), so the type tag
-        /// does not need to be checked again.
+        /// `napi_define_class`. Under Node.js, V8 only lets those run on
+        /// objects created by the class's own constructor (anything else is
+        /// an "Illegal invocation" before native code is reached), so the
+        /// type tag does not need to be checked again. Other hosts (Bun,
+        /// Deno, emnapi) make no such promise; see `check_receivers`.
         pub fn unwrapThis(env: Env, this: c.napi_value) Error!*T {
+            if (check_receivers.load(.monotonic)) return unwrap(env, this);
             var raw: ?*anyopaque = null;
             if (c.napi_unwrap(env.raw, this, &raw) == .ok) {
                 if (raw) |pointer| {
@@ -426,7 +436,8 @@ pub fn Class(comptime T: type) type {
         fn constructInner(env: Env, cb_info: c.napi_callback_info) anyerror!c.napi_value {
             var new_target: c.napi_value = null;
             try env.check(c.napi_get_new_target(env.raw, cb_info, &new_target));
-            if (new_target == null) {
+            // (Deno reports `undefined` rather than no value for a plain call.)
+            if (new_target == null or try env.typeOf(new_target) == .undefined) {
                 return env.throw(.type_error, "Class constructor " ++ js_name ++ " cannot be invoked without 'new'", .{});
             }
 
