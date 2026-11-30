@@ -53,6 +53,42 @@
 //! Optional on both: `abort(self: *T) void` runs on the pool when the stream
 //! is aborted or cancelled early; `deinit(self: *T) void` runs on the JS
 //! thread once both JS sides are collected and no step is in flight.
+//!
+//! ## Concurrent duplex (socket-style)
+//!
+//!     pub const napi_duplex = .concurrent;
+//!
+//! declared in `D` makes the two sides independent, like the two
+//! directions of a socket: the readable side runs `next` when its reader
+//! wants data, while writes run as they arrive - a read step and a write
+//! (or close) step can be on the pool at the same time, on two threads, so
+//! whatever they share needs synchronizing (one `next` at a time, one
+//! `write`/`close` at a time). `next` may block until it has something (a
+//! socket's `recv`), and `null` ends the readable side; the writable side's
+//! `close` is a half-close, after which reads go on until `next` returns
+//! null. Backpressure is per side and neither waits for the other: the
+//! readable side reads on demand, or up to `readable_high_water_mark`
+//! items ahead of its reader (default 0), and the writable side queues
+//! `writable_high_water_mark` chunks.
+//!
+//! Teardown crosses over as for a transform: an error from either side,
+//! aborting the writable or cancelling the readable errors both. Then
+//! `abort(self) void` runs at once, **on the JS thread**, possibly while
+//! `next` or `write` is still running on the pool: it must not block, and
+//! it must make a blocked `next` / `write` return (an error, or null) -
+//! like shutting a socket down.
+//!
+//! ## Lifetime
+//!
+//! With no step in flight a stream is held only by its JS objects, so an
+//! abandoned one is collected and `deinit` runs. While a step runs, the
+//! side it will settle is held strongly: whoever waits on it (a reader, a
+//! writer, a pipeline) may be reachable only through the stream. So a
+//! concurrent duplex whose `next` or `write` waits - like a socket with a
+//! read pending - stays alive, and keeps its pool thread, until that call
+//! returns: end it with `close`, `cancel` or `abort` rather than dropping
+//! it, and keep fewer such calls waiting at once than the pool has
+//! threads.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -84,17 +120,32 @@ pub fn Sink(comptime S: type) type {
     };
 }
 
+/// How the two sides of a `Duplex` relate, declared in the value type as
+/// `pub const napi_duplex = .concurrent;` (default `.transform`).
+pub const DuplexMode = enum {
+    /// Output follows input: one step at a time, a write waits until the
+    /// output of the last one has been read, `null` from `next` means
+    /// "nothing until the next write".
+    transform,
+    /// Socket-style: reads and writes run independently and at the same
+    /// time, `null` from `next` ends the readable side, `abort` runs on the
+    /// JS thread. (1.4, experimental)
+    concurrent,
+};
+
 /// A Zig value with a writable and a readable side: `{ readable:
 /// ReadableStream<Out>, writable: WritableStream<In> }` in JS.
-/// (1.3, experimental)
+/// (1.3; `napi_duplex = .concurrent` 1.4, experimental)
 pub fn Duplex(comptime D: type) type {
     const E = Engine(D, true);
     return struct {
         state: D,
         /// Chunks the writable side queues before it reports backpressure.
         writable_high_water_mark: u32 = 1,
-        /// Items the readable side reads ahead of its consumer.
-        readable_high_water_mark: u32 = 1,
+        /// Items the readable side reads ahead of its consumer. A
+        /// concurrent duplex reads on demand by default: a `next` that may
+        /// wait for input only runs while a reader is waiting.
+        readable_high_water_mark: u32 = if (E.is_concurrent) 0 else 1,
 
         const Self = @This();
         pub const In = E.In;
@@ -132,6 +183,9 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
     const has_close = @hasDecl(T, "close");
     const CloseShape = if (has_close) Shape(T, "close", 0) else void;
 
+    const mode: DuplexMode = if (duplex and @hasDecl(T, "napi_duplex")) T.napi_duplex else .transform;
+    const concurrent = mode == .concurrent;
+
     const OutType = if (duplex) blk: {
         const R = switch (@typeInfo(NextShape.Return)) {
             .error_union => |eu| eu.payload,
@@ -139,20 +193,27 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         };
         break :blk switch (@typeInfo(R)) {
             .optional => |o| o.child,
-            else => @compileError("napi.Duplex: " ++ @typeName(T) ++ ".next must return an optional (null: nothing until the next write)"),
+            else => @compileError("napi.Duplex: " ++ @typeName(T) ++ ".next must return an optional (null: " ++
+                (if (concurrent) "the end" else "nothing until the next write") ++ ")"),
         };
     } else void;
 
     return struct {
         pub const In = WriteShape.Last;
         pub const Out = OutType;
+        pub const is_concurrent = concurrent;
 
         const Box = struct {
             state: T,
-            /// One per JS side, one for the step in flight. Like
-            /// everything below, only used on the JS thread.
+            /// One per JS side, one per step in flight. Like everything
+            /// below, only used on the JS thread.
             refs: u32,
-            in_flight: bool = false,
+            /// The steps in flight. A transform runs one at a time; a
+            /// concurrent duplex one per lane.
+            busy: std.EnumSet(Lane) = .empty,
+            /// The lanes whose step holds a strong reference to the side
+            /// it will settle a promise of (see `root`).
+            rooted: std.EnumSet(Lane) = .empty,
             /// Set by a read step that produced an item.
             produced: std.atomic.Value(bool) = .init(false),
 
@@ -193,6 +254,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 config.allocator.destroy(box);
             }
         };
+
+        const Lane = enum { read, write, abort };
 
         /// The promises a stream may be waiting on. Their resolving
         /// functions live on the underlying JS object, not in a native
@@ -347,51 +410,67 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         // --- JS thread: scheduling --------------------------------------------
 
-        /// Starts the next step, if one is due. Only one runs at a time.
+        /// Starts the steps that are due: one at a time for a transform,
+        /// one per lane for a concurrent duplex.
         fn schedule(env: Env, box: *Box) void {
-            if (box.in_flight) return;
+            if (!concurrent and box.busy.count() != 0) return;
             nextStep(env, box) catch |err| fail(env, box, failure(env, err));
         }
 
         fn nextStep(env: Env, box: *Box) Error!void {
+            if (concurrent) {
+                if (box.aborted or box.errored) return;
+                if (!box.busy.contains(.read) and box.pending.contains(.pull) and !box.readable_done) {
+                    try begin(env, box, .read, null, Read, readWork, .{box}, readDone);
+                }
+                if (!box.busy.contains(.write)) try nextWrite(env, box);
+                return;
+            }
             if (box.abort.items.len > 0 and !box.aborted) {
                 box.aborted = true;
-                return begin(env, box, null, void, abortWork, .{box}, abortDone);
+                return begin(env, box, .abort, null, void, abortWork, .{box}, abortDone);
             }
             if (box.aborted or box.errored) return;
             if (duplex and box.pending.contains(.pull) and !box.starved and !box.readable_done) {
-                return begin(env, box, null, Read, readWork, .{box}, readDone);
+                return begin(env, box, .read, null, Read, readWork, .{box}, readDone);
             }
+            return nextWrite(env, box);
+        }
+
+        /// The next write, or the close after the last one.
+        fn nextWrite(env: Env, box: *Box) Error!void {
             if (box.write) |w| {
                 if (box.readable_cancelled) {
                     box.write = null;
                     w.discard();
                     return settle(env, box, .write, .rejected, failure(env, error.ReadableCancelled));
                 }
-                // Wait until the readable side has drained the output.
-                if (duplex and !box.starved and !box.readable_done) return;
+                // A transform waits until the readable side has drained
+                // the output.
+                if (duplex and !concurrent and !box.starved and !box.readable_done) return;
                 box.write = null;
                 // (`begin` owns the arena, also when it fails.)
-                return begin(env, box, w.arena, void, writeWork, .{ box, w.chunk }, writeDone);
+                return begin(env, box, .write, w.arena, void, writeWork, .{ box, w.chunk }, writeDone);
             }
             if (box.pending.contains(.close)) {
-                return begin(env, box, null, void, closeWork, .{box}, closeDone);
+                return begin(env, box, .write, null, void, closeWork, .{box}, closeDone);
             }
         }
 
         fn begin(
             env: Env,
             box: *Box,
+            comptime lane: Lane,
             arena: ?*ArenaAllocator,
             comptime R: type,
             comptime func: anytype,
             args: anytype,
             comptime done: fn (*Box, Env, step.Outcome) void,
         ) Error!void {
-            box.in_flight = true;
+            box.busy.insert(lane);
             box.refs += 1;
             errdefer {
-                box.in_flight = false;
+                box.busy.remove(lane);
                 box.refs -= 1;
             }
             if (arena) |a| {
@@ -399,16 +478,45 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             } else {
                 try step.run(env, R, func, args, box, done);
             }
+            root(env, box, lane);
         }
 
-        fn stepOver(env: Env, box: *Box) void {
-            box.in_flight = false;
+        fn stepOver(env: Env, box: *Box, lane: Lane) void {
+            box.busy.remove(lane);
+            unroot(env, box, lane);
             schedule(env, box);
             box.release(env);
         }
 
+        /// While a step runs, the side whose promise it will settle is
+        /// held strongly. Whoever awaits that stream (a reader, a writer,
+        /// a pipeline) may be reachable only through it, and must not be
+        /// collected mid-step; with no step in flight the stream is held
+        /// weakly again, so an abandoned one is collectable. (The abort
+        /// step settles `napi_deferred`s, which are roots of their own.)
+        fn root(env: Env, box: *Box, lane: Lane) void {
+            const ref = rootOf(box, lane) orelse return;
+            var object: c.napi_value = null;
+            if (c.napi_get_reference_value(env.raw, ref, &object) != .ok or object == null) return;
+            if (c.napi_reference_ref(env.raw, ref, null) == .ok) box.rooted.insert(lane);
+        }
+
+        fn unroot(env: Env, box: *Box, lane: Lane) void {
+            if (!box.rooted.contains(lane)) return;
+            box.rooted.remove(lane);
+            _ = c.napi_reference_unref(env.raw, rootOf(box, lane).?, null);
+        }
+
+        fn rootOf(box: *Box, lane: Lane) ?c.napi_ref {
+            return switch (lane) {
+                .read => box.source_object,
+                .write => box.sink_object,
+                .abort => null,
+            };
+        }
+
         fn readDone(box: *Box, env: Env, outcome: step.Outcome) void {
-            defer stepOver(env, box);
+            defer stepOver(env, box, .read);
             switch (outcome) {
                 .rejected => |reason| return fail(env, box, reason),
                 .resolved => |item| {
@@ -416,7 +524,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     if (box.produced.load(.acquire)) {
                         controllerCall(env, box.readable_controller, "enqueue", item) catch |err| return fail(env, box, failure(env, err));
                         settle(env, box, .pull, .resolved, null);
-                    } else if (box.input_closed) {
+                    } else if (concurrent or box.input_closed) {
+                        // (A concurrent duplex's writable side carries on.)
                         box.readable_done = true;
                         controllerCall(env, box.readable_controller, "close", null) catch {};
                         settle(env, box, .pull, .resolved, null);
@@ -429,7 +538,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn writeDone(box: *Box, env: Env, outcome: step.Outcome) void {
-            defer stepOver(env, box);
+            defer stepOver(env, box, .write);
             switch (outcome) {
                 .resolved => {
                     box.starved = false;
@@ -440,7 +549,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn closeDone(box: *Box, env: Env, outcome: step.Outcome) void {
-            defer stepOver(env, box);
+            defer stepOver(env, box, .write);
             switch (outcome) {
                 .resolved => {
                     box.input_closed = true;
@@ -452,7 +561,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn abortDone(box: *Box, env: Env, _: step.Outcome) void {
-            defer stepOver(env, box);
+            defer stepOver(env, box, .abort);
             for (box.abort.items) |deferred| _ = c.napi_resolve_deferred(env.raw, deferred, env.getUndefined() catch null);
             box.abort.clearRetainingCapacity();
         }
@@ -473,6 +582,18 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             settle(env, box, .write, .rejected, why);
             settle(env, box, .close, .rejected, why);
             controllerCall(env, box.writable_controller, "error", why) catch {};
+            // The step still running on the other side may be waiting for
+            // this one.
+            if (concurrent) abortNow(box);
+        }
+
+        /// A concurrent duplex's teardown: `T.abort` on the JS thread,
+        /// once, possibly while steps are running (it makes them return).
+        /// Nothing is scheduled after it.
+        fn abortNow(box: *Box) void {
+            if (box.aborted) return;
+            box.aborted = true;
+            if (@hasDecl(T, "abort")) box.state.abort();
         }
 
         fn failure(env: Env, err: anyerror) c.napi_value {
@@ -653,6 +774,10 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                         controllerCall(env, box.readable_controller, "error", args[0]) catch {};
                     }
                     settle(env, box, .pull, .resolved, null);
+                    if (concurrent) {
+                        abortNow(box);
+                        return resolved(env);
+                    }
                     return abortWith(env, box);
                 }
             }.f);
@@ -693,6 +818,10 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                         settle(env, box, .write, .rejected, args[0]);
                     }
                     controllerCall(env, box.writable_controller, "error", args[0]) catch {};
+                    if (concurrent) {
+                        abortNow(box);
+                        return resolved(env);
+                    }
                     return abortWith(env, box);
                 }
             }.f);

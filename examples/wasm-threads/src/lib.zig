@@ -127,6 +127,118 @@ pub fn upperStream() napi.Duplex(Upper) {
     return .{ .state = .{} };
 }
 
+/// What the loopback blocks with: a spin lock for its state, and waiting
+/// on a wake-up counter with `memory.atomic.wait32` (`std.Io`'s futex
+/// would work too, but brings in WASI imports this module does without).
+const Signal = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+    wakeups: std.atomic.Value(u32) = .init(0),
+
+    fn lock(s: *Signal) void {
+        while (s.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlock(s: *Signal) void {
+        s.locked.store(false, .release);
+    }
+
+    /// Unlocks and sleeps until the next `wake` (the caller re-checks).
+    fn wait(s: *Signal) void {
+        // Read before unlocking: a wake that slips in between changes it,
+        // and the wait returns at once.
+        const seen = s.wakeups.load(.acquire);
+        s.unlock();
+        _ = asm volatile (
+            \\local.get %[ptr]
+            \\local.get %[expected]
+            \\i64.const -1
+            \\memory.atomic.wait32 0
+            \\local.set %[ret]
+            : [ret] "=r" (-> u32),
+            : [ptr] "r" (&s.wakeups.raw),
+              [expected] "r" (seen),
+        );
+        s.lock();
+    }
+
+    fn wake(s: *Signal) void {
+        _ = s.wakeups.fetchAdd(1, .release);
+        _ = asm volatile (
+            \\local.get %[ptr]
+            \\i32.const -1
+            \\memory.atomic.notify 0
+            \\local.set %[ret]
+            : [ret] "=r" (-> u32),
+            : [ptr] "r" (&s.wakeups.raw),
+        );
+    }
+};
+
+/// A concurrent duplex: what is written comes back out of the readable
+/// side, through a one-message slot. `write` waits while the slot is full
+/// and `next` while it is empty, at the same time on the pool's two
+/// threads.
+const Loopback = struct {
+    pub const napi_duplex = .concurrent;
+
+    signal: Signal = .{},
+    slot: ?[]u8 = null,
+    closed: bool = false,
+    aborted: bool = false,
+
+    pub fn write(self: *Loopback, message: []const u8) !void {
+        const owned = try napi.allocator.dupe(u8, message);
+        self.signal.lock();
+        defer self.signal.unlock();
+        while (self.slot != null and !self.aborted) self.signal.wait();
+        if (self.aborted) {
+            napi.allocator.free(owned);
+            return error.Aborted;
+        }
+        self.slot = owned;
+        self.signal.wake();
+    }
+
+    pub fn next(self: *Loopback, alloc: std.mem.Allocator) !?[]const u8 {
+        const message = taken: {
+            self.signal.lock();
+            defer self.signal.unlock();
+            while (self.slot == null and !self.closed and !self.aborted) self.signal.wait();
+            if (self.aborted) return error.Aborted;
+            const message = self.slot orelse return null;
+            self.slot = null;
+            self.signal.wake();
+            break :taken message;
+        };
+        defer napi.allocator.free(message);
+        return try alloc.dupe(u8, message);
+    }
+
+    pub fn close(self: *Loopback) void {
+        self.signal.lock();
+        defer self.signal.unlock();
+        self.closed = true;
+        self.signal.wake();
+    }
+
+    /// Runs on the JS thread, possibly while `next` or `write` waits.
+    pub fn abort(self: *Loopback) void {
+        self.signal.lock();
+        defer self.signal.unlock();
+        self.aborted = true;
+        self.signal.wake();
+    }
+
+    pub fn deinit(self: *Loopback) void {
+        if (self.slot) |message| napi.allocator.free(message);
+    }
+};
+
+/// Socket-style: reads and writes run concurrently.
+pub fn loopback() napi.Duplex(Loopback) {
+    return .{ .state = .{} };
+}
+
 // --- ThreadsafeFunction from the pool -------------------------------------------
 
 /// Distinct threads that ran a pooled countdown.
