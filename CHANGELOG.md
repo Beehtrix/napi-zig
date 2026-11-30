@@ -27,6 +27,10 @@ what the version number covers.
   issue and pull request templates, `CODEOWNERS`, `.editorconfig`.
 
 ### Changed
+- **The CLI is published as `@hunghg255/napi-zig-cli`** (the `@napi-zig`
+  scope is not available on npm). The command is still `napi-zig`;
+  generated projects depend on the new name. Earlier entries keep the old
+  name; it was never published.
 - **Repository layout.** The library is organised in layers under `src/`
   (`sys`, `core`, `convert`, `types`, `async`, `binding`, `typegen`); the
   build helper moved to `build/addon.zig`; the single showcase example was

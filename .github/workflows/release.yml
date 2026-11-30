@@ -1,16 +1,31 @@
-# Publishes @napi-zig/cli to npm when a v* tag is pushed. The Zig package
-# itself needs no publishing step: consumers fetch the tagged source with
-#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.0.0
+# Releases napi-zig. Two ways to start it:
+#   - push a v* tag, or
+#   - run this workflow by hand (Actions > Release > Run workflow) with the
+#     tag to create, e.g. v1.1.0: it verifies the default branch, creates and
+#     pushes the annotated tag, then continues as for a pushed tag.
 #
-# Requires an npm automation token in the NPM_TOKEN repository secret.
+# The Zig package needs no publishing step: consumers fetch the tagged source
+#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
+# @hunghg255/napi-zig-cli is published to npm when the NPM_TOKEN repository secret
+# holds an npm automation token; without it that step is skipped.
 name: Release
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to create on the default branch, e.g. v1.1.0'
+        required: true
 
 env:
   ZIG_VERSION: 0.17.1
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -28,23 +43,51 @@ jobs:
         working-directory: cli
       - name: Tag matches the package versions
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          test "$(node -p "require('./cli/package.json').version")" = "$tag"
-          grep -q "\.version = \"$tag\"" build.zig.zon
+          case "$TAG" in v[0-9]*) ;; *) echo "::error::tag must look like v1.2.3, got '$TAG'"; exit 1 ;; esac
+          version="${TAG#v}"
+          test "$(node -p "require('./cli/package.json').version")" = "$version"
+          grep -q "\.version = \"$version\"" build.zig.zon
+
+  tag:
+    # Only for a manual run: a pushed tag already exists.
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create and push the tag
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "::error::$TAG already exists"; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "napi-zig ${TAG#v}" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
 
   publish-cli:
-    needs: verify
+    needs: [verify, tag]
+    # `tag` is skipped for a pushed tag; run whenever nothing failed.
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: npm publish --access public --provenance
+      - name: Skip without an npm token
+        if: env.NODE_AUTH_TOKEN == ''
+        run: echo "::notice::NPM_TOKEN is not set, so @hunghg255/napi-zig-cli was not published"
+      - if: env.NODE_AUTH_TOKEN != ''
+        run: npm publish --access public --provenance
         working-directory: cli
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

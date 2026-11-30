@@ -75,7 +75,7 @@ numbers, `err.code` = Zig error name for error unions).
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix |
 | Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu` |
 
-### CLI (`@napi-zig/cli`)
+### CLI (`@hunghg255/napi-zig-cli`)
 
 Commands `new`, `build`, `artifacts`, `publish`, `targets` and their flags as
 printed by `napi-zig help`; the `napi` section of `package.json` (`name`,
@@ -96,7 +96,7 @@ environment variables.
 | `napi.typegen` (`describe`, `render`, `declarations`, `SourceInfo`) | The generated `.d.ts` *content* for stable features is stable; this Zig API for producing it is not. |
 | `napi.convert` (`canConvert`, `problem`, `isSupported`, ...) | Introspection helpers used by the framework itself. |
 | `napiAbandon(self, env)` hook | Resource release for arguments of aborted calls. |
-| Programmatic CLI API (`import { build } from '@napi-zig/cli'`) | Provided for build scripts; option names may be refined. |
+| Programmatic CLI API (`import { build } from '@hunghg255/napi-zig-cli'`) | Provided for build scripts; option names may be refined. |
 | `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
 
 ## Supported versions

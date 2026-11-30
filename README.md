@@ -94,7 +94,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ### Dùng CLI (khuyến nghị)
 
 ```sh
-npx @napi-zig/cli new my-addon
+npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
 zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
 npm install
@@ -380,7 +380,7 @@ examples/    basic · class · async · buffer · electron · wasm · wasm-threa
              (mỗi ví dụ là một project độc lập: build.zig, src/lib.zig, test/, types/usage.ts)
 tests/       runner Node.js, kiểm tra kiểu TypeScript, các addon "phải lỗi biên dịch"
 bench/       benchmark so với C, napi-rs, JS thuần
-cli/         @napi-zig/cli: new / build / artifacts / publish
+cli/         @hunghg255/napi-zig-cli: new / build / artifacts / publish
 tools/       gen_c_wrappers.py (sinh lại wrapper trong src/sys/sys.zig)
 docs/API.md  API công khai: phần ổn định và phần thử nghiệm
 vendor/      node-api-headers (header tham khảo + file .def cho Windows)
@@ -463,7 +463,7 @@ reflects over the root file's `pub` declarations at comptime:
 Quick start:
 
 ```sh
-npx @napi-zig/cli new my-addon && cd my-addon
+npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
 zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.1.0
 npm install && npm run build && npm test
 ```
@@ -471,7 +471,7 @@ npm install && npm run build && npm test
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection, and cross-compiles to Linux (glibc/musl),
 macOS (including universal binaries) and Windows from any host, with an
-experimental WebAssembly target. `@napi-zig/cli` scaffolds projects, builds
+experimental WebAssembly target. `@hunghg255/napi-zig-cli` scaffolds projects, builds
 every target, lays out per-platform npm packages and publishes them
 (`napi-zig publish --dry-run` to rehearse). Call overhead is within about
 20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).

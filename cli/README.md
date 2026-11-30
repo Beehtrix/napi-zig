@@ -1,4 +1,4 @@
-# @napi-zig/cli
+# @hunghg255/napi-zig-cli
 
 Command line companion for [napi-zig](..): scaffold, build and package
 Node.js addons written in Zig. No dependencies; it drives `zig build`.

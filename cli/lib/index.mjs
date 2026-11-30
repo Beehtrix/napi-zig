@@ -1,4 +1,4 @@
-// Programmatic API of @napi-zig/cli: the functions behind each command.
+// Programmatic API of @hunghg255/napi-zig-cli: the functions behind each command.
 export { build, optimizeMode } from './build.mjs'
 export { artifacts, platformPackageName } from './artifacts.mjs'
 export { publish, publishPlan } from './publish.mjs'
