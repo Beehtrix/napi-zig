@@ -16,6 +16,18 @@ pub fn bindingMode() []const u8 {
     return if (napi.config.dynamic_host) "dynamic" else "import";
 }
 
+/// Where the addon found Node-API: "executable", "node_dll", "libnode_dll"
+/// or "module_scan" on Windows, "global_scope" elsewhere.
+pub fn hostSource() []const u8 {
+    return @tagName(sys.hostSource());
+}
+
+/// True when the addon was built to skip the well-known locations and
+/// scan the loaded modules (`.host_lookup = .scan`, a testing aid).
+pub fn scansModules() bool {
+    return napi.config.dynamic_host_scan;
+}
+
 pub const HostInfo = struct {
     /// The runtime's release name, e.g. "node" (Electron reports "node" too;
     /// check `process.versions.electron` on the JS side).

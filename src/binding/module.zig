@@ -56,6 +56,40 @@ fn validateClass(comptime Root: type, comptime T: type) void {
     }
 }
 
+/// Dynamic host binding: makes sure the functions registration itself
+/// depends on were found, and says which one was not. (Functions used only
+/// by individual features fail when called, with their own error.)
+fn hostIsUsable(raw_env: c.napi_env) bool {
+    const required = [_][:0]const u8{
+        "napi_throw_error",           "napi_is_exception_pending", "napi_create_function",
+        "napi_set_named_property",    "napi_get_cb_info",          "napi_define_class",
+        "napi_create_string_utf8",    "napi_get_undefined",        "napi_typeof",
+        "napi_get_instance_data",     "napi_set_instance_data",    "napi_create_reference",
+        "napi_wrap",                  "napi_unwrap",               "napi_type_tag_object",
+        "napi_check_object_type_tag",
+    };
+    const missing = c.firstMissing(&required) orelse return true;
+    var buf: [256]u8 = undefined;
+    if (c.hostSource() == .none) {
+        // Nothing to throw with: the process has no Node-API at all.
+        std.debug.print("napi-zig: this process does not export the Node-API functions (looked in the executable, " ++
+            "node.dll, libnode.dll and every loaded module); the addon cannot be loaded here.\n", .{});
+        return false;
+    }
+    const message = std.fmt.bufPrintSentinel(
+        &buf,
+        "napi-zig: the host does not provide the Node-API function '{s}' (found Node-API in: {s})",
+        .{ missing, @tagName(c.hostSource()) },
+        0,
+    ) catch "napi-zig: the host lacks a required Node-API function";
+    if (c.isAvailable("napi_throw_error")) {
+        _ = c.napi_throw_error(raw_env, "ERR_NAPI_ZIG_HOST", message.ptr);
+    } else {
+        std.debug.print("{s}\n", .{message});
+    }
+    return false;
+}
+
 /// `malloc`/`free` over napi-zig's allocator, with the size kept in front of
 /// each block.
 const WasmHeap = struct {
@@ -84,6 +118,7 @@ pub fn module(comptime Root: type) void {
     const Registration = struct {
         fn register(raw_env: c.napi_env, exports: c.napi_value) callconv(.c) c.napi_value {
             c.bindHost();
+            if (config.dynamic_host and !hostIsUsable(raw_env)) return null;
             const env: Env = .{ .raw = raw_env };
             populate(env, exports) catch |err| {
                 env.throwZigError(err);

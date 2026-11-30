@@ -13,8 +13,9 @@
 //!   - false (default): a normal import, bound by the loader when the addon
 //!     is loaded (ELF/Mach-O lazy lookup, `node.exe` import library on Windows);
 //!   - true: a pointer looked up in the running host process by
-//!     `bindHost()`. This works whatever the host executable is called
-//!     (Electron and other embedders), with no import library at all.
+//!     `bindHost()` (see `host.zig`). This works whatever the host
+//!     executable is called (Electron and other embedders), with no import
+//!     library at all.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -286,9 +287,21 @@ pub const sig = struct {
 
 const symbol_names = @typeInfo(sig).@"struct".decl_names;
 
+// ---------------------------------------------------------------------------
+// Reaching the host
+// ---------------------------------------------------------------------------
+
+pub const host_lookup = @import("host.zig");
+
 /// Runtime-resolved entry points, used only with dynamic host binding.
+/// After `bindHost` every slot is callable: functions the host does not
+/// have point to a stub that fails with `generic_failure`.
 var table: [symbol_names.len]?*const anyopaque = @splat(null);
+var available: [symbol_names.len]bool = @splat(false);
+var provider: host_lookup.Provider = .{ .source = .none };
 var bound = std.atomic.Value(bool).init(false);
+/// 1 + index of the last missing function that was called, 0 for none.
+var missing_called = std.atomic.Value(usize).init(0);
 
 fn symbolIndex(comptime name: []const u8) usize {
     for (symbol_names, 0..) |candidate, i| {
@@ -310,53 +323,80 @@ inline fn host(comptime name: [:0]const u8) *const @field(sig, name) {
     });
 }
 
+/// Stands in for a function the host does not export. Every Node-API
+/// function uses the C calling convention and (bar one) returns a status,
+/// so a stub that ignores its arguments can replace any of them: the call
+/// fails cleanly instead of jumping to a null pointer.
+fn MissingStub(comptime index: usize) type {
+    return struct {
+        fn call() callconv(.c) napi_status {
+            missing_called.store(index + 1, .release);
+            return .generic_failure;
+        }
+
+        fn abort() callconv(.c) noreturn {
+            std.process.abort();
+        }
+    };
+}
+
 /// Resolves the Node-API entry points from the running process. Called by
 /// the module registration before anything else; a no-op unless the addon
-/// was built with dynamic host binding. Safe to call repeatedly.
+/// was built with dynamic host binding. Safe to call repeatedly and from
+/// several threads (they all compute the same table).
 pub fn bindHost() void {
     if (!config.dynamic_host) return;
     if (bound.load(.acquire)) return;
+    const found = host_lookup.locate(config.dynamic_host_scan);
+    @setEvalBranchQuota(100_000);
     inline for (symbol_names, 0..) |name, i| {
-        // Concurrent callers store identical values.
-        @atomicStore(?*const anyopaque, &table[i], lookup(name), .release);
+        const returns = @typeInfo(@field(sig, name)).@"fn".return_type.?;
+        const stub: *const anyopaque = if (returns == noreturn) &MissingStub(i).abort else &MissingStub(i).call;
+        const address = found.symbol(name);
+        @atomicStore(bool, &available[i], address != null, .release);
+        @atomicStore(?*const anyopaque, &table[i], address orelse stub, .release);
     }
+    provider = found;
     bound.store(true, .release);
 }
 
-/// With dynamic host binding: whether the host provides `name`. (Older
-/// Node.js versions lack newer functions; calling a missing one is a bug.)
-pub fn isAvailable(comptime name: [:0]const u8) bool {
-    if (!config.dynamic_host) return true;
-    return table[comptime symbolIndex(name)] != null;
+/// Where the Node-API functions come from. `.none` after `bindHost` means
+/// the process does not provide Node-API at all.
+pub fn hostSource() host_lookup.Source {
+    if (!config.dynamic_host) return if (builtin.os.tag == .windows) .executable else .global_scope;
+    return provider.source;
 }
 
-fn lookup(name: [*:0]const u8) ?*const anyopaque {
-    if (builtin.os.tag == .windows) {
-        const win = struct {
-            extern "kernel32" fn GetModuleHandleW(name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
-            extern "kernel32" fn GetProcAddress(module: ?*anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
-        };
-        // The executable itself (node.exe, electron.exe, ...), then the
-        // shared-library builds of Node.js.
-        const modules = [_]?[*:0]const u16{
-            null,
-            std.unicode.utf8ToUtf16LeStringLiteral("node.dll"),
-            std.unicode.utf8ToUtf16LeStringLiteral("libnode.dll"),
-        };
-        for (modules) |module_name| {
-            const module = win.GetModuleHandleW(module_name) orelse continue;
-            if (win.GetProcAddress(module, name)) |address| return address;
-        }
-        return null;
+/// Whether the host provides `name`. Always true for import binding, where
+/// a missing function prevents the addon from loading in the first place.
+pub fn isAvailable(comptime name: [:0]const u8) bool {
+    if (!config.dynamic_host) return true;
+    return available[comptime symbolIndex(name)];
+}
+
+/// The first function in `names` the host lacks, if any.
+pub fn firstMissing(comptime names: []const [:0]const u8) ?[:0]const u8 {
+    inline for (names) |name| {
+        if (!isAvailable(name)) return name;
     }
-    // RTLD_DEFAULT: search the global scope, where the host's symbols live.
-    // It is NULL on glibc/musl but ((void *)-2) on Darwin, where a NULL
-    // handle finds nothing.
-    const rtld_default: ?*anyopaque = if (builtin.os.tag.isDarwin())
-        @ptrFromInt(@as(usize, @bitCast(@as(isize, -2))))
-    else
-        null;
-    return std.c.dlsym(rtld_default, name);
+    return null;
+}
+
+/// If a missing function has been called since the last check, its name.
+/// Lets the caller turn the stub's `generic_failure` into a precise error.
+pub fn takeMissingCall() ?[:0]const u8 {
+    if (!config.dynamic_host) return null;
+    const value = missing_called.swap(0, .acq_rel);
+    return if (value == 0) null else symbol_names[value - 1];
+}
+
+test "missing-function stubs fail cleanly" {
+    const Stub = MissingStub(symbolIndex("napi_create_object"));
+    // Called through the real signature, as `host()` would.
+    const as_real: *const sig.napi_create_object = @ptrCast(&Stub.call);
+    var result: napi_value = null;
+    try std.testing.expectEqual(napi_status.generic_failure, as_real(null, &result));
+    try std.testing.expectEqual(comptime symbolIndex("napi_create_object") + 1, missing_called.swap(0, .acq_rel));
 }
 
 // BEGIN GENERATED WRAPPERS (tools/gen_c_wrappers.py)

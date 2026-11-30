@@ -38,17 +38,23 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         }
     }
 
-    // The Electron example only makes sense with dynamic binding.
-    const electron = addAddonFrom(b, b, .{
-        .name = "electron",
-        .root_source_file = b.path("examples/electron/src/lib.zig"),
-        .target = target,
-        .optimize = optimize,
-        .napi = undefined,
-        .host_binding = .dynamic,
-    });
-    electron.installTo(b, dynamic_step, .{ .custom = "examples-dynamic/electron" });
-    node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+    // The Electron example only makes sense with dynamic binding. It is
+    // built twice: normally, and finding Node-API through the module scan
+    // (the fallback for embedders, which an ordinary node never needs).
+    inline for (.{ addon_api.HostLookup.auto, addon_api.HostLookup.scan }) |lookup| {
+        const electron = addAddonFrom(b, b, .{
+            .name = "electron",
+            .root_source_file = b.path("examples/electron/src/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+            .napi = undefined,
+            .host_binding = .dynamic,
+            .host_lookup = lookup,
+        });
+        const dir = if (lookup == .auto) "examples-dynamic/electron" else "examples-dynamic/electron-scan";
+        electron.installTo(b, dynamic_step, .{ .custom = dir });
+        node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+    }
 
     const wasm_test_step = addWasm(b);
     addBench(b, target);
@@ -79,6 +85,9 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     napi_module.addAnonymousImport("node_def", .{ .root_source_file = b.path("vendor/node-api-headers/def/node.def") });
     const unit_tests = b.addTest(.{ .root_module = napi_module });
     unit_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    // `napi-sys` is a module of its own, with its own tests.
+    const sys_tests = b.addTest(.{ .root_module = napi_module.import_table.get("napi-sys").? });
+    unit_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
     // (The build system matches the expected text against the end of an error line.)
     const hint = " Use a supported type or napi.Value, or make the declaration non-pub.";

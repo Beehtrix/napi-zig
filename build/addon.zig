@@ -26,6 +26,8 @@ pub const AddonOptions = struct {
     napi_version: i32 = default_napi_version,
     /// How the addon finds the Node-API functions of the process that loads it.
     host_binding: HostBinding = .import,
+    /// Dynamic host binding only. `.scan` is a testing aid.
+    host_lookup: HostLookup = .auto,
     /// Defaults to true everywhere except Windows. Threads created by an
     /// addon must be libc threads to coexist with Node.js.
     link_libc: ?bool = null,
@@ -46,6 +48,15 @@ pub const HostBinding = enum {
     /// embedded Node.js) and needs no import library - the equivalent of
     /// node-gyp's Windows delay-load hook, on every platform.
     dynamic,
+};
+
+pub const HostLookup = enum {
+    /// Windows: the executable, then `node.dll` / `libnode.dll`, then every
+    /// loaded module. Elsewhere: the process's global symbol scope.
+    auto,
+    /// Skip the well-known locations and scan the loaded modules right
+    /// away. Only useful to test that fallback on an ordinary Node.js.
+    scan,
 };
 
 pub const Addon = struct {
@@ -93,6 +104,7 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         .typegen = false,
         .napi_version = options.napi_version,
         .dynamic_host = dynamic_host,
+        .dynamic_host_scan = options.host_lookup == .scan,
     });
     const is_wasm = options.target.result.cpu.arch.isWasm();
     // WebAssembly with the `atomics` feature is the threaded flavour: it
@@ -215,7 +227,12 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
     return addon;
 }
 
-pub const NapiModuleOptions = struct { typegen: bool, napi_version: i32, dynamic_host: bool = false };
+pub const NapiModuleOptions = struct {
+    typegen: bool,
+    napi_version: i32,
+    dynamic_host: bool = false,
+    dynamic_host_scan: bool = false,
+};
 
 /// Creates one instance of the `napi` module (and the `napi-sys` module
 /// under it) configured by `options`. Each addon gets its own instance
@@ -225,6 +242,7 @@ pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiMo
     build_options.addOption(bool, "typegen", options.typegen);
     build_options.addOption(i32, "napi_version", options.napi_version);
     build_options.addOption(bool, "dynamic_host", options.dynamic_host);
+    build_options.addOption(bool, "dynamic_host_scan", options.dynamic_host_scan);
 
     const options_module = build_options.createModule();
 

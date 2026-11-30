@@ -31,12 +31,16 @@ jobs:
       # Optional test dependencies: TypeScript (to type-check the generated
       # declarations) and the emnapi runtime (for the WebAssembly example).
       - run: npm install
+      # `test` = test-unit + test-node + test-node-dynamic + test-wasm.
+      # test-node-dynamic runs every example with dynamic host binding and
+      # the Electron example (renamed host executable, module scan), so on
+      # windows-latest this is what verifies binding without node.exe imports.
       - name: Zig unit tests, compile-error fixtures, Node.js end-to-end tests
         run: zig build test --summary all
       - name: Release modes
         run: |
-          zig build test-node -Doptimize=safe
-          zig build test-node -Doptimize=fast
+          zig build test-node test-node-dynamic -Doptimize=safe
+          zig build test-node test-node-dynamic -Doptimize=fast
       - name: CLI tests
         run: npm test
         working-directory: cli

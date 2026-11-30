@@ -20,6 +20,10 @@ pub const Env = struct {
     pub fn check(env: Env, status: c.napi_status) error{PendingException}!void {
         if (status == .ok) return;
         if (!env.isExceptionPending()) {
+            // Dynamic host binding: was this a function the host lacks?
+            if (c.takeMissingCall()) |name| {
+                return env.throw(.@"error", "the Node-API function '{s}' is not available in this host", .{name});
+            }
             var msg: [*:0]const u8 = "Node-API call failed";
             // emnapi implements this one in C, which a pure Zig build does
             // not link; fall back to the generic message there.

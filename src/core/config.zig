@@ -9,8 +9,12 @@ const build_options = @import("napi_build_options");
 pub const typegen: bool = build_options.typegen;
 
 /// True when Node-API functions are looked up in the host process at load
-/// time instead of being imported by name (see `c.zig`).
+/// time instead of being imported by name (see `sys/sys.zig`).
 pub const dynamic_host: bool = build_options.dynamic_host;
+
+/// Testing aid for dynamic host binding: skip the well-known modules and
+/// find Node-API by scanning the loaded modules (Windows).
+pub const dynamic_host_scan: bool = build_options.dynamic_host_scan;
 
 /// The Node-API version reported to Node.js.
 pub const napi_version: i32 = build_options.napi_version;
