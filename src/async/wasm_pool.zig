@@ -31,6 +31,8 @@ var head: ?*Node = null;
 var tail: ?*Node = null;
 var workers: usize = 0;
 var idle: usize = 0;
+/// Jobs in the queue that no worker has taken yet.
+var queued: usize = 0;
 /// Bumped on every submit; idle workers sleep on it.
 var wakeups = std.atomic.Value(u32).init(0);
 
@@ -50,8 +52,12 @@ pub fn submit(node: *Node) SubmitError!void {
     lock();
     if (tail) |t| t.next = node else head = node;
     tail = node;
-    // Start another worker when nobody is free to take this job.
-    const start_worker = idle == 0 and workers < size;
+    queued += 1;
+    // Start another worker when the idle ones cannot take every queued job.
+    // An idle worker that was woken but has not run yet still counts as
+    // idle, so comparing against `idle == 0` alone would leave the pool one
+    // worker short whenever jobs are submitted faster than workers wake.
+    const start_worker = queued > idle and workers < size;
     if (start_worker) workers += 1;
     unlock();
 
@@ -91,6 +97,7 @@ fn remove(node: *Node) bool {
         if (previous) |p| p.next = candidate.next else head = candidate.next;
         if (tail == candidate) tail = previous;
         candidate.next = null;
+        queued -= 1;
         return true;
     }
     return false;
@@ -106,6 +113,7 @@ fn workerMain() void {
         if (job) |node| {
             head = node.next;
             if (head == null) tail = null;
+            queued -= 1;
         } else {
             idle += 1;
         }
