@@ -203,6 +203,40 @@ pub fn build(b: *std.Build) void {
     const unit_step = b.step("test-unit", "Run the Zig unit tests");
     unit_step.dependOn(&run_unit_tests.step);
 
+    // The vendored module definition file, to check `src/c.zig` against.
+    napi_module.addAnonymousImport("node_def", .{ .root_source_file = b.path("vendor/node-api-headers/def/node.def") });
+
+    // Diagnostics: these addons must fail to compile, naming the export.
+    // (The build system matches the expected text against the end of an error line.)
+    const hint = " Use a supported type or napi.Value, or make the declaration non-pub.";
+    const compile_error_cases = [_]struct { file: []const u8, expected: []const u8 }{
+        .{
+            .file = "bad_param.zig",
+            .expected = "napi: function 'resize': parameter 2 ('[*]const u8'): '[*]const u8' cannot be converted from a JS value." ++ hint,
+        },
+        .{
+            .file = "bad_return.zig",
+            .expected = "napi: method 'Image.pixels': return type '[*]u8': '[*]u8' cannot be converted to a JS value." ++ hint,
+        },
+        .{
+            .file = "unexported_class.zig",
+            .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
+                "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,
+        },
+    };
+    for (compile_error_cases) |case| {
+        const bad = addAddonFrom(b, b, .{
+            .name = std.fs.path.stem(case.file),
+            .root_source_file = b.path(b.fmt("test/compile_errors/{s}", .{case.file})),
+            .target = target,
+            .optimize = optimize,
+            .napi = undefined,
+            .dts = null,
+        });
+        bad.lib.expect_errors = .{ .contains = case.expected };
+        unit_step.dependOn(&bad.lib.step);
+    }
+
     // The example addon, built in-tree.
     const example = addAddonFrom(b, b, .{
         .name = "basic",

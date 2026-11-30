@@ -48,6 +48,29 @@ pub fn Payload(comptime F: type) type {
     };
 }
 
+/// Compile-time check of an exported signature. `label` names the export
+/// in the error, e.g. "function 'resize'" or "method 'Image.resize'".
+pub fn validate(comptime label: []const u8, comptime F: type, comptime Self: ?type, comptime Root: ?type) void {
+    const hint = " Use a supported type or napi.Value, or make the declaration non-pub.";
+    const info = @typeInfo(F).@"fn";
+    if (info.is_generic) @compileError("napi: " ++ label ++ " is generic and cannot be exported");
+    for (info.param_types, 0..) |maybe, i| {
+        const P = maybe.?;
+        if (paramKind(P, i, Self) != .js) continue;
+        if (convert.problem(P, .input, Root)) |p| {
+            @compileError(std.fmt.comptimePrint("napi: {s}: parameter {d} ('{s}'): '{s}' {s}." ++ hint, .{
+                label, i + 1, @typeName(P), @typeName(p.culprit), p.reason,
+            }));
+        }
+    }
+    const R = Payload(F);
+    if (convert.problem(R, .output, Root)) |p| {
+        @compileError(std.fmt.comptimePrint("napi: {s}: return type '{s}': '{s}' {s}." ++ hint, .{
+            label, @typeName(R), @typeName(p.culprit), p.reason,
+        }));
+    }
+}
+
 /// Decodes the JS arguments of the current call and invokes `func`.
 ///
 /// `Self` is the class the function is a method of (its first parameter may

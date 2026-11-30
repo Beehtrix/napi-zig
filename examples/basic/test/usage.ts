@@ -71,3 +71,14 @@ export {
   version, total, big, greeting, words, maybeIndex, fallback, withNull, area, color, shape, shapeArea, min, max,
   dot, buffer, floats, ints, mapped, upper, anything, name, greater, stepped, live, length, fib, shout, stats, wrong,
 }
+
+// 0.2 additions
+export const owned: Buffer = addon.zeroCopyBuffer(8, 0)
+export const later: Date = addon.addDays(new Date(), 1)
+export const recordTotal: number = addon.sumRecord({ a: 1 })
+export const lengths: Record<string, number> = addon.wordLengths(['a'])
+export const inverted: Map<number, string> = addon.invertMap(new Map([['a', 1]]))
+export const doubled: Promise<number> = addon.doubleLater(Promise.resolve(1))
+export const settled: Promise<number> = addon.resolvedWith(1)
+// @ts-expect-error Map key type is checked
+addon.invertMap(new Map([[1, 1]]))

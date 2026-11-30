@@ -210,6 +210,9 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         const d = T.napi_ts;
         const D = @TypeOf(d);
         if (@hasField(D, "literal")) return d.literal;
+        if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
+        if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
+        if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsType(Root, d.promise) ++ ">";
         if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"));
         @compileError("napi: unknown napi_ts descriptor on '" ++ @typeName(T) ++ "'");

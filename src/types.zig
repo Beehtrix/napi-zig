@@ -35,6 +35,180 @@ pub const Buffer = struct {
     }
 };
 
+/// A `Buffer` result that hands its memory to JS without copying.
+///
+/// `data` must have been allocated with `allocator` and must stay untouched
+/// by Zig afterwards: it is freed with `allocator` when the JS `Buffer` is
+/// garbage collected, possibly long after the call. Do not use the per-call
+/// arena here; `napi.allocator` is the usual choice.
+///
+/// Runtimes that forbid external buffers (Electron's sandboxed pointers)
+/// transparently get a copy instead.
+pub const OwnedBuffer = struct {
+    data: []u8,
+    allocator: Allocator,
+
+    pub const napi_ts = .{ .literal = "Buffer" };
+
+    const Owner = struct {
+        data: []u8,
+        allocator: Allocator,
+
+        fn finalize(_: c.napi_env, _: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void {
+            const owner: *Owner = @ptrCast(@alignCast(hint.?));
+            const allocator = owner.allocator;
+            allocator.free(owner.data);
+            allocator.destroy(owner);
+        }
+    };
+
+    pub fn toNapi(self: OwnedBuffer, env: Env) Error!c.napi_value {
+        var result: c.napi_value = null;
+        if (self.data.len == 0) {
+            self.allocator.free(self.data);
+            try env.check(c.napi_create_buffer(env.raw, 0, null, &result));
+            return result;
+        }
+        const owner = self.allocator.create(Owner) catch {
+            self.allocator.free(self.data);
+            return error.OutOfMemory;
+        };
+        owner.* = .{ .data = self.data, .allocator = self.allocator };
+        const status = c.napi_create_external_buffer(env.raw, self.data.len, self.data.ptr, &Owner.finalize, owner, &result);
+        if (status == .ok) return result;
+        // Not handed over: fall back to copying where externals are not
+        // allowed, and release our side either way.
+        defer Owner.finalize(null, null, owner);
+        if (status != .no_external_buffers_allowed) try env.check(status);
+        try env.check(c.napi_create_buffer_copy(env.raw, self.data.len, self.data.ptr, null, &result));
+        return result;
+    }
+};
+
+/// A JS `Date`, as milliseconds since the Unix epoch.
+pub const Date = struct {
+    ms: f64,
+
+    pub const napi_ts = .{ .literal = "Date" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Date {
+        var is_date = false;
+        try env.check(c.napi_is_date(env.raw, raw, &is_date));
+        if (!is_date) return env.throw(.type_error, "expected a Date", .{});
+        var ms: f64 = 0;
+        try env.check(c.napi_get_date_value(env.raw, raw, &ms));
+        return .{ .ms = ms };
+    }
+
+    pub fn toNapi(self: Date, env: Env) Error!c.napi_value {
+        var result: c.napi_value = null;
+        try env.check(c.napi_create_date(env.raw, self.ms, &result));
+        return result;
+    }
+
+    /// Whole seconds since the epoch (rounded toward negative infinity).
+    pub fn seconds(self: Date) i64 {
+        return @intFromFloat(@floor(self.ms / 1000));
+    }
+
+    pub fn fromSeconds(s: i64) Date {
+        return .{ .ms = @as(f64, @floatFromInt(s)) * 1000 };
+    }
+};
+
+/// A plain JS object used as a string-keyed dictionary: `Record<string, T>`.
+/// Only own enumerable string keys are read.
+pub fn Record(comptime T: type) type {
+    return struct {
+        entries: []const Entry,
+
+        const Self = @This();
+        pub const Entry = struct { key: []const u8, value: T };
+        pub const napi_ts = .{ .record = T };
+
+        pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Self {
+            if (try env.typeOf(raw) != .object) return env.throw(.type_error, "expected an object", .{});
+            var keys: c.napi_value = null;
+            try env.check(c.napi_get_property_names(env.raw, raw, &keys));
+            var len: u32 = 0;
+            try env.check(c.napi_get_array_length(env.raw, keys, &len));
+            const entries = try arena.alloc(Entry, len);
+            for (entries, 0..) |*entry, i| {
+                var key: c.napi_value = null;
+                try env.check(c.napi_get_element(env.raw, keys, @intCast(i), &key));
+                // Index-like keys come back as numbers.
+                try env.check(c.napi_coerce_to_string(env.raw, key, &key));
+                var value: c.napi_value = null;
+                try env.check(c.napi_get_property(env.raw, raw, key, &value));
+                entry.* = .{
+                    .key = try convert.fromJs([]const u8, env, key, arena),
+                    .value = try convert.fromJs(T, env, value, arena),
+                };
+            }
+            return .{ .entries = entries };
+        }
+
+        pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
+            const result = try env.createObject();
+            for (self.entries) |entry| {
+                const key = try env.createString(entry.key);
+                const value = try convert.toJs(env, entry.value);
+                try env.check(c.napi_set_property(env.raw, result, key, value));
+            }
+            return result;
+        }
+
+        pub fn get(self: Self, key: []const u8) ?T {
+            for (self.entries) |entry| {
+                if (std.mem.eql(u8, entry.key, key)) return entry.value;
+            }
+            return null;
+        }
+    };
+}
+
+/// A JS `Map<K, V>`, as a slice of entries in insertion order.
+pub fn Map(comptime K: type, comptime V: type) type {
+    return struct {
+        entries: []const Entry,
+
+        const Self = @This();
+        pub const Entry = struct { key: K, value: V };
+        pub const napi_ts = .{ .map = .{ K, V } };
+
+        pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Self {
+            const global: Value = .{ .env = env, .raw = try env.getGlobal() };
+            const map_ctor = try global.get("Map");
+            var is_map = false;
+            if (try env.typeOf(raw) == .object) try env.check(c.napi_instanceof(env.raw, raw, map_ctor.raw, &is_map));
+            if (!is_map) return env.throw(.type_error, "expected a Map", .{});
+            // Array.from(map) -> [[key, value], ...]
+            const array_ctor = try global.get("Array");
+            const pairs = try (try array_ctor.get("from")).call(array_ctor, .{Value{ .env = env, .raw = raw }});
+            const entries = try arena.alloc(Entry, try pairs.len());
+            for (entries, 0..) |*entry, i| {
+                const pair = try pairs.at(@intCast(i));
+                entry.* = .{
+                    .key = try (try pair.at(0)).as(K, arena),
+                    .value = try (try pair.at(1)).as(V, arena),
+                };
+            }
+            return .{ .entries = entries };
+        }
+
+        pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
+            const global: Value = .{ .env = env, .raw = try env.getGlobal() };
+            const map_ctor = try global.get("Map");
+            var result: c.napi_value = null;
+            try env.check(c.napi_new_instance(env.raw, map_ctor.raw, 0, null, &result));
+            const map: Value = .{ .env = env, .raw = result };
+            const set = try map.get("set");
+            for (self.entries) |entry| _ = try set.call(map, .{ entry.key, entry.value });
+            return result;
+        }
+    };
+}
+
 /// A JS `ArrayBuffer`. Same borrowing rules as `Buffer`.
 pub const ArrayBuffer = struct {
     data: []u8,

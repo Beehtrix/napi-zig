@@ -201,6 +201,14 @@ pub extern fn napi_create_buffer_copy(env: napi_env, length: usize, data: ?*cons
 pub extern fn napi_is_buffer(env: napi_env, value: napi_value, result: *bool) napi_status;
 pub extern fn napi_get_buffer_info(env: napi_env, value: napi_value, data: ?*?*anyopaque, length: ?*usize) napi_status;
 
+pub extern fn napi_create_external_buffer(env: napi_env, length: usize, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) napi_status;
+pub extern fn napi_create_external_arraybuffer(env: napi_env, external_data: ?*anyopaque, byte_length: usize, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque, result: *napi_value) napi_status;
+
+// --- dates --------------------------------------------------------------------
+pub extern fn napi_create_date(env: napi_env, time: f64, result: *napi_value) napi_status;
+pub extern fn napi_is_date(env: napi_env, value: napi_value, is_date: *bool) napi_status;
+pub extern fn napi_get_date_value(env: napi_env, value: napi_value, result: *f64) napi_status;
+
 // --- functions ----------------------------------------------------------------
 pub extern fn napi_create_function(env: napi_env, utf8name: ?[*]const u8, length: usize, cb: napi_callback, data: ?*anyopaque, result: *napi_value) napi_status;
 pub extern fn napi_call_function(env: napi_env, recv: napi_value, func: napi_value, argc: usize, argv: ?[*]const napi_value, result: ?*napi_value) napi_status;
@@ -249,6 +257,10 @@ pub extern fn napi_acquire_threadsafe_function(func: napi_threadsafe_function) n
 pub extern fn napi_release_threadsafe_function(func: napi_threadsafe_function, mode: napi_threadsafe_function_release_mode) napi_status;
 pub extern fn napi_ref_threadsafe_function(env: napi_env, func: napi_threadsafe_function) napi_status;
 pub extern fn napi_unref_threadsafe_function(env: napi_env, func: napi_threadsafe_function) napi_status;
+
+// --- cleanup hooks ------------------------------------------------------------
+pub extern fn napi_add_env_cleanup_hook(env: napi_env, fun: ?*const fn (arg: ?*anyopaque) callconv(.c) void, arg: ?*anyopaque) napi_status;
+pub extern fn napi_remove_env_cleanup_hook(env: napi_env, fun: ?*const fn (arg: ?*anyopaque) callconv(.c) void, arg: ?*anyopaque) napi_status;
 
 // --- misc ---------------------------------------------------------------------
 pub extern fn napi_get_version(env: napi_env, result: *u32) napi_status;

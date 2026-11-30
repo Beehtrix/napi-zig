@@ -85,6 +85,80 @@ pub fn isSupported(comptime T: type) bool {
     };
 }
 
+pub const Direction = enum { input, output };
+
+/// Whether `T` can be converted in the given direction: `.input` is JS ->
+/// Zig (parameters), `.output` is Zig -> JS (results). This mirrors the
+/// dispatch in `fromJs`/`toJs` so signatures can be validated up front, with
+/// an error that names the exported function.
+pub fn canConvert(comptime T: type, comptime dir: Direction) bool {
+    return problem(T, dir, null) == null;
+}
+
+pub const Problem = struct {
+    /// The innermost type that cannot be converted.
+    culprit: type,
+    reason: []const u8,
+};
+
+/// Like `canConvert`, but says what is wrong. With `Root`, class types must
+/// also be pub declarations of the addon root (otherwise JS would have no
+/// constructor for them).
+pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) ?Problem {
+    const unsupported: Problem = .{
+        .culprit = T,
+        .reason = if (dir == .input) "cannot be converted from a JS value" else "cannot be converted to a JS value",
+    };
+    if (hasHook(T, "napi_async_result")) return if (dir == .output) null else unsupported;
+    if (hasHook(T, "fromNapi") or hasHook(T, "toNapi")) {
+        return if (hasHook(T, if (dir == .input) "fromNapi" else "toNapi")) null else unsupported;
+    }
+    switch (@typeInfo(T)) {
+        .void, .bool, .float, .@"enum" => return null,
+        .int => |i| return if (i.bits <= 128) null else unsupported,
+        .comptime_int, .comptime_float, .null => return if (dir == .output) null else unsupported,
+        .optional => |o| return problem(o.child, dir, Root),
+        .array => |a| return problem(a.child, dir, Root),
+        .pointer => |p| switch (p.size) {
+            .slice => return problem(p.child, dir, Root),
+            .one => switch (@typeInfo(p.child)) {
+                .array => |a| return if (dir == .output) problem(a.child, dir, Root) else unsupported,
+                .@"struct" => return if (class.isClass(p.child)) problem(p.child, dir, Root) else unsupported,
+                else => return unsupported,
+            },
+            else => return unsupported,
+        },
+        .@"union" => |u| {
+            if (u.tag_type == null) return unsupported;
+            for (u.field_types) |F| {
+                if (F == void) continue;
+                if (problem(F, dir, Root)) |p| return p;
+            }
+            return null;
+        },
+        .@"struct" => |s| switch (structKind(T)) {
+            .hooked => unreachable,
+            .class => {
+                const R = Root orelse return null;
+                for (@typeInfo(R).@"struct".decl_names) |name| {
+                    if (@TypeOf(@field(R, name)) == type and @field(R, name) == T) return null;
+                }
+                return .{
+                    .culprit = T,
+                    .reason = "is a struct with methods, so it would be a class, but it is not a pub declaration of the addon root file",
+                };
+            },
+            .tuple, .object => {
+                for (s.field_types) |F| {
+                    if (problem(F, dir, Root)) |p| return p;
+                }
+                return null;
+            },
+        },
+        else => return unsupported,
+    }
+}
+
 /// True when a value of type `T` holds no pointers, so it can be stored
 /// beyond the call that converted it.
 pub fn isPlainData(comptime T: type) bool {

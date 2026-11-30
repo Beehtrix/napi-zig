@@ -175,6 +175,43 @@ pub fn arrayBufferLength(buffer: napi.ArrayBuffer) usize {
     return buffer.data.len;
 }
 
+/// Hands the allocation to JS without copying; it is freed when the Buffer
+/// is garbage collected.
+pub fn zeroCopyBuffer(len: u32, fill: u8) !napi.OwnedBuffer {
+    const data = try napi.allocator.alloc(u8, len);
+    @memset(data, fill);
+    return .{ .data = data, .allocator = napi.allocator };
+}
+
+// --- dates, records, maps ------------------------------------------------------
+
+pub fn addDays(date: napi.Date, days: f64) napi.Date {
+    return .{ .ms = date.ms + days * 24 * 60 * 60 * 1000 };
+}
+
+pub fn unixSeconds(date: napi.Date) i64 {
+    return date.seconds();
+}
+
+pub fn sumRecord(scores: napi.Record(f64)) f64 {
+    var total: f64 = 0;
+    for (scores.entries) |entry| total += entry.value;
+    return total;
+}
+
+pub fn wordLengths(alloc: std.mem.Allocator, words: []const []const u8) !napi.Record(u32) {
+    const entries = try alloc.alloc(napi.Record(u32).Entry, words.len);
+    for (entries, words) |*entry, word| entry.* = .{ .key = word, .value = @intCast(word.len) };
+    return .{ .entries = entries };
+}
+
+pub fn invertMap(alloc: std.mem.Allocator, map: napi.Map([]const u8, i32)) !napi.Map(i32, []const u8) {
+    const Inverted = napi.Map(i32, []const u8);
+    const entries = try alloc.alloc(Inverted.Entry, map.entries.len);
+    for (entries, map.entries) |*out, in| out.* = .{ .key = in.value, .value = in.key };
+    return .{ .entries = entries };
+}
+
 // --- errors ------------------------------------------------------------------
 
 pub fn divide(a: f64, b: f64) !f64 {
@@ -333,6 +370,39 @@ fn statsWork(values: []const f64) Point {
 pub fn statsAsync(values: []const f64) !napi.Async(Point) {
     if (values.len == 0) return error.EmptyInput;
     return .spawn(statsWork, .{values});
+}
+
+// --- promises ------------------------------------------------------------------
+
+/// A promise settled by hand.
+pub fn resolvedWith(env: napi.Env, value: i32) !napi.Promise(i32) {
+    const deferred = try napi.Deferred(i32).init(env);
+    try deferred.resolve(env, value);
+    return deferred.promise();
+}
+
+const Doubler = struct {
+    deferred: napi.Deferred(i32),
+
+    fn onResolved(self: *Doubler, env: napi.Env, value: i32) !void {
+        defer napi.allocator.destroy(self);
+        try self.deferred.resolve(env, value * 2);
+    }
+
+    fn onRejected(self: *Doubler, env: napi.Env, reason: napi.Value) !void {
+        defer napi.allocator.destroy(self);
+        try self.deferred.rejectValue(env, reason);
+    }
+};
+
+/// Awaits a JS promise (or thenable, or plain value) from Zig and returns a
+/// new promise for twice its value.
+pub fn doubleLater(env: napi.Env, input: napi.Promise(i32)) !napi.Promise(i32) {
+    const state = try napi.allocator.create(Doubler);
+    errdefer napi.allocator.destroy(state);
+    state.* = .{ .deferred = try .init(env) };
+    try input.then(state, Doubler.onResolved, Doubler.onRejected);
+    return state.deferred.promise();
 }
 
 // --- thread-safe functions -----------------------------------------------------

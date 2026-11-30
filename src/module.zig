@@ -45,6 +45,17 @@ pub fn declKind(comptime Root: type, comptime name: []const u8) DeclKind {
     }
 }
 
+/// Checks every exported member of a class, so that an unsupported type is
+/// reported with the name of the method that uses it.
+fn validateClass(comptime Root: type, comptime T: type) void {
+    const type_name = convert.shortName(T);
+    if (@hasDecl(T, "init")) function.validate("constructor '" ++ type_name ++ ".init'", @TypeOf(T.init), null, Root);
+    for (@typeInfo(T).@"struct".decl_names) |name| {
+        if (class.memberKind(T, name) == .skip) continue;
+        function.validate("method '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(@field(T, name)), T, Root);
+    }
+}
+
 /// Registers every pub decl of `Root` as a Node.js addon. Call it once from
 /// the addon's root file:
 ///
@@ -72,12 +83,16 @@ pub fn module(comptime Root: type) void {
                 const value: c.napi_value = switch (comptime declKind(Root, name)) {
                     .skip, .type_only => continue,
                     .function => blk: {
+                        comptime function.validate("function '" ++ name ++ "'", @TypeOf(@field(Root, name)), null, Root);
                         const js_name = comptime naming.jsName(name);
                         var result: c.napi_value = null;
                         try env.check(c.napi_create_function(env.raw, js_name.ptr, js_name.len, function.callback(@field(Root, name), null), null, &result));
                         break :blk result;
                     },
-                    .class => try class.Class(@field(Root, name)).define(env),
+                    .class => blk: {
+                        comptime validateClass(Root, @field(Root, name));
+                        break :blk try class.Class(@field(Root, name)).define(env);
+                    },
                     .constant => try convert.toJs(env, @field(Root, name)),
                 };
                 const export_name = comptime if (declKind(Root, name) == .function) naming.jsName(name) else name ++ "";
