@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>napi-zig renderer probe</title>
+<script>
+  // Runs in a renderer with Node integration: `require` loads the addon here.
+  const { ipcRenderer } = require('electron')
+  try {
+    const addon = require(new URLSearchParams(location.search).get('addon'))
+    ipcRenderer.send('probe-result', {
+      bindingMode: addon.bindingMode(),
+      hostSource: addon.hostSource(),
+      sum: addon.add(40, 2),
+      node: addon.hostInfo().major,
+      napiVersion: addon.hostInfo().napiVersion,
+    })
+  } catch (err) {
+    ipcRenderer.send('probe-error', String((err && err.stack) || err))
+  }
+</script>

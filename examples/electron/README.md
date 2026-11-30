@@ -27,3 +27,19 @@ npm install electron && npx electron .
 
 `test/` also loads the addon from a copy of the Node.js binary under another
 name, which is the situation Electron creates.
+
+## Tested in a real Electron
+
+`app/` is a small Electron program that loads the addon in the **main
+process**, in a **renderer** (with Node integration) and in a **utility
+process**, and reports what each one saw. CI runs it on Linux, macOS and
+Windows:
+
+```sh
+npm install --no-save electron        # at the repository root
+zig build test-electron               # Linux without a display: xvfb-run -a zig build test-electron
+```
+
+A renderer can only `require` a native addon with `nodeIntegration: true`
+and `contextIsolation: false, sandbox: false`; the usual, safer setup is to
+load the addon in the main or a utility process and talk to it over IPC.

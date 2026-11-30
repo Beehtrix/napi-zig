@@ -45,6 +45,32 @@ jobs:
         run: npm test
         working-directory: cli
 
+  # The Electron example inside a real Electron: main process, a renderer
+  # with Node integration and a utility process each load the dynamically
+  # bound addon. Electron is installed here only (it is a large download).
+  electron:
+    name: electron (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-save electron
+      - name: Load the addon in Electron (Linux, virtual display)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a zig build test-electron --summary all
+      - name: Load the addon in Electron
+        if: runner.os != 'Linux'
+        run: zig build test-electron --summary all
+
   lint:
     runs-on: ubuntu-latest
     steps:

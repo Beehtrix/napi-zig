@@ -54,6 +54,17 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         const dir = if (lookup == .auto) "examples-dynamic/electron" else "examples-dynamic/electron-scan";
         electron.installTo(b, dynamic_step, .{ .custom = dir });
         node_dynamic_step.dependOn(&nodeTests(b, "examples/electron/test", electron).step);
+        if (lookup == .auto) {
+            // Inside a real Electron (main, renderer and utility process).
+            // Not part of `test`: it needs the `electron` package and, on
+            // Linux, a display.
+            const run = b.addSystemCommand(&.{"node"});
+            run.addFileArg(b.path("tests/electron.mjs"));
+            run.addFileArg(electron.node_file);
+            run.has_side_effects = true;
+            const electron_step = b.step("test-electron", "Load the Electron example in a real Electron (npm install --no-save electron)");
+            electron_step.dependOn(&run.step);
+        }
     }
 
     const wasm_test_step = addWasm(b);
