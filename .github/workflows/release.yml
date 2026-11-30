@@ -1,0 +1,50 @@
+# Publishes @napi-zig/cli to npm when a v* tag is pushed. The Zig package
+# itself needs no publishing step: consumers fetch the tagged source with
+#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.0.0
+#
+# Requires an npm automation token in the NPM_TOKEN repository secret.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: zig build test
+      - run: npm test
+        working-directory: cli
+      - name: Tag matches the package versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          test "$(node -p "require('./cli/package.json').version")" = "$tag"
+          grep -q "\.version = \"$tag\"" build.zig.zon
+
+  publish-cli:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm publish --access public --provenance
+        working-directory: cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

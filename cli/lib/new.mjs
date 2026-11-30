@@ -6,7 +6,18 @@ import { fileURLToPath } from 'node:url'
 
 const templateDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'template')
 
-const DEFAULT_TARGETS = ['linux-x64-gnu', 'linux-arm64-gnu', 'linux-x64-musl', 'darwin-x64', 'darwin-arm64', 'win32-x64']
+export const NAPI_ZIG_URL = 'git+https://github.com/hunghg255/napi-zig'
+
+const DEFAULT_TARGETS = [
+  'linux-x64-gnu',
+  'linux-arm64-gnu',
+  'linux-x64-musl',
+  'linux-arm64-musl',
+  'darwin-x64',
+  'darwin-arm64',
+  'win32-x64',
+  'win32-arm64',
+]
 
 /** A valid Zig identifier derived from the package name. */
 export function zigName(name) {
@@ -40,7 +51,8 @@ export function newProject(options) {
   const dir = resolve(options.cwd ?? '.', addonName)
   if (existsSync(dir) && readdirSync(dir).length > 0) throw new Error(`${dir} already exists and is not empty`)
 
-  let dependency = '        // Add napi-zig with:  zig fetch --save=napi <url of a napi-zig release tarball or git repo>'
+  const napiUrl = options.napiUrl ?? NAPI_ZIG_URL
+  let dependency = `        // Added by: zig fetch --save=napi ${napiUrl}`
   if (options.napiPath) {
     const rel = relative(dir, resolve(options.cwd ?? '.', options.napiPath)).split('\\').join('/')
     dependency = `        .napi = .{ .path = "${rel}" },`
@@ -66,12 +78,10 @@ export function newProject(options) {
   }
 
   console.log(`napi-zig: created ${dir}`)
-  if (options.napiUrl) {
-    console.log(`\nNext steps:\n  cd ${addonName}\n  zig fetch --save=napi ${options.napiUrl}\n  npm run build && npm test`)
-  } else if (!options.napiPath) {
-    console.log(`\nNext steps:\n  cd ${addonName}\n  zig fetch --save=napi <napi-zig url>\n  npm run build && npm test`)
-  } else {
-    console.log(`\nNext steps:\n  cd ${addonName}\n  npm run build && npm test`)
-  }
+  const steps = [`cd ${addonName}`]
+  // The dependency hash is only known to zig, so it writes that entry.
+  if (!options.napiPath) steps.push(`zig fetch --save=napi ${napiUrl}`)
+  steps.push('npm install', 'npm run build', 'npm test')
+  console.log(`\nNext steps:\n  ${steps.join('\n  ')}`)
   return dir
 }

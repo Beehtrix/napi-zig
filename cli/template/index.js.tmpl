@@ -8,27 +8,32 @@ const { join } = require('node:path')
 const ADDON = '{{ADDON_NAME}}'
 const PACKAGE = '{{PACKAGE_NAME}}'
 
-function targetId() {
+function targetIds() {
   const { platform, arch } = process
-  if (platform !== 'linux') return `${platform}-${arch}`
+  if (platform === 'darwin') return [`darwin-${arch}`, 'darwin-universal']
+  if (platform !== 'linux') return [`${platform}-${arch}`]
   const report = process.report && process.report.getReport()
   const glibc = report && report.header && report.header.glibcVersionRuntime
-  return `linux-${arch}-${glibc ? 'gnu' : 'musl'}`
+  return [`linux-${arch}-${glibc ? 'gnu' : 'musl'}`]
 }
 
 function load() {
-  const id = targetId()
-  const local = join(__dirname, `${ADDON}.${id}.node`)
-  if (existsSync(local)) return require(local)
-  try {
-    return require(`${PACKAGE}-${id}`)
-  } catch (err) {
-    throw new Error(
-      `${PACKAGE}: no native binary found for ${id}. ` +
-        `Run "napi-zig build", or check that the optional dependency ${PACKAGE}-${id} is installed.`,
-      { cause: err },
-    )
+  const ids = targetIds()
+  const errors = []
+  for (const id of ids) {
+    const local = join(__dirname, `${ADDON}.${id}.node`)
+    if (existsSync(local)) return require(local)
+    try {
+      return require(`${PACKAGE}-${id}`)
+    } catch (err) {
+      errors.push(err)
+    }
   }
+  throw new Error(
+    `${PACKAGE}: no native binary found for ${ids.join(' / ')}. ` +
+      `Run "napi-zig build", or check that the optional dependency ${PACKAGE}-${ids[0]} is installed.`,
+    { cause: errors[0] },
+  )
 }
 
 module.exports = load()

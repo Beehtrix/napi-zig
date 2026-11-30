@@ -4,9 +4,10 @@ Command line companion for [napi-zig](..): scaffold, build and package
 Node.js addons written in Zig. No dependencies; it drives `zig build`.
 
 ```
-napi-zig new <name> [--napi-path <dir>]   scaffold a project
+napi-zig new <name> [--napi-path <dir>]   scaffold a project (with a CI workflow)
 napi-zig build [--target <id>]... [--all] build <name>.<target>.node + index.d.ts
 napi-zig artifacts                        create npm/<target>/ packages
+napi-zig publish [--dry-run]              npm publish the platform packages, then the main one
 napi-zig targets                          list supported targets
 ```
 

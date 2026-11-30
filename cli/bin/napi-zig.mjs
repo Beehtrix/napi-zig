@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs'
 import { build } from '../lib/build.mjs'
 import { artifacts } from '../lib/artifacts.mjs'
 import { newProject } from '../lib/new.mjs'
+import { publish } from '../lib/publish.mjs'
 import { TARGETS, hostTargetId } from '../lib/targets.mjs'
 
 const HELP = `napi-zig - build Node.js addons written in Zig
 
 Usage:
   napi-zig new <name> [--napi-path <dir>] [--napi-url <url>]
-      Scaffold a new addon project in ./<name>.
+      Scaffold a new addon project in ./<name> (source, build files, loader,
+      tests and GitHub Actions workflow).
 
   napi-zig build [--target <id>]... [--all] [--debug] [--out-dir <dir>] [-- <zig build args>]
       Run zig build and write <name>.<target>.node (+ index.d.ts) next to
@@ -21,10 +23,17 @@ Usage:
         --optimize <m>  debug | safe | fast (default) | small
         --portable      pass an explicit target even for the host platform
         --glibc <ver>   minimum glibc for *-gnu targets (default 2.28)
+        --dynamic-host  resolve Node-API at load time (Electron, renamed hosts)
+      The target darwin-universal merges darwin-x64 and darwin-arm64 into one
+      file; wasm32-wasi is experimental.
 
   napi-zig artifacts [--target <id>]...
       Create npm/<target>/ packages for the built binaries and list them as
       optionalDependencies in package.json.
+
+  napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
+      Verify the npm/<target>/ packages, then "npm publish" each of them and
+      finally the main package. --dry-run uploads nothing.
 
   napi-zig targets
       List the supported targets.
@@ -44,6 +53,12 @@ function main() {
       optimize: { type: 'string' },
       portable: { type: 'boolean' },
       glibc: { type: 'string' },
+      'dynamic-host': { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+      tag: { type: 'string' },
+      otp: { type: 'string' },
+      access: { type: 'string' },
+      provenance: { type: 'boolean' },
       'out-dir': { type: 'string' },
       cwd: { type: 'string' },
       'napi-path': { type: 'string' },
@@ -76,6 +91,7 @@ function main() {
         optimize: values.optimize ?? (values.debug ? 'debug' : 'fast'),
         portable: values.portable,
         glibc: values.glibc,
+        dynamicHost: values['dynamic-host'],
         outDir: values['out-dir'],
         zigArgs,
       })
@@ -83,9 +99,21 @@ function main() {
     case 'artifacts':
       artifacts({ cwd: values.cwd, targets: values.target })
       break
+    case 'publish':
+      publish({
+        cwd: values.cwd,
+        dryRun: values['dry-run'],
+        tag: values.tag,
+        otp: values.otp,
+        access: values.access,
+        provenance: values.provenance,
+      })
+      break
     case 'targets':
       for (const target of TARGETS) {
-        console.log(`${target.id.padEnd(18)} ${target.zig}${target.id === hostTargetId() ? '  (host)' : ''}`)
+        const how = target.merge ? `(${target.merge.join(' + ')})` : target.zig
+        const notes = [target.id === hostTargetId() && 'host', target.experimental && 'experimental'].filter(Boolean)
+        console.log(`${target.id.padEnd(18)} ${how}${notes.length ? `  [${notes.join(', ')}]` : ''}`)
       }
       break
     default:

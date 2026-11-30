@@ -6,14 +6,18 @@
 export const DEFAULT_GLIBC = '2.28'
 
 export const TARGETS = [
-  { id: 'linux-x64-gnu', os: 'linux', cpu: 'x64', libc: 'glibc', zig: 'x86_64-linux-gnu' },
-  { id: 'linux-arm64-gnu', os: 'linux', cpu: 'arm64', libc: 'glibc', zig: 'aarch64-linux-gnu' },
-  { id: 'linux-x64-musl', os: 'linux', cpu: 'x64', libc: 'musl', zig: 'x86_64-linux-musl' },
-  { id: 'linux-arm64-musl', os: 'linux', cpu: 'arm64', libc: 'musl', zig: 'aarch64-linux-musl' },
-  { id: 'darwin-x64', os: 'darwin', cpu: 'x64', zig: 'x86_64-macos' },
-  { id: 'darwin-arm64', os: 'darwin', cpu: 'arm64', zig: 'aarch64-macos' },
-  { id: 'win32-x64', os: 'win32', cpu: 'x64', zig: 'x86_64-windows-gnu' },
-  { id: 'win32-arm64', os: 'win32', cpu: 'arm64', zig: 'aarch64-windows-gnu' },
+  { id: 'linux-x64-gnu', os: 'linux', cpu: ['x64'], libc: 'glibc', zig: 'x86_64-linux-gnu' },
+  { id: 'linux-arm64-gnu', os: 'linux', cpu: ['arm64'], libc: 'glibc', zig: 'aarch64-linux-gnu' },
+  { id: 'linux-x64-musl', os: 'linux', cpu: ['x64'], libc: 'musl', zig: 'x86_64-linux-musl' },
+  { id: 'linux-arm64-musl', os: 'linux', cpu: ['arm64'], libc: 'musl', zig: 'aarch64-linux-musl' },
+  { id: 'darwin-x64', os: 'darwin', cpu: ['x64'], zig: 'x86_64-macos' },
+  { id: 'darwin-arm64', os: 'darwin', cpu: ['arm64'], zig: 'aarch64-macos' },
+  // One file for both Mac architectures, made by merging the two above.
+  { id: 'darwin-universal', os: 'darwin', cpu: ['x64', 'arm64'], merge: ['darwin-x64', 'darwin-arm64'] },
+  { id: 'win32-x64', os: 'win32', cpu: ['x64'], zig: 'x86_64-windows-gnu' },
+  { id: 'win32-arm64', os: 'win32', cpu: ['arm64'], zig: 'aarch64-windows-gnu' },
+  // Experimental: runs anywhere through emnapi; single-threaded.
+  { id: 'wasm32-wasi', zig: 'wasm32-wasi', ext: 'wasm', experimental: true },
 ]
 
 export function findTarget(id) {
@@ -22,6 +26,11 @@ export function findTarget(id) {
     throw new Error(`unknown target '${id}'. Known targets: ${TARGETS.map((t) => t.id).join(', ')}`)
   }
   return target
+}
+
+/** `<name>.<target>.node` (or `.wasm`). */
+export function binaryName(addonName, target) {
+  return `${addonName}.${target.id}.${target.ext ?? 'node'}`
 }
 
 /** The zig triple, with the glibc version pinned for gnu targets. */

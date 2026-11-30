@@ -2,12 +2,17 @@ const std = @import("std");
 const napi = @import("napi");
 
 pub fn build(b: *std.Build) void {
+    // -Ddynamic-host: resolve Node-API in the host process at load time
+    // instead of importing it from `node.exe` (needed for Electron on Windows).
+    const dynamic_host = b.option(bool, "dynamic-host", "Bind Node-API at load time (Electron, renamed hosts)") orelse false;
+
     const addon = napi.addAddon(b, .{
         .name = "{{ADDON_NAME}}",
         .root_source_file = b.path("src/lib.zig"),
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
         .napi = b.dependency("napi", .{}),
+        .host_binding = if (dynamic_host) .dynamic else .import,
     });
     // Installs {{ADDON_NAME}}.node and index.d.ts into the prefix (zig-out/).
     addon.install(b);

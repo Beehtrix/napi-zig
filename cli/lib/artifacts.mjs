@@ -1,7 +1,12 @@
 import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
-import { findTarget } from './targets.mjs'
+import { binaryName, findTarget } from './targets.mjs'
+
+/** The npm package that carries the binary of one target. */
+export function platformPackageName(pkg, id) {
+  return `${pkg.name}-${id}`
+}
 
 /**
  * Lays out one npm package per platform under `npm/<target>/`, the way
@@ -23,21 +28,22 @@ export function artifacts(options) {
   const missing = []
   for (const id of targets) {
     const target = findTarget(id)
-    const binary = `${addonName}.${id}.node`
+    const binary = binaryName(addonName, target)
     const dir = join(project.dir, 'npm', id)
     mkdirSync(dir, { recursive: true })
 
     const platformPackage = {
-      name: `${pkg.name}-${id}`,
+      name: platformPackageName(pkg, id),
       version: pkg.version,
       description: `${pkg.name} prebuilt binary for ${id}`,
-      os: [target.os],
-      cpu: [target.cpu],
+      ...(target.os ? { os: [target.os] } : {}),
+      ...(target.cpu ? { cpu: target.cpu } : {}),
       ...(target.libc ? { libc: [target.libc] } : {}),
       main: binary,
       files: [binary],
       license: pkg.license,
       repository: pkg.repository,
+      ...(pkg.publishConfig ? { publishConfig: pkg.publishConfig } : {}),
     }
     writeFileSync(join(dir, 'package.json'), JSON.stringify(platformPackage, null, 2) + '\n')
 
@@ -49,7 +55,7 @@ export function artifacts(options) {
 
   pkg.optionalDependencies = {
     ...pkg.optionalDependencies,
-    ...Object.fromEntries(targets.map((id) => [`${pkg.name}-${id}`, pkg.version])),
+    ...Object.fromEntries(targets.map((id) => [platformPackageName(pkg, id), pkg.version])),
   }
   writeFileSync(project.packagePath, JSON.stringify(pkg, null, 2) + '\n')
 

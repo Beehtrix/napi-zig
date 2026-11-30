@@ -1,20 +1,21 @@
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fingerprint, zigName } from '../lib/new.mjs'
 import { optimizeMode } from '../lib/build.mjs'
 import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
+import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const cli = resolve(here, '..', 'bin', 'napi-zig.mjs')
 const repo = resolve(here, '..', '..')
 
-function napiZig(args, cwd) {
-  const result = spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8' })
+function napiZig(args, cwd, env = {}) {
+  const result = spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8', env: { ...process.env, ...env } })
   return { ...result, output: `${result.stdout}${result.stderr}` }
 }
 
@@ -65,7 +66,7 @@ describe('napi-zig', () => {
   test('new scaffolds a project', () => {
     const result = napiZig(['new', '@acme/hello-zig', '--napi-path', repo], tmp)
     assert.equal(result.status, 0, result.output)
-    for (const file of ['package.json', 'build.zig', 'build.zig.zon', 'src/lib.zig', 'index.js', '.gitignore', 'test/index.test.js']) {
+    for (const file of ['package.json', 'build.zig', 'build.zig.zon', 'src/lib.zig', 'index.js', '.gitignore', 'test/index.test.js', '.github/workflows/ci.yml']) {
       assert.ok(existsSync(join(project, file)), `${file} should exist`)
     }
     const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'))
@@ -98,6 +99,36 @@ describe('napi-zig', () => {
     assert.equal(napiZig(['build', '--target', 'plan9-x64'], project).status, 1)
   })
 
+  test('darwin-universal merges both Mac architectures', { timeout: 300_000 }, () => {
+    const result = napiZig(['build', '--target', 'darwin-universal', '--optimize', 'small'], project)
+    assert.equal(result.status, 0, result.output)
+    const universal = readFileSync(join(project, 'hello-zig.darwin-universal.node'))
+    const slices = readUniversal(universal)
+    assert.deepEqual(slices.map((s) => s.name), ['x86_64', 'arm64'])
+    for (const slice of slices) {
+      assert.equal(slice.offset % 16384, 0, 'slices are page aligned')
+      const image = universal.subarray(slice.offset, slice.offset + slice.size)
+      assert.equal(machoArch(image).name, slice.name)
+    }
+    // Each slice is byte-identical to the thin build it came from.
+    const arm = readFileSync(join(project, 'hello-zig.darwin-arm64.node'))
+    assert.ok(universal.subarray(slices[1].offset, slices[1].offset + slices[1].size).equals(arm))
+    assert.throws(() => createUniversal([arm, arm]), /duplicate architecture/)
+    assert.throws(() => createUniversal([arm, Buffer.from('not mach-o, definitely not at all')]), /not a thin 64-bit Mach-O/)
+  })
+
+  test('wasm32-wasi and dynamic host binding build', { timeout: 300_000 }, () => {
+    const wasm = napiZig(['build', '--target', 'wasm32-wasi', '--optimize', 'small'], project)
+    assert.equal(wasm.status, 0, wasm.output)
+    assert.equal(readFileSync(join(project, 'hello-zig.wasm32-wasi.wasm')).subarray(0, 4).toString('latin1'), '\0asm')
+
+    const dynamic = napiZig(['build', '--target', 'win32-x64', '--dynamic-host', '--optimize', 'small'], project)
+    assert.equal(dynamic.status, 0, dynamic.output)
+    const dll = readFileSync(join(project, 'hello-zig.win32-x64.node')).toString('latin1')
+    assert.ok(!dll.includes('node.exe'), 'a dynamically bound addon does not import from node.exe')
+    assert.ok(dll.includes('GetProcAddress'))
+  })
+
   test('artifacts lays out per-platform npm packages', () => {
     const host = hostTargetId()
     const result = napiZig(['artifacts', '--target', host, '--target', 'win32-x64', '--target', 'linux-arm64-musl'], project)
@@ -115,5 +146,59 @@ describe('napi-zig', () => {
     const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'))
     assert.equal(pkg.optionalDependencies[`@acme/hello-zig-${host}`], '0.1.0')
     assert.equal(pkg.optionalDependencies['@acme/hello-zig-win32-x64'], '0.1.0')
+  })
+
+  test('publish refuses an incomplete release', () => {
+    const result = napiZig(['publish', '--dry-run'], project)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /not ready to publish/)
+    assert.match(result.stderr, /npm\/linux-arm64-musl: hello-zig\.linux-arm64-musl\.node is missing/)
+  })
+
+  test('publish --dry-run runs npm for platform packages first, then the main package', () => {
+    // A stand-in for npm that records how it was called: the tests must
+    // never be able to reach a registry.
+    const log = join(tmp, 'npm-calls.jsonl')
+    const fakeNpm = join(tmp, 'fake-npm.cjs')
+    writeFileSync(fakeNpm, `#!/usr/bin/env node
+require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }) + '\\n')
+`)
+    chmodSync(fakeNpm, 0o755)
+
+    rmSync(join(project, 'npm', 'linux-arm64-musl'), { recursive: true })
+    const pkgPath = join(project, 'package.json')
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+    delete pkg.optionalDependencies['@acme/hello-zig-linux-arm64-musl']
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2))
+
+    const result = napiZig(['publish', '--dry-run', '--tag', 'next'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(result.status, 0, result.output)
+    assert.match(result.stdout, /dry run complete, 3 packages checked, nothing was uploaded/)
+
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(calls.length, 3)
+    for (const call of calls) assert.deepEqual(call.args, ['publish', '--access', 'public', '--tag', 'next', '--dry-run'])
+    assert.match(calls[0].cwd, /npm[\\/]/)
+    assert.match(calls[1].cwd, /npm[\\/]/)
+    assert.ok(calls[2].cwd.endsWith('hello-zig'), 'the main package goes last')
+  })
+
+  test('publish stops at the first failing package', () => {
+    const failingNpm = join(tmp, 'failing-npm.cjs')
+    writeFileSync(failingNpm, '#!/usr/bin/env node\nprocess.exit(1)\n')
+    chmodSync(failingNpm, 0o755)
+    const result = napiZig(['publish'], project, { NAPI_ZIG_NPM: failingNpm })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /exited with code 1/)
+  })
+
+  test('npm pack sees the right files', { skip: spawnSync('npm', ['--version']).status !== 0 && 'npm not found' }, () => {
+    const pack = (cwd) => JSON.parse(spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd, encoding: 'utf8' }).stdout)[0]
+    const host = hostTargetId()
+    const platform = pack(join(project, 'npm', host))
+    assert.equal(platform.name, `@acme/hello-zig-${host}`)
+    assert.deepEqual(platform.files.map((f) => f.path).sort(), [`hello-zig.${host}.node`, 'package.json'])
+    const main = pack(project)
+    assert.deepEqual(main.files.map((f) => f.path).sort(), ['index.d.ts', 'index.js', 'package.json'])
   })
 })

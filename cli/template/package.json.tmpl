@@ -17,6 +17,7 @@
     "build:debug": "napi-zig build --debug",
     "build:all": "napi-zig build --all",
     "artifacts": "napi-zig artifacts",
+    "release": "napi-zig build --all && napi-zig artifacts && napi-zig publish",
     "test": "node --test"
   },
   "devDependencies": {

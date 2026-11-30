@@ -1,7 +1,8 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
-import { DEFAULT_GLIBC, findTarget, hostTargetId, zigTriple } from './targets.mjs'
+import { DEFAULT_GLIBC, binaryName, findTarget, hostTargetId, zigTriple } from './targets.mjs'
+import { createUniversal } from './macho.mjs'
 import { run, zigExe } from './exec.mjs'
 
 const OPTIMIZE_MODES = { debug: 'debug', safe: 'safe', fast: 'fast', small: 'small' }
@@ -28,32 +29,51 @@ export function build(options) {
     if (!project.targets.length) throw new Error('--all needs a "napi.targets" list in package.json')
     targetIds = project.targets
   }
+  const targets = targetIds.map(findTarget)
+
+  // Merged targets need their parts; build those first (once).
+  const order = []
+  for (const target of targets) {
+    for (const part of target.merge ?? []) {
+      if (!order.some((t) => t.id === part)) order.push(findTarget(part))
+    }
+    if (!order.some((t) => t.id === target.id)) order.push(target)
+  }
 
   const optimize = optimizeMode(options.optimize)
   const built = []
-  for (const id of targetIds) {
-    const target = findTarget(id)
+  for (const target of order) {
+    const dest = join(outDir, binaryName(project.addonName, target))
+    if (target.merge) {
+      const parts = target.merge.map((id) => readFileSync(join(outDir, binaryName(project.addonName, findTarget(id)))))
+      console.log(`napi-zig: merging ${target.merge.join(' + ')} into ${target.id}`)
+      writeFileSync(dest, createUniversal(parts), { mode: 0o755 })
+      built.push(dest)
+      continue
+    }
+
     // Each target gets its own prefix so parallel or repeated builds never
     // pick up another target's output.
     const prefix = mkdtempSync(join(project.dir, '.zig-cache-napi-'))
     try {
       const args = ['build', '--prefix', prefix, `-Doptimize=${optimize}`]
       // A native build lets zig use the host CPU/libc defaults.
-      if (id !== hostTargetId() || options.portable) {
+      if (target.id !== hostTargetId() || options.portable) {
         args.push(`-Dtarget=${zigTriple(target, options.glibc ?? DEFAULT_GLIBC)}`)
       }
+      if (options.dynamicHost) args.push('-Ddynamic-host=true')
       args.push(...(options.zigArgs ?? []))
-      console.log(`napi-zig: building ${project.addonName} for ${id}`)
+      console.log(`napi-zig: building ${project.addonName} for ${target.id}`)
       run(zigExe(), args, { cwd: project.dir })
 
-      const source = join(prefix, `${project.addonName}.node`)
+      const produced = `${project.addonName}.${target.ext ?? 'node'}`
+      const source = join(prefix, produced)
       if (!existsSync(source)) {
         throw new Error(
-          `zig build did not produce ${project.addonName}.node. ` +
+          `zig build did not produce ${produced}. ` +
             `Does build.zig call addAddon with .name = "${project.addonName}" and addon.install(b)?`,
         )
       }
-      const dest = join(outDir, `${project.addonName}.${id}.node`)
       copyFileSync(source, dest)
       built.push(dest)
 

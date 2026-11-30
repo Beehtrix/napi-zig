@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  ZIG_VERSION: 0.17.1
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22]
+        include:
+          - os: ubuntu-latest
+            node: 20
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      # Optional test dependencies: the TypeScript check of the generated
+      # declarations and the emnapi runtime for the WebAssembly fixture.
+      - run: npm install
+        working-directory: examples/basic
+      - run: npm install
+        working-directory: test/wasm
+      - name: Zig unit tests, compile-error fixtures, Node.js end-to-end tests
+        run: zig build test --summary all
+      - name: Release modes
+        run: |
+          zig build test-node -Doptimize=safe
+          zig build test-node -Doptimize=fast
+      - name: CLI tests
+        run: npm test
+        working-directory: cli
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig fmt --check build.zig src examples test bench cli/template
+      - name: Generated Node-API wrappers are up to date
+        run: python3 tools/gen_c_wrappers.py --check
+
+  cross:
+    name: cross-compile (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-linux-gnu.2.28
+          - aarch64-linux-gnu.2.28
+          - x86_64-linux-musl
+          - aarch64-linux-musl
+          - arm-linux-gnueabihf
+          - x86_64-macos
+          - aarch64-macos
+          - x86_64-windows-gnu
+          - aarch64-windows-gnu
+          - x86-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small
