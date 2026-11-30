@@ -4,14 +4,16 @@ import { spawnSync } from 'node:child_process'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { addon, addonPath, runtime, wasmLoaderPath } from '../load.mjs'
+import { addon, addonPath, runtime, wasm, wasmLoaderPath } from '../load.mjs'
 
 test('the binding mode matches the platform', () => {
   const binding = addon.hostBinding()
   assert.ok(['import', 'delay_load', 'dynamic'].includes(binding), binding)
-  // Windows binds imports by DLL name, so import binding is delay-loaded there.
-  if (process.platform === 'win32') assert.notEqual(binding, 'import')
-  const expected = process.platform !== 'win32' ? ['global_scope'] : ['executable', 'node_dll', 'libnode_dll']
+  // A wasm build imports Node-API from emnapi's global scope on every OS.
+  const native_win32 = process.platform === 'win32' && !wasm
+  // Windows binds imports by DLL name, so native import binding is delay-loaded there.
+  if (native_win32) assert.notEqual(binding, 'import')
+  const expected = !native_win32 ? ['global_scope'] : ['executable', 'node_dll', 'libnode_dll']
   assert.ok(expected.includes(addon.hostSource()), addon.hostSource())
 })
 
