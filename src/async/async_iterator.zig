@@ -35,6 +35,21 @@
 //!
 //! The JS object is an `AsyncIterableIterator`, so it also feeds anything
 //! that accepts one: `stream.Readable.from(it)`, `ReadableStream.from(it)`.
+//!
+//! ## Waiting without a thread (`napi.Poll`)
+//!
+//!     pub fn next(self: *Iter, [allocator,] waker: napi.Waker) !napi.Poll(?Item)
+//!
+//! A producer that waits for something - a message, a timer, a socket -
+//! can return `.pending` after arranging for `waker.wake()` to be called,
+//! from any thread, once it may have an item; the step then gives its pool
+//! thread back and runs again when woken (a wake that comes while it is
+//! still running is not lost). So any number of iterators can wait at
+//! once, whatever the size of the pool. A parked step that a `next()`
+//! waits for keeps the process alive, like a pending socket read;
+//! `return()` ends it without running it again, and so does collecting
+//! the iterator when no `next()` waits (a read-ahead step). The waker is
+//! the same for every step and stays valid until `deinit` returns.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -46,17 +61,27 @@ const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
 const step = @import("step.zig");
+const waker = @import("waker.zig");
+const Waker = waker.Waker;
 
 pub fn AsyncIterator(comptime Iter: type) type {
     const next_info = @typeInfo(@TypeOf(Iter.next)).@"fn";
-    const wants_allocator = next_info.param_types.len == 2 and next_info.param_types[1] == Allocator;
-    if (next_info.param_types.len == 0 or next_info.param_types[0] != *Iter or (next_info.param_types.len > 1 and !wants_allocator)) {
-        @compileError("napi.AsyncIterator: " ++ @typeName(Iter) ++ ".next must be fn (*Self) ?Item or fn (*Self, Allocator) ?Item");
+    const params = next_info.param_types;
+    const what = "napi.AsyncIterator: " ++ @typeName(Iter) ++ ".next";
+    const wants_allocator = params.len > 1 and params[1] == Allocator;
+    const waker_index = 1 + @as(usize, @intFromBool(wants_allocator));
+    const wants_waker = params.len > waker_index and params[waker_index] == Waker;
+    if (params.len == 0 or params[0] != *Iter or params.len != waker_index + @as(usize, @intFromBool(wants_waker))) {
+        @compileError(what ++ " must be fn (*Self, [Allocator,] [napi.Waker]) ?Item");
     }
-    const Returned = switch (@typeInfo(next_info.return_type.?)) {
+    const Payload = switch (@typeInfo(next_info.return_type.?)) {
         .error_union => |eu| eu.payload,
         else => next_info.return_type.?,
     };
+    const polls = waker.isPoll(Payload);
+    if (polls and !wants_waker) @compileError(what ++ " returns napi.Poll, so it must take a napi.Waker (after the allocator, if any) to be woken with");
+    if (wants_waker and !polls) @compileError(what ++ " takes a napi.Waker, so it must return napi.Poll(?Item) (.pending until woken)");
+    const Returned = if (polls) Payload.napi_poll else Payload;
     const ItemType = switch (@typeInfo(Returned)) {
         .optional => |o| o.child,
         else => @compileError("napi.AsyncIterator: " ++ @typeName(Iter) ++ ".next must return an optional (null ends the iteration)"),
@@ -93,6 +118,22 @@ pub fn AsyncIterator(comptime Iter: type) type {
             /// `next()` calls waiting for a step, oldest first.
             waiters: std.ArrayList(c.napi_deferred) = .empty,
 
+            // Steps that may return `.pending` (`napi.Poll`):
+            /// Wakes the parked step.
+            hub: if (polls) waker.Hub else void = if (polls) undefined else {},
+            /// The step in flight returned `.pending` and waits for a wake
+            /// (it stays `in_flight`, with its reference).
+            parked: bool = false,
+            /// The epoch the current step started at.
+            started_at: u32 = 0,
+            /// Set by a step that returned `.pending`.
+            returned_pending: std.atomic.Value(bool) = .init(false),
+            /// The JS object is gone: only waiting `next()` calls remain.
+            collected: bool = false,
+            /// Released while a wake was still on its way to the JS
+            /// thread; the wake frees the memory.
+            dead: bool = false,
+
             fn release(box: *Box, env: Env) void {
                 box.refs -= 1;
                 if (box.refs != 0) return;
@@ -102,9 +143,18 @@ pub fn AsyncIterator(comptime Iter: type) type {
                 // flight while there are any.)
                 box.waiters.deinit(config.allocator);
                 if (@hasDecl(Iter, "deinit")) box.state.deinit();
+                // A waker may be called until `deinit` returns, so a wake
+                // posted just before may still be on its way.
+                if (polls and box.hub.postInFlight()) {
+                    box.dead = true;
+                    return;
+                }
                 config.allocator.destroy(box);
             }
         };
+
+        /// The parked step's bit in the hub.
+        const lane_bit: u32 = 1;
 
         const Buffered = struct { ok: bool, held: step.Held };
 
@@ -139,8 +189,10 @@ pub fn AsyncIterator(comptime Iter: type) type {
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const box = try config.allocator.create(Box);
             box.* = .{ .state = self.state, .read_ahead = self.read_ahead };
+            if (polls) box.hub = .{ .tsfn = null, .instance = undefined, .on_wake = &onWake };
             var owned = false;
             errdefer if (!owned) box.release(env);
+            if (polls) box.hub = try waker.Hub.init(env, &onWake);
 
             const object = try env.createObject();
             inline for (.{ .{ "next", &nextCallback }, .{ "return", &returnCallback } }) |method| {
@@ -163,7 +215,16 @@ pub fn AsyncIterator(comptime Iter: type) type {
 
         fn finalize(raw_env: c.napi_env, raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
             const box: *Box = @ptrCast(@alignCast(raw.?));
-            box.release(.{ .raw = raw_env });
+            const env: Env = .{ .raw = raw_env };
+            // A parked step nobody waits for (a read-ahead) can no longer
+            // be observed: it ends, rather than keep the process alive.
+            // (One still running ends when it returns `.pending`.)
+            box.collected = true;
+            if (polls and box.parked and box.waiters.items.len == 0) {
+                box.finished = true;
+                endParked(env, box);
+            }
+            box.release(env);
         }
 
         fn returnThis(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -190,11 +251,23 @@ pub fn AsyncIterator(comptime Iter: type) type {
                 box.exhausted.store(true, .release);
                 return .{ .item = null };
             }
-            const produced = if (wants_allocator) box.state.next(alloc) else box.state.next();
-            const item: ?ItemType = if (@typeInfo(@TypeOf(produced)) == .error_union) produced catch |err| {
+            var args: std.meta.ArgsTuple(@TypeOf(Iter.next)) = undefined;
+            args[0] = &box.state;
+            if (wants_allocator) args[1] = alloc;
+            if (wants_waker) args[waker_index] = .{ .hub = &box.hub };
+            const produced = @call(.auto, Iter.next, args);
+            const returned = if (@typeInfo(@TypeOf(produced)) == .error_union) produced catch |err| {
                 box.exhausted.store(true, .release);
                 return err;
             } else produced;
+            const item: ?ItemType = if (polls) switch (returned) {
+                .pending => {
+                    box.returned_pending.store(true, .release);
+                    return .{ .item = null };
+                },
+                .ready => |item| item,
+            } else returned;
+            if (polls) box.returned_pending.store(false, .release);
             if (item == null) box.exhausted.store(true, .release);
             return .{ .item = item };
         }
@@ -207,6 +280,7 @@ pub fn AsyncIterator(comptime Iter: type) type {
             try box.buffered.ensureUnusedCapacity(config.allocator, 1);
             box.in_flight = true;
             box.refs += 1;
+            if (polls) box.started_at = box.hub.epochNow();
             step.run(env, Step, stepWork, .{box}, box, stepDone) catch |err| {
                 box.in_flight = false;
                 box.refs -= 1;
@@ -216,6 +290,21 @@ pub fn AsyncIterator(comptime Iter: type) type {
 
         /// On the JS thread: a step is over.
         fn stepDone(box: *Box, env: Env, outcome: step.Outcome) void {
+            if (polls and outcome == .resolved and box.returned_pending.load(.acquire)) {
+                // Nobody can observe a read-ahead step of a collected
+                // iterator: it is the end.
+                if (box.collected and box.waiters.items.len == 0) box.finished = true;
+            }
+            if (polls and outcome == .resolved and box.returned_pending.load(.acquire) and !box.finished) {
+                // Not over: it waits for a wake, or runs again at once if
+                // one came while it ran. (After `return()` it is the end.)
+                if (box.hub.park(env, lane_bit, box.started_at)) {
+                    box.parked = true;
+                } else {
+                    rerun(env, box);
+                }
+                return;
+            }
             defer box.release(env);
             box.in_flight = false;
             if (box.exhausted.load(.acquire)) box.finished = true;
@@ -226,6 +315,39 @@ pub fn AsyncIterator(comptime Iter: type) type {
             } else {
                 pump(env, box) catch |err| failWaiters(env, box, err);
             }
+        }
+
+        /// Runs the parked (or just returned) step again; it is still in
+        /// flight, with its reference.
+        fn rerun(env: Env, box: *Box) void {
+            box.started_at = box.hub.epochNow();
+            step.run(env, Step, stepWork, .{box}, box, stepDone) catch |err| {
+                box.in_flight = false;
+                failWaiters(env, box, err);
+                box.release(env);
+            };
+        }
+
+        /// A wake arrived on the JS thread.
+        fn onWake(hub: *waker.Hub, maybe_env: ?Env) void {
+            const box: *Box = @alignCast(@fieldParentPtr("hub", hub));
+            hub.received();
+            if (box.dead) return config.allocator.destroy(box);
+            const env = maybe_env orelse return;
+            if (!box.parked or !hub.wokenSince(box.started_at)) return;
+            box.parked = false;
+            hub.unpark(env, lane_bit);
+            rerun(env, box);
+        }
+
+        /// Ends the parked step without running it again (`finished` is
+        /// set: nothing more will be produced).
+        fn endParked(env: Env, box: *Box) void {
+            box.parked = false;
+            box.hub.unpark(env, lane_bit);
+            box.in_flight = false;
+            endWaiters(env, box);
+            box.release(env);
         }
 
         fn deliver(env: Env, box: *Box, outcome: step.Outcome) Error!void {
@@ -307,8 +429,13 @@ pub fn AsyncIterator(comptime Iter: type) type {
             box.finished = true;
             for (box.buffered.items) |entry| entry.held.deinit(env);
             box.buffered.clearRetainingCapacity();
-            // A step in flight still answers the oldest waiter.
-            if (!box.in_flight) endWaiters(env, box);
+            if (polls and box.parked) {
+                // A parked step is not run again: every waiter ends now.
+                endParked(env, box);
+            } else if (!box.in_flight) {
+                // (A step in flight still answers the oldest waiter.)
+                endWaiters(env, box);
+            }
             var deferred: c.napi_deferred = null;
             var promise: c.napi_value = null;
             try env.check(c.napi_create_promise(env.raw, &deferred, &promise));

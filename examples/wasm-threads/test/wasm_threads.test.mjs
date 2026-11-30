@@ -152,6 +152,26 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     assert.equal(addon.mailboxesWaiting(), 0)
   })
 
+  await t.test('async iterators that wait without a thread', async () => {
+    // Six iterators whose next() waits for a ring, on a pool of two threads.
+    const bells = Array.from({ length: 6 }, () => new addon.Bell())
+    const iterators = bells.map((bell) => bell.rings(2))
+    const firsts = iterators.map((it) => it.next())
+    for (let i = 0; i < 5000 && addon.bellsWaiting() < bells.length; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+    assert.equal(addon.bellsWaiting(), bells.length, 'every read is parked')
+    assert.equal(await addon.fibAsync(20), 6765, 'the pool is free while they wait')
+    for (const bell of bells) bell.ring()
+    assert.deepEqual((await Promise.all(firsts)).map((r) => r.value), bells.map(() => 1))
+    // return() ends a parked step.
+    const waiting = iterators[0].next()
+    for (let i = 0; i < 5000 && addon.bellsWaiting() < 1; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+    await iterators[0].return()
+    assert.deepEqual(await waiting, { value: undefined, done: true })
+    for (const bell of bells.slice(1)) bell.ring()
+    assert.deepEqual((await Promise.all(iterators.slice(1).map((it) => it.next()))).map((r) => r.value), bells.slice(1).map(() => 2))
+    assert.ok((await Promise.all(iterators.slice(1).map((it) => it.next()))).every((r) => r.done))
+  })
+
   await t.test('ThreadsafeFunction called from jobs on the pool', async () => {
     // Twelve jobs at once share the pool's two threads instead of starting
     // twelve threads of their own.

@@ -63,9 +63,9 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call. |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool. |
-| `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`). |
-| `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex, whose steps may also park until woken (`waker.zig`). |
-| `async/waker.zig` | `Poll(T)` and `Waker`: a concurrent duplex's steps that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams to the JS thread). |
+| `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). |
+| `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
+| `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams to the JS thread). |
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
@@ -242,8 +242,29 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     step is parked, so a parked read keeps the process alive like a
     pending socket read and nothing else does. Teardown ends parked steps
     on the JS thread without running them again; a stream released while
-    a wake is still in flight is freed when that wake arrives.
-18. **WebAssembly is emnapi's contract.** The same sources build for
+    a wake is still in flight is freed when that wake arrives. From 1.6 the
+    same machinery serves an `AsyncIterator`'s `next` (one lane; `return()`
+    ends a parked step, and so does collecting the iterator when no
+    `next()` waits for it - a read-ahead step nobody can observe must not
+    keep the process alive) and a `Sink`'s `write` and `close` (the write
+    lane; a parked close is a flush).
+18. **A teardown has one reason (1.6).** The first error, abort or cancel
+    is recorded with its reason, and a write or close that was in flight -
+    running or parked - and fails or is cut short is rejected with it,
+    not with whatever the step returned once the teardown woke it. The
+    WHATWG streams only call a sink's `abort` after the write in flight
+    settles; a step that waits for that `abort` (a parked step, or a
+    concurrent duplex's blocked write) would wait forever, so where the
+    engine can end such steps it listens to the writable controller's
+    `signal`, which is aborted as `writer.abort()` is called.
+19. **WebAssembly packages are ordinary platform packages (1.6).** The
+    CLI ships a wasm build like a native one - `<name>-wasm32-wasi` among
+    the `optionalDependencies` - but with its loader (generated from the
+    reference loaders) as `main` and emnapi as dependencies, and with no
+    `os`/`cpu`, so it installs everywhere. The generated `index.js` tries
+    the native package of the platform first and only then wasm, threaded
+    first: a fallback, never a replacement.
+20. **WebAssembly is emnapi's contract.** The same sources build for
     `wasm32-wasi` and run under emnapi, which implements Node-API in JS.
     Where emnapi differs, napi-zig adapts rather than the addon: it copies
     in-place writes to buffer arguments back after a call (emnapi hands
@@ -260,7 +281,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()` |
-| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle |
+| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle (an async iterator's parked step only while a `next()` waits for it) |
 | `napi.Waker` | the stream's `deinit` returns |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
@@ -323,7 +344,8 @@ examples/
   class/                     classes, computed and static properties, generic classes, inheritance, references
   async/                     Async, cancellation, promises, thread-safe functions, cleanup hooks,
                              async iterators with read-ahead, Sink and Duplex streams (transform,
-                             concurrent, and steps that wait without a thread)
+                             concurrent, and steps that wait without a thread - also in async
+                             iterators and sinks)
   buffer/                    Buffer, typed arrays, zero-copy results, SIMD
   electron/                  host bindings in Electron and renamed hosts (built dynamic and import)
   wasm/                      WebAssembly through emnapi
@@ -339,7 +361,8 @@ tests/
   pe_imports/                checker for the import directories of Windows builds, and its control
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
 bench/                       napi-zig vs C vs napi-rs vs plain JS
-cli/                         @hunghg255/napi-zig-cli: new / build / artifacts / publish (bin, lib, template, test)
+cli/                         @hunghg255/napi-zig-cli: new / build / artifacts / publish (bin, lib, template, test);
+                             lib/wasm.mjs generates the emnapi loaders of wasm packages
 tools/gen_c_wrappers.py      regenerates the call wrappers in src/sys/sys.zig
 docs/API.md                  public API: stable vs experimental
 vendor/node-api-headers/     upstream headers + .def files (MIT)
@@ -360,4 +383,4 @@ Where do tests live?
 | Electron | `examples/electron/app/`, `tests/electron.mjs` (every host binding) | `zig build test-electron` (needs electron) |
 | Typegen for another target | `tests/typegen_target/` | `zig build test-unit` |
 | Windows builds import nothing from `node.exe` | `tests/pe_imports/` (cross-compiled, inspected, not run) | `zig build test-unit` |
-| CLI | `cli/test/` | `cd cli && npm test` |
+| CLI, including a wasm package built, packed, installed and loaded through `index.js` | `cli/test/` | `cd cli && npm test` (the wasm package test needs emnapi: `npm install` at the root) |

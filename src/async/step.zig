@@ -72,6 +72,11 @@ pub const Held = struct {
     /// The value; releases the reference.
     pub fn take(self: Held, env: Env) Error!c.napi_value {
         defer self.deinit(env);
+        return self.get(env);
+    }
+
+    /// The value; the reference stays.
+    pub fn get(self: Held, env: Env) Error!c.napi_value {
         var holder: c.napi_value = null;
         try env.check(c.napi_get_reference_value(env.raw, self.ref, &holder));
         var value: c.napi_value = null;

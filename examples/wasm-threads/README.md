@@ -22,6 +22,7 @@ What works, with the same source as a native build:
 | `napi.spawnOnPool(env, f, args)` | a fire-and-forget job on the `Async` pool: no new thread - here, no new Web Worker - for short jobs that report through a `ThreadsafeFunction` (`countdownPooled`) |
 | `napi.Sink`, `napi.Duplex`, `AsyncIterator` | every step on the pool (`upperStream`) |
 | concurrent `napi.Duplex` (`napi_duplex = .concurrent`) | a read and a write step at the same time on two pool threads, blocking on `memory.atomic.wait32` (`loopback`); `abort` runs on the JS thread, where the example only takes a spin lock, never waits. With `napi.Poll` / `napi.Waker` (1.5) steps wait without a thread: six `mailbox()` reads park at once on the pool's two threads |
+| `napi.AsyncIterator` with `napi.Poll` (1.6) | `Bell.rings(n)`: `next` waits for `ring()` without a thread; six iterators park at once on the pool's two threads, and `return()` ends a parked step |
 | `std.Thread.spawn(napi.thread_config, f, args)` + `join()` | threads you manage yourself |
 
 `load.cjs` and `worker.cjs` are a complete loader: the first creates the

@@ -1,9 +1,9 @@
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, parse, resolve } from 'node:path'
+import { dirname, join, parse, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fingerprint, zigName } from '../lib/new.mjs'
 import { optimizeMode } from '../lib/build.mjs'
@@ -218,5 +218,109 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     assert.deepEqual(platform.files.map((f) => f.path).sort(), [`hello-zig.${host}.node`, 'package.json'])
     const main = pack(project)
     assert.deepEqual(main.files.map((f) => f.path).sort(), ['index.d.ts', 'index.js', 'package.json'])
+  })
+
+  // emnapi, from the repository's development dependencies (npm install at
+  // the root): what an installed wasm package would pull in.
+  const emnapi = ['@emnapi/core', '@emnapi/runtime', '@emnapi/wasi-threads', 'tslib'].map((name) => join(repo, 'node_modules', name))
+  const offline =
+    (npm(['--version']).status !== 0 && 'npm not found') ||
+    (spawnSync('tar', ['--version']).status !== 0 && 'tar not found') ||
+    (!emnapi.every((dir) => existsSync(dir)) && 'emnapi is not installed (npm install at the repository root)')
+  test('wasm packages: artifacts, npm pack, and index.js falls back to them', { skip: offline, timeout: 300_000 }, () => {
+    // (Built by the wasm test above, each with its loader.)
+    for (const file of ['hello-zig.wasm32-wasi.cjs', 'hello-zig.wasm32-wasi-threads.cjs', 'hello-zig.wasm32-wasi-threads.worker.cjs']) {
+      assert.ok(existsSync(join(project, file)), `napi-zig build writes ${file}`)
+    }
+    const result = napiZig(['artifacts', '--target', 'wasm32-wasi', '--target', 'wasm32-wasi-threads'], project)
+    assert.equal(result.status, 0, result.output)
+    const single = JSON.parse(readFileSync(join(project, 'npm', 'wasm32-wasi', 'package.json'), 'utf8'))
+    assert.equal(single.name, '@acme/hello-zig-wasm32-wasi')
+    assert.equal(single.main, 'hello-zig.wasm32-wasi.cjs')
+    assert.deepEqual(single.files, ['hello-zig.wasm32-wasi.wasm', 'hello-zig.wasm32-wasi.cjs'])
+    assert.deepEqual(Object.keys(single.dependencies).sort(), ['@emnapi/core', '@emnapi/runtime'])
+    assert.ok(!single.os && !single.cpu, 'a wasm package installs on every platform')
+    const threaded = JSON.parse(readFileSync(join(project, 'npm', 'wasm32-wasi-threads', 'package.json'), 'utf8'))
+    assert.deepEqual(threaded.files, ['hello-zig.wasm32-wasi-threads.wasm', 'hello-zig.wasm32-wasi-threads.cjs', 'hello-zig.wasm32-wasi-threads.worker.cjs'])
+    assert.ok(threaded.dependencies['@emnapi/wasi-threads'])
+    const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'))
+    assert.equal(pkg.optionalDependencies['@acme/hello-zig-wasm32-wasi'], '0.1.0')
+
+    // publish checks the loader files too.
+    rmSync(join(project, 'npm', 'wasm32-wasi', 'hello-zig.wasm32-wasi.cjs'))
+    const incomplete = napiZig(['publish', '--dry-run'], project)
+    assert.equal(incomplete.status, 1)
+    assert.match(incomplete.stderr, /npm\/wasm32-wasi: hello-zig\.wasm32-wasi\.cjs is missing/)
+    assert.equal(napiZig(['artifacts', '--target', 'wasm32-wasi'], project).status, 0)
+
+    // Packed for real, then installed by hand into a project of a machine
+    // with no native binary: nothing goes near a registry.
+    const packs = join(tmp, 'packs')
+    mkdirSync(packs, { recursive: true })
+    const tarball = (cwd) => {
+      const packed = npm(['pack', '--json', '--pack-destination', packs], { cwd })
+      assert.equal(packed.status, 0, packed.stderr)
+      const [info] = JSON.parse(packed.stdout)
+      return { info, file: join(packs, info.filename) }
+    }
+    const main = tarball(project)
+    assert.ok(!main.info.files.some((f) => /\.(node|wasm|cjs)$/.test(f.path)), 'the main package carries no binary')
+    const wasmPacks = Object.fromEntries(['wasm32-wasi', 'wasm32-wasi-threads'].map((id) => [id, tarball(join(project, 'npm', id))]))
+    assert.deepEqual(wasmPacks['wasm32-wasi'].info.files.map((f) => f.path).sort(), ['hello-zig.wasm32-wasi.cjs', 'hello-zig.wasm32-wasi.wasm', 'package.json'])
+
+    const consumer = join(tmp, 'consumer')
+    const modules = join(consumer, 'node_modules')
+    const install = (file, name) => {
+      const dir = join(modules, name)
+      mkdirSync(dir, { recursive: true })
+      // (Relative paths: GNU tar reads C:\... as a remote host.)
+      const untar = spawnSync('tar', ['-xzf', relative(dirname(file), file), '-C', relative(dirname(file), dir), '--strip-components=1'], {
+        cwd: dirname(file),
+        encoding: 'utf8',
+      })
+      assert.equal(untar.status, 0, untar.stderr)
+    }
+    install(main.file, '@acme/hello-zig')
+    install(wasmPacks['wasm32-wasi'].file, '@acme/hello-zig-wasm32-wasi')
+    install(wasmPacks['wasm32-wasi-threads'].file, '@acme/hello-zig-wasm32-wasi-threads')
+    for (const dir of emnapi) cpSync(dir, join(modules, ...dir.split(/[\\/]/).slice(-(dir.includes('@emnapi') ? 2 : 1))), { recursive: true })
+    writeFileSync(join(consumer, 'package.json'), '{ "name": "consumer", "private": true }\n')
+
+    const use = (code) => {
+      const run = spawnSync(process.execPath, ['-e', code], { cwd: consumer, encoding: 'utf8', timeout: 60_000 })
+      assert.equal(run.status, 0, `${run.stdout}${run.stderr}`)
+      return JSON.parse(run.stdout.trim().split('\n').pop())
+    }
+    const loaded = (id) => `Object.keys(require.cache).some((file) => file.endsWith(${JSON.stringify(`hello-zig.${id}.cjs`)}))`
+    // Both wasm builds installed: the threaded one, with Async on its threads.
+    assert.deepEqual(
+      use(`const addon = require('@acme/hello-zig')
+addon.fib(20).then((fib) => console.log(JSON.stringify({ sum: addon.sum(2, 3), greet: addon.greet('wasm'), inc: new addon.Counter(41).inc(), fib, threads: ${loaded('wasm32-wasi-threads')} })))`),
+      { sum: 5, greet: 'Hello, wasm!', inc: 42, fib: 6765, threads: true },
+    )
+    // Only the single-threaded one.
+    rmSync(join(modules, '@acme', 'hello-zig-wasm32-wasi-threads'), { recursive: true })
+    assert.deepEqual(
+      use(`const addon = require('@acme/hello-zig')
+console.log(JSON.stringify({ sum: addon.sum(2, 3), single: ${loaded('wasm32-wasi')} }))`),
+      { sum: 5, single: true },
+    )
+    // A native package for this platform comes first.
+    const host = hostTargetId()
+    if (existsSync(join(project, 'npm', host, `hello-zig.${host}.node`))) {
+      install(tarball(join(project, 'npm', host)).file, `@acme/hello-zig-${host}`)
+      assert.deepEqual(
+        use(`const addon = require('@acme/hello-zig')
+console.log(JSON.stringify({ sum: addon.sum(2, 3), wasm: ${loaded('wasm32-wasi')} }))`),
+        { sum: 5, wasm: false },
+      )
+    }
+    // And nothing at all is an error that says what to install.
+    rmSync(modules, { recursive: true })
+    mkdirSync(modules)
+    install(main.file, '@acme/hello-zig')
+    const none = spawnSync(process.execPath, ['-e', "require('@acme/hello-zig')"], { cwd: consumer, encoding: 'utf8' })
+    assert.notEqual(none.status, 0)
+    assert.match(none.stderr, /no binary found .* nor a WebAssembly build/)
   })
 })

@@ -27,4 +27,16 @@ Project configuration lives in `package.json`:
 }
 ```
 
+`artifacts` writes one package per target under `npm/<target>/`, listed as
+`optionalDependencies` of the main package, and the generated `index.js`
+loads the one that fits the machine. The WebAssembly targets are packaged
+too: `npm/wasm32-wasi/` holds `<name>.wasm32-wasi.wasm` and the loader
+`<name>.wasm32-wasi.cjs` (its `main`), depends on `@emnapi/core` and
+`@emnapi/runtime`, and installs on every platform; `wasm32-wasi-threads`
+adds a worker script and `@emnapi/wasi-threads`. `index.js` tries the native
+binary for the platform first, then `wasm32-wasi-threads`, then
+`wasm32-wasi`. If `build.zig` changes the threaded module's memory bounds
+(`wasm_initial_memory` / `wasm_max_memory`), give the loader the same ones:
+`"napi": { "wasm": { "initialMemory": ..., "maxMemory": ... } }` (bytes).
+
 The `zig` executable is taken from `PATH` (override with `NAPI_ZIG_ZIG`).

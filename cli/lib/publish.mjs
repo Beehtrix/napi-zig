@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
-import { platformPackageName } from './artifacts.mjs'
+import { packageFiles, platformPackageName } from './artifacts.mjs'
 import { run } from './exec.mjs'
 
 /**
@@ -46,13 +46,18 @@ export function publishPlan(project) {
     const manifestPath = join(dir, 'package.json')
     if (!existsSync(manifestPath)) continue
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
-    const binary = binaryName(addonName, findTarget(id))
+    const target = findTarget(id)
+    const binary = binaryName(addonName, target)
     const expectedName = platformPackageName(pkg, id)
     if (manifest.name !== expectedName) problems.push(`npm/${id}: name is ${manifest.name}, expected ${expectedName}`)
     if (manifest.version !== pkg.version) {
       problems.push(`npm/${id}: version ${manifest.version} does not match ${pkg.version} (re-run "napi-zig artifacts")`)
     }
-    if (!existsSync(join(dir, binary))) problems.push(`npm/${id}: ${binary} is missing (build it, then re-run "napi-zig artifacts")`)
+    for (const file of packageFiles(project, target)) {
+      if (!existsSync(join(dir, file))) {
+        problems.push(`npm/${id}: ${file} is missing (${file === binary ? 'build it, then ' : ''}re-run "napi-zig artifacts")`)
+      }
+    }
     if (pkg.optionalDependencies?.[expectedName] !== pkg.version) {
       problems.push(`package.json: optionalDependencies["${expectedName}"] should be "${pkg.version}"`)
     }

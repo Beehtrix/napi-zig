@@ -2,10 +2,17 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
+import { EMNAPI_DEPENDENCIES, EMNAPI_THREADS_DEPENDENCIES, loaderName, wasmLoaderFiles } from './wasm.mjs'
 
 /** The npm package that carries the binary of one target. */
 export function platformPackageName(pkg, id) {
   return `${pkg.name}-${id}`
+}
+
+/** The files of a target's package: the binary, then a wasm loader. */
+export function packageFiles(project, target) {
+  const binary = binaryName(project.addonName, target)
+  return target.wasm ? [binary, ...Object.keys(wasmLoaderFiles(project, target))] : [binary]
 }
 
 /**
@@ -17,6 +24,15 @@ export function platformPackageName(pkg, id) {
  *
  * and lists them as optionalDependencies of the main package, so that
  * `npm install` downloads only the binary matching the user's machine.
+ *
+ * A WebAssembly target's package fits every machine (no `os` or `cpu`):
+ * it holds the `.wasm`, the loader that is its `main` (and, threaded, the
+ * worker script), and depends on emnapi. The generated index.js falls
+ * back to it where no native package fits.
+ *
+ *   npm/wasm32-wasi/package.json     { main: "<name>.wasm32-wasi.cjs", dependencies: { "@emnapi/core", ... } }
+ *   npm/wasm32-wasi/<name>.wasm32-wasi.wasm
+ *   npm/wasm32-wasi/<name>.wasm32-wasi.cjs
  */
 export function artifacts(options) {
   const project = loadProject(resolve(options.cwd ?? '.'))
@@ -35,12 +51,13 @@ export function artifacts(options) {
     const platformPackage = {
       name: platformPackageName(pkg, id),
       version: pkg.version,
-      description: `${pkg.name} prebuilt binary for ${id}`,
+      description: `${pkg.name} prebuilt ${target.wasm ? 'WebAssembly build' : 'binary'} for ${id}`,
       ...(target.os ? { os: [target.os] } : {}),
       ...(target.cpu ? { cpu: target.cpu } : {}),
       ...(target.libc ? { libc: [target.libc] } : {}),
-      main: binary,
-      files: [binary],
+      main: target.wasm ? loaderName(addonName, target) : binary,
+      files: packageFiles(project, target),
+      ...(target.wasm ? { dependencies: target.threads ? EMNAPI_THREADS_DEPENDENCIES : EMNAPI_DEPENDENCIES } : {}),
       license: pkg.license,
       repository: pkg.repository,
       ...(pkg.publishConfig ? { publishConfig: pkg.publishConfig } : {}),
@@ -50,6 +67,10 @@ export function artifacts(options) {
     const source = join(project.dir, binary)
     if (existsSync(source)) copyFileSync(source, join(dir, binary))
     else missing.push(binary)
+    // (Generated afresh: they only depend on the project.)
+    if (target.wasm) {
+      for (const [name, text] of Object.entries(wasmLoaderFiles(project, target))) writeFileSync(join(dir, name), text)
+    }
     created.push(dir)
   }
 

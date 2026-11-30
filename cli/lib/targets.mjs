@@ -16,16 +16,18 @@ export const TARGETS = [
   { id: 'darwin-universal', os: 'darwin', cpu: ['x64', 'arm64'], merge: ['darwin-x64', 'darwin-arm64'] },
   { id: 'win32-x64', os: 'win32', cpu: ['x64'], zig: 'x86_64-windows-gnu' },
   { id: 'win32-arm64', os: 'win32', cpu: ['arm64'], zig: 'aarch64-windows-gnu' },
-  // Experimental: runs anywhere through emnapi; single-threaded.
-  { id: 'wasm32-wasi', zig: 'wasm32-wasi', ext: 'wasm', experimental: true },
-  // The same with threads (shared memory + wasi-threads): Async and
-  // ThreadsafeFunction work.
+  // WebAssembly, loaded through emnapi on any platform: the fallback of the
+  // generated index.js where no native binary fits. Single-threaded...
+  { id: 'wasm32-wasi', zig: 'wasm32-wasi', ext: 'wasm', wasm: true },
+  // ...and with threads (shared memory + wasi-threads): Async,
+  // ThreadsafeFunction and streams work.
   {
     id: 'wasm32-wasi-threads',
     zig: 'wasm32-wasi',
     zigArgs: ['-Dcpu=baseline+atomics+bulk_memory'],
     ext: 'wasm',
-    experimental: true,
+    wasm: true,
+    threads: true,
   },
 ]
 

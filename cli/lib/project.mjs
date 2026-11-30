@@ -23,5 +23,8 @@ export function loadProject(dir) {
     addonName,
     targets: config.targets ?? [],
     dts: config.dts ?? 'index.d.ts',
+    // Memory bounds of the threaded wasm build, if build.zig changes them:
+    // { initialMemory, maxMemory } in bytes.
+    wasm: config.wasm ?? {},
   }
 }

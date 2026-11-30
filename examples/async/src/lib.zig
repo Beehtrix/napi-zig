@@ -680,6 +680,337 @@ pub fn channelStats() ChannelStats {
     };
 }
 
+// --- an async iterator that waits without a thread -------------------------------
+
+var feed_waiting_reads = std.atomic.Value(u32).init(0);
+
+/// What a `Feed` and its reader share: messages pushed from JS (or from
+/// another thread) and the reader's waker.
+const FeedShared = struct {
+    mutex: std.Io.Mutex = .init,
+    messages: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    ended: bool = false,
+    failed: bool = false,
+    /// The reader's waker, while it has one: a waker is only valid until
+    /// its iterator's `deinit` returns, which clears it.
+    waker: ?napi.Waker = null,
+    has_reader: bool = false,
+    /// A `next` returned `.pending` and has not got its message yet.
+    reader_waiting: bool = false,
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn release(shared: *FeedShared) void {
+        if (shared.refs.fetchSub(1, .acq_rel) != 1) return;
+        for (shared.messages.items[shared.head..]) |message| napi.allocator.free(message);
+        shared.messages.deinit(napi.allocator);
+        napi.allocator.destroy(shared);
+    }
+
+    fn setWaiting(shared: *FeedShared, now: bool) void {
+        if (shared.reader_waiting == now) return;
+        shared.reader_waiting = now;
+        _ = if (now) feed_waiting_reads.fetchAdd(1, .monotonic) else feed_waiting_reads.fetchSub(1, .monotonic);
+    }
+
+    /// Any thread. Wakes the reader if it waits.
+    fn push(shared: *FeedShared, text: []const u8) !void {
+        const owned = try napi.allocator.dupe(u8, text);
+        errdefer napi.allocator.free(owned);
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        try shared.messages.append(napi.allocator, owned);
+        if (shared.waker) |waker| waker.wake();
+    }
+
+    fn finish(shared: *FeedShared, failed: bool) void {
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        shared.ended = true;
+        shared.failed = failed;
+        if (shared.waker) |waker| waker.wake();
+    }
+};
+
+/// The consuming end of a `Feed`: `next` returns `.pending` while there is
+/// nothing to read, and whoever pushes calls the waker.
+const FeedReader = struct {
+    shared: *FeedShared,
+
+    pub fn next(self: *FeedReader, alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll(?[]const u8) {
+        const shared = self.shared;
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        shared.waker = waker;
+        if (shared.head == shared.messages.items.len) {
+            if (shared.ended) {
+                shared.setWaiting(false);
+                if (shared.failed) return error.FeedFailed;
+                return .{ .ready = null };
+            }
+            shared.setWaiting(true);
+            return .pending;
+        }
+        shared.setWaiting(false);
+        const message = shared.messages.items[shared.head];
+        shared.head += 1;
+        if (shared.head == shared.messages.items.len) {
+            shared.messages.clearRetainingCapacity();
+            shared.head = 0;
+        }
+        defer napi.allocator.free(message);
+        return .{ .ready = try alloc.dupe(u8, message) };
+    }
+
+    pub fn deinit(self: *FeedReader) void {
+        {
+            self.shared.mutex.lockUncancelable(io);
+            defer self.shared.mutex.unlock(io);
+            self.shared.waker = null;
+            self.shared.has_reader = false;
+            self.shared.setWaiting(false);
+        }
+        self.shared.release();
+        _ = live_async_iterators.fetchSub(1, .monotonic);
+    }
+};
+
+fn pushLater(shared: *FeedShared, text: []u8) void {
+    defer shared.release();
+    defer napi.allocator.free(text);
+    shared.push(text) catch {};
+}
+
+/// Messages pushed from JS, read with `for await` from `reader()`: the
+/// reader's steps wait without holding a pool thread (`napi.Poll`).
+pub const Feed = struct {
+    _shared: *FeedShared,
+
+    pub fn init() !Feed {
+        const shared = try napi.allocator.create(FeedShared);
+        shared.* = .{};
+        return .{ ._shared = shared };
+    }
+
+    pub fn deinit(self: *Feed) void {
+        self._shared.release();
+    }
+
+    pub fn push(self: *Feed, text: []const u8) !void {
+        try self._shared.push(text);
+    }
+
+    /// Pushes from a thread of its own: the wake comes from that thread.
+    pub fn pushFromThread(self: *Feed, text: []const u8) !void {
+        const copy = try napi.allocator.dupe(u8, text);
+        errdefer napi.allocator.free(copy);
+        _ = self._shared.refs.fetchAdd(1, .monotonic);
+        errdefer _ = self._shared.refs.fetchSub(1, .monotonic);
+        try napi.spawnDetached(pushLater, .{ self._shared, copy });
+    }
+
+    /// No more messages: the reader ends once it has read the rest.
+    pub fn end(self: *Feed) void {
+        self._shared.finish(false);
+    }
+
+    /// The reader fails once it has read the rest.
+    pub fn fail(self: *Feed) void {
+        self._shared.finish(true);
+    }
+
+    /// The feed's one reader, reading up to `read_ahead` messages ahead.
+    pub fn reader(self: *Feed, read_ahead: ?u32) !napi.AsyncIterator(FeedReader) {
+        {
+            self._shared.mutex.lockUncancelable(io);
+            defer self._shared.mutex.unlock(io);
+            if (self._shared.has_reader) return error.AlreadyReading;
+            self._shared.has_reader = true;
+        }
+        _ = self._shared.refs.fetchAdd(1, .monotonic);
+        _ = live_async_iterators.fetchAdd(1, .monotonic);
+        return .{ .state = .{ .shared = self._shared }, .read_ahead = read_ahead orelse 0 };
+    }
+};
+
+/// Feed readers whose `next` returned `.pending` and still waits.
+pub fn feedWaitingReads() u32 {
+    return feed_waiting_reads.load(.monotonic);
+}
+
+// --- a sink that waits without a thread --------------------------------------------
+
+var outbox_waiting_writes = std.atomic.Value(u32).init(0);
+var outbox_waiting_closes = std.atomic.Value(u32).init(0);
+var outbox_aborts = std.atomic.Value(u32).init(0);
+
+const OutboxShared = struct {
+    mutex: std.Io.Mutex = .init,
+    capacity: u32,
+    messages: std.ArrayList([]u8) = .empty,
+    head: usize = 0,
+    closed: bool = false,
+    aborted: bool = false,
+    /// The waker of the sink that wrote last: the one `take` makes room
+    /// for. (Each sink's own is only valid until its `deinit` returns.)
+    waker: ?napi.Waker = null,
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn held(shared: *const OutboxShared) usize {
+        return shared.messages.items.len - shared.head;
+    }
+
+    fn release(shared: *OutboxShared) void {
+        if (shared.refs.fetchSub(1, .acq_rel) != 1) return;
+        for (shared.messages.items[shared.head..]) |message| napi.allocator.free(message);
+        shared.messages.deinit(napi.allocator);
+        napi.allocator.destroy(shared);
+    }
+};
+
+fn setFlag(flag: *bool, counter: *std.atomic.Value(u32), now: bool) void {
+    if (flag.* == now) return;
+    flag.* = now;
+    _ = if (now) counter.fetchAdd(1, .monotonic) else counter.fetchSub(1, .monotonic);
+}
+
+/// A sink into a bounded outbox that JS empties with `take()`: a write to
+/// a full outbox and a close before it is empty (a flush) return
+/// `.pending`, and `take` wakes them.
+const OutboxSink = struct {
+    shared: *OutboxShared,
+    /// This sink's step returned `.pending` and still waits (what
+    /// `outboxStats` counts).
+    write_waiting: bool = false,
+    close_waiting: bool = false,
+    /// This sink's waker, once a step has run.
+    waker: ?napi.Waker = null,
+
+    pub fn write(self: *OutboxSink, waker: napi.Waker, message: []const u8) !napi.Poll(void) {
+        if (std.mem.eql(u8, message, "refused")) return error.Refused;
+        const shared = self.shared;
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        if (shared.aborted) return error.Aborted;
+        self.waker = waker;
+        shared.waker = waker;
+        if (shared.held() >= shared.capacity) {
+            setFlag(&self.write_waiting, &outbox_waiting_writes, true);
+            return .pending;
+        }
+        setFlag(&self.write_waiting, &outbox_waiting_writes, false);
+        const owned = try napi.allocator.dupe(u8, message);
+        errdefer napi.allocator.free(owned);
+        try shared.messages.append(napi.allocator, owned);
+        return .{ .ready = {} };
+    }
+
+    /// Done once everything written has been taken.
+    pub fn close(self: *OutboxSink, waker: napi.Waker) !napi.Poll(void) {
+        const shared = self.shared;
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        if (shared.aborted) return error.Aborted;
+        self.waker = waker;
+        shared.waker = waker;
+        if (shared.held() > 0) {
+            setFlag(&self.close_waiting, &outbox_waiting_closes, true);
+            return .pending;
+        }
+        setFlag(&self.close_waiting, &outbox_waiting_closes, false);
+        shared.closed = true;
+        return .{ .ready = {} };
+    }
+
+    pub fn abort(self: *OutboxSink) void {
+        const shared = self.shared;
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        shared.aborted = true;
+        setFlag(&self.write_waiting, &outbox_waiting_writes, false);
+        setFlag(&self.close_waiting, &outbox_waiting_closes, false);
+        _ = outbox_aborts.fetchAdd(1, .monotonic);
+    }
+
+    pub fn deinit(self: *OutboxSink) void {
+        {
+            const shared = self.shared;
+            shared.mutex.lockUncancelable(io);
+            defer shared.mutex.unlock(io);
+            // (Another sink of the outbox may have written since.)
+            if (shared.waker != null and self.waker != null and shared.waker.?.hub == self.waker.?.hub) shared.waker = null;
+            setFlag(&self.write_waiting, &outbox_waiting_writes, false);
+            setFlag(&self.close_waiting, &outbox_waiting_closes, false);
+        }
+        self.shared.release();
+        _ = live_sinks.fetchSub(1, .monotonic);
+    }
+};
+
+/// An outbox of up to `capacity` messages (default 1), filled through
+/// `sink()` and emptied with `take()`.
+pub const Outbox = struct {
+    _shared: *OutboxShared,
+
+    pub fn init(capacity: ?u32) !Outbox {
+        const shared = try napi.allocator.create(OutboxShared);
+        shared.* = .{ .capacity = @max(capacity orelse 1, 1) };
+        return .{ ._shared = shared };
+    }
+
+    pub fn deinit(self: *Outbox) void {
+        self._shared.release();
+    }
+
+    /// A `WritableStream<string>` into the outbox; "refused" fails.
+    pub fn sink(self: *Outbox) napi.Sink(OutboxSink) {
+        _ = self._shared.refs.fetchAdd(1, .monotonic);
+        _ = live_sinks.fetchAdd(1, .monotonic);
+        return .{ .state = .{ .shared = self._shared } };
+    }
+
+    /// The oldest message, if any; makes room for a waiting write.
+    pub fn take(self: *Outbox, alloc: std.mem.Allocator) !?[]const u8 {
+        const shared = self._shared;
+        shared.mutex.lockUncancelable(io);
+        defer shared.mutex.unlock(io);
+        if (shared.held() == 0) return null;
+        const message = shared.messages.items[shared.head];
+        shared.head += 1;
+        if (shared.head == shared.messages.items.len) {
+            shared.messages.clearRetainingCapacity();
+            shared.head = 0;
+        }
+        defer napi.allocator.free(message);
+        if (shared.waker) |waker| waker.wake();
+        return try alloc.dupe(u8, message);
+    }
+
+    /// Whether a sink's close has completed.
+    pub fn closed(self: *Outbox) bool {
+        self._shared.mutex.lockUncancelable(io);
+        defer self._shared.mutex.unlock(io);
+        return self._shared.closed;
+    }
+};
+
+pub const OutboxStats = struct {
+    /// Sinks whose write returned `.pending` and still waits.
+    waiting_writes: u32,
+    /// Sinks whose close returned `.pending` and still waits.
+    waiting_closes: u32,
+    /// `abort` calls so far.
+    aborts: u32,
+};
+
+pub fn outboxStats() OutboxStats {
+    return .{
+        .waiting_writes = outbox_waiting_writes.load(.monotonic),
+        .waiting_closes = outbox_waiting_closes.load(.monotonic),
+        .aborts = outbox_aborts.load(.monotonic),
+    };
+}
+
 comptime {
     napi.module(@This());
 }

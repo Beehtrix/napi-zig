@@ -5,6 +5,57 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.6.0]
+
+### Added
+- **`napi.Poll` for `AsyncIterator` and `Sink`**: an async iterator's
+  `next(self, [allocator,] waker) !napi.Poll(?Item)` and a sink's
+  `write(self, [allocator,] waker, chunk) !napi.Poll(void)` may return
+  `.pending` and give their pool thread back until `waker.wake()`, like
+  the concurrent duplex; `close(self, [allocator,] waker) !napi.Poll(void)`
+  may wait too (a flush), in a sink and in a concurrent duplex.
+  `return()` ends a parked iterator step, and collecting an iterator ends
+  a parked read-ahead step nobody waits for; `writer.abort()` ends a
+  parked write or close at once. Examples: `Feed` (an async iterator fed
+  from JS or another thread) and `Outbox` (a sink whose writes wait for
+  room and whose close waits for the flush) in `examples/async`, also run
+  on threaded WebAssembly, with more waiting iterators and sinks than
+  pool threads, also in a process with `UV_THREADPOOL_SIZE=2`.
+  (Experimental.)
+- **WebAssembly packages in the CLI**: `napi-zig build` writes a wasm
+  target's loader next to the `.wasm` (`<name>.<target>.cjs`, plus a
+  worker script when threaded), `napi-zig artifacts` lays out
+  `npm/wasm32-wasi[-threads]/` - the `.wasm`, the loader as `main`,
+  emnapi as dependencies, installable on every platform - and `publish`
+  checks it; the generated `index.js` loads the native binary for the
+  platform if there is one, then `wasm32-wasi-threads`, then
+  `wasm32-wasi`. `"napi": { "wasm": { "initialMemory", "maxMemory" } }`
+  matches the threaded loader to changed memory bounds. An end-to-end
+  test builds, packs, installs and loads the packages under Node.js.
+- Compile errors for misuse of `napi.Poll` in async iterators and sinks
+  (`Poll` without a `Waker`, a `Waker` without `Poll`, a `close` that
+  produces a value).
+
+### Changed
+- **Stable**: steps of a concurrent duplex that wait without a thread
+  (`napi.Poll`, `napi.Waker`), unchanged since 1.5, and the CLI's
+  `wasm32-wasi` / `wasm32-wasi-threads` target ids.
+- A write or close in flight - running or parked - when a stream is torn
+  down by an error, `writer.abort(reason)` or `readable.cancel(reason)`
+  rejects with that reason when it fails or is cut short, rather than
+  with a generic `Aborted` error or the error the step returned once the
+  teardown woke it. A queued write of a transform whose readable side was
+  cancelled rejects with the cancel reason instead of `ReadableCancelled`.
+- `napi-zig targets` notes the wasm targets as "any platform, through
+  emnapi" instead of "experimental".
+
+### Fixed
+- `writer.abort()` on a concurrent duplex whose write was blocked (or
+  parked) waited forever: the WHATWG streams only call the sink's `abort`
+  once the write in flight is over, and the write only ended when `abort`
+  woke it. The engine now tears the stream down as `abort()` is called
+  (through the controller's `signal`).
+
 ## [1.5.0]
 
 ### Added

@@ -1,7 +1,9 @@
 //! `Poll(T)` and `Waker`: stream steps that wait without holding a thread.
 //!
-//! A step of a concurrent `napi.Duplex` (`next`, `write`) that has nothing
-//! to do yet can return `.pending` instead of blocking its pool thread,
+//! A step of a concurrent `napi.Duplex` (`next`, `write`, `close`), of a
+//! `napi.Sink` (`write`, `close`) or of a `napi.AsyncIterator` (`next`)
+//! that has nothing to do yet can return `.pending` instead of blocking
+//! its pool thread,
 //! after arranging for `waker.wake()` to be called - from any thread - once
 //! it may be able to make progress. The engine then runs the step again.
 //!
@@ -30,7 +32,8 @@ const InstanceData = env_mod.InstanceData;
 
 /// What a step that may wait returns: `.ready` with what the blocking form
 /// would have returned, or `.pending` to be run again after a wake.
-/// (1.5, experimental)
+/// (1.5; stable from 1.6 in a concurrent duplex, experimental in
+/// `AsyncIterator` and `Sink` and for `close`)
 pub fn Poll(comptime T: type) type {
     return union(enum) {
         ready: T,
@@ -46,12 +49,12 @@ pub fn isPoll(comptime T: type) bool {
     return @typeInfo(T) == .@"union" and @hasDecl(T, "napi_poll") and T == Poll(T.napi_poll);
 }
 
-/// Wakes the steps of one stream that returned `.pending`. Received as a
-/// parameter by `next` / `write` (after the allocator, if any); the same
-/// value every time for a given stream, so it can be stored once. Callable
-/// from any thread, any number of times, cheap when nothing waits - until
-/// the value's `deinit` returns (that is when the stream's memory goes).
-/// (1.5, experimental)
+/// Wakes the steps of one stream (or async iterator) that returned
+/// `.pending`. Received as a parameter by `next` / `write` / `close` (after
+/// the allocator, if any); the same value every time for a given stream,
+/// so it can be stored once. Callable from any thread, any number of
+/// times, cheap when nothing waits - until the value's `deinit` returns
+/// (that is when the stream's memory goes). (1.5; stable from 1.6)
 pub const Waker = struct {
     hub: *Hub,
 

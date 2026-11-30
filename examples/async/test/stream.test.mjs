@@ -415,16 +415,34 @@ describe('concurrent Duplex', () => {
       await assert.rejects(waiting, /gone/)
     }
     {
-      // A write waiting for room, and the readable side is cancelled.
+      // A write waiting for room, and the readable side is cancelled: the
+      // write fails because abort woke it, and reports why.
       const { readable, writable } = addon.pipe(1)
       const writer = writable.getWriter()
       await writer.write('a')
       const waiting = writer.write('b')
-      await readable.cancel(new Error('enough'))
-      await assert.rejects(waiting)
-      await assert.rejects(writer.write('c'), /enough/)
+      const reason = new Error('enough')
+      const rejected = assert.rejects(waiting, (err) => err === reason)
+      await readable.cancel(reason)
+      await rejected
+      await assert.rejects(writer.write('c'), (err) => err === reason)
     }
-    assert.equal(addon.pipeStats().aborts, 2)
+    {
+      // A write waiting for room, and the writable side is aborted: the
+      // streams only call the sink's abort once the write is over, so the
+      // stream is torn down as abort() is called.
+      const { readable, writable } = addon.pipe(1)
+      const writer = writable.getWriter()
+      const reader = readable.getReader()
+      await writer.write('a')
+      const waiting = writer.write('b')
+      const reason = new Error('stop')
+      const aborting = writer.abort(reason)
+      await assert.rejects(waiting, (err) => err === reason)
+      await aborting
+      await assert.rejects(reader.read(), (err) => err === reason)
+    }
+    assert.equal(addon.pipeStats().aborts, 3)
     {
       const duplex = Duplex.fromWeb(addon.pipe(), { objectMode: true })
       duplex.write('a')
@@ -530,6 +548,11 @@ describe('concurrent Duplex whose steps wait without a thread (napi.Poll)', () =
     assert.deepEqual(report.received, Array.from({ length: 8 }, (_, i) => `r${i}`))
     assert.deepEqual(report.drained, Array.from({ length: 8 }, (_, i) => [`a${i}`, `b${i}`]).flat())
     assert.ok(report.ended)
+    // The same for async iterators and sinks.
+    assert.equal(report.fibWhileIterating, 6765)
+    assert.deepEqual(report.fed, Array.from({ length: 8 }, (_, i) => `f${i}`))
+    assert.equal(report.fibWhileSinking, 6765)
+    assert.deepEqual(report.flushed, Array.from({ length: 8 }, (_, i) => [`x${i}`, `y${i}`]).flat())
     // (And it exited by itself: nothing stayed parked.)
   })
 
@@ -601,19 +624,47 @@ describe('concurrent Duplex whose steps wait without a thread (napi.Poll)', () =
       await assert.rejects(waiting, /gone/)
     }
     {
-      // Cancelling the readable ends a parked write.
+      // Cancelling the readable ends a parked write, with the reason.
       const { readable, writable } = addon.channel(1)
       const writer = writable.getWriter()
       await writer.write('a')
       const waiting = writer.write('b')
       await eventually(() => addon.channelStats().waitingWrites >= 1, 'the write is parked')
-      await readable.cancel(new Error('enough'))
-      // (With the reason, if it was parked; if it was still returning
-      // .pending, with an Aborted error.)
-      await assert.rejects(waiting)
-      await assert.rejects(writer.write('c'), /enough/)
+      const reason = new Error('enough')
+      const rejected = assert.rejects(waiting, (err) => err === reason)
+      await readable.cancel(reason)
+      await rejected
+      await assert.rejects(writer.write('c'), (err) => err === reason)
     }
-    assert.equal(addon.channelStats().aborts - abortsBefore, 4, 'abort runs on every teardown')
+    {
+      // The same while the write is still running: whether it returns
+      // .pending or fails because abort ran, it reports the reason.
+      for (let i = 0; i < 20; i++) {
+        const { readable, writable } = addon.channel(1)
+        const writer = writable.getWriter()
+        await writer.write('a')
+        const waiting = writer.write('b')
+        const reason = new Error(`enough ${i}`)
+        const rejected = assert.rejects(waiting, (err) => err === reason)
+        await readable.cancel(reason)
+        await rejected
+      }
+    }
+    {
+      // Aborting the writable ends a parked write, with the reason.
+      const { readable, writable } = addon.channel(1)
+      const writer = writable.getWriter()
+      const reader = readable.getReader()
+      await writer.write('a')
+      const waiting = writer.write('b')
+      await eventually(() => addon.channelStats().waitingWrites >= 1, 'the write is parked')
+      const reason = new Error('stop')
+      const rejected = assert.rejects(waiting, (err) => err === reason)
+      await writer.abort(reason)
+      await rejected
+      await assert.rejects(reader.read(), (err) => err === reason)
+    }
+    assert.equal(addon.channelStats().aborts - abortsBefore, 25, 'abort runs on every teardown')
     assert.deepEqual([addon.channelStats().waitingReads, addon.channelStats().waitingWrites], [0, 0])
   })
 
@@ -667,6 +718,347 @@ describe('concurrent Duplex whose steps wait without a thread (napi.Poll)', () =
         await writer.write('x')
         await reading
         await writer.close()
+      }
+    })()
+    assert.ok(await collectUntil(() => addon.liveSinks() <= before), `live=${addon.liveSinks()} before=${before}`)
+    assert.equal(await addon.fibAsync(10), 55)
+  })
+})
+
+describe('AsyncIterator whose steps wait without a thread (napi.Poll)', () => {
+  test('a step waits for a push, from JS or from another thread', async () => {
+    const feed = new addon.Feed()
+    const it = feed.reader()
+    const base = addon.feedWaitingReads()
+    const first = it.next()
+    await eventually(() => addon.feedWaitingReads() === base + 1, 'the read is parked')
+    feed.push('a')
+    assert.deepEqual(await first, { value: 'a', done: false })
+    const second = it.next()
+    await eventually(() => addon.feedWaitingReads() === base + 1, 'the read is parked')
+    feed.pushFromThread('b')
+    assert.deepEqual(await second, { value: 'b', done: false })
+    // Pushed before the read: no waiting at all.
+    feed.push('c')
+    feed.push('d')
+    const third = it.next()
+    feed.end()
+    assert.deepEqual(await third, { value: 'c', done: false })
+    const rest = []
+    for await (const message of it) rest.push(message)
+    assert.deepEqual(rest, ['d'])
+    assert.equal(addon.feedWaitingReads(), base)
+    assert.throws(() => feed.reader(), { code: 'AlreadyReading' })
+  })
+
+  test('read-ahead parks, an error comes in order', async () => {
+    const feed = new addon.Feed()
+    const it = feed.reader(4)
+    const base = addon.feedWaitingReads()
+    feed.push('a')
+    assert.deepEqual(await it.next(), { value: 'a', done: false })
+    // The producer runs ahead and parks on the empty feed.
+    await eventually(() => addon.feedWaitingReads() === base + 1, 'the read-ahead step is parked')
+    feed.push('b')
+    feed.push('c')
+    assert.deepEqual(await it.next(), { value: 'b', done: false })
+    assert.deepEqual(await it.next(), { value: 'c', done: false })
+    feed.push('d')
+    feed.fail()
+    assert.deepEqual(await it.next(), { value: 'd', done: false })
+    await assert.rejects(it.next(), { code: 'FeedFailed' })
+    assert.deepEqual(await it.next(), { value: undefined, done: true })
+  })
+
+  test('more waiting iterators than pool threads all progress', async () => {
+    const count = 32
+    const feeds = Array.from({ length: count }, () => new addon.Feed())
+    const iterators = feeds.map((feed) => feed.reader())
+    const base = addon.feedWaitingReads()
+    const reads = iterators.map((it) => it.next())
+    await eventually(() => addon.feedWaitingReads() - base === count, 'every read is parked')
+    assert.equal(await addon.fibAsync(15), 610, 'the pool is free while they wait')
+    // (A few wakes from threads of their own: on threaded wasm each is a
+    // Web Worker.)
+    feeds.forEach((feed, i) => (i % 8 ? feed.push(`m${i}`) : feed.pushFromThread(`m${i}`)))
+    assert.deepEqual((await Promise.all(reads)).map((r) => r.value), feeds.map((_, i) => `m${i}`))
+    for (const feed of feeds) feed.end()
+    assert.ok((await Promise.all(iterators.map((it) => it.next()))).every((r) => r.done))
+  })
+
+  test('return() ends a parked step', async () => {
+    {
+      const feed = new addon.Feed()
+      const it = feed.reader()
+      const waiting = it.next()
+      await eventually(() => addon.feedWaitingReads() >= 1, 'the read is parked')
+      assert.deepEqual(await it.return(), { value: undefined, done: true })
+      assert.deepEqual(await waiting, { value: undefined, done: true })
+      assert.deepEqual(await it.next(), { value: undefined, done: true })
+      // Nothing runs the step again.
+      feed.push('late')
+      for (let i = 0; i < 10; i++) await turn()
+      assert.deepEqual(await it.next(), { value: undefined, done: true })
+    }
+    {
+      // `break` out of for await, with a read-ahead step parked.
+      const feed = new addon.Feed()
+      const it = feed.reader(2)
+      feed.push('x')
+      feed.push('stop')
+      const seen = []
+      for await (const message of it) {
+        seen.push(message)
+        if (message === 'stop') {
+          await eventually(() => addon.feedWaitingReads() >= 1, 'the read-ahead step is parked')
+          break
+        }
+      }
+      assert.deepEqual(seen, ['x', 'stop'])
+      assert.deepEqual(await it.next(), { value: undefined, done: true })
+    }
+    {
+      // Readable.from(it).destroy() while a read is parked.
+      const feed = new addon.Feed()
+      const it = feed.reader()
+      const readable = Readable.from(it)
+      readable.on('data', () => {})
+      await eventually(() => addon.feedWaitingReads() >= 1, 'the read is parked')
+      readable.destroy()
+      await new Promise((resolve) => readable.once('close', resolve))
+      assert.deepEqual(await it.next(), { value: undefined, done: true })
+    }
+    if (typeof ReadableStream.from === 'function') {
+      // ReadableStream.from(it), cancelled while a read is parked.
+      const feed = new addon.Feed()
+      const it = feed.reader()
+      const reader = ReadableStream.from(it).getReader()
+      const waiting = reader.read()
+      await eventually(() => addon.feedWaitingReads() >= 1, 'the read is parked')
+      await reader.cancel(new Error('enough'))
+      assert.deepEqual(await waiting, { value: undefined, done: true })
+      assert.deepEqual(await it.next(), { value: undefined, done: true })
+    }
+  })
+
+  test('a parked read keeps its iterator alive', async () => {
+    const feed = new addon.Feed()
+    let received
+    const arrived = new Promise((resolve) => { received = resolve })
+    ;(() => {
+      // Only the pending step leads to this iterator.
+      feed.reader().next().then(({ value }) => received(value))
+    })()
+    await eventually(() => addon.feedWaitingReads() >= 1, 'the read is parked')
+    for (let i = 0; i < 10; i++) {
+      gc()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    feed.push('late')
+    assert.equal(await arrived, 'late')
+  })
+
+  test('abandoned iterators are released', async () => {
+    await collectUntil(() => addon.liveAsyncIterators() === 0)
+    const before = addon.liveAsyncIterators()
+    await (async () => {
+      // Never read.
+      for (let i = 0; i < 10; i++) new addon.Feed().reader()
+      // Read to the end.
+      for (let i = 0; i < 10; i++) {
+        const feed = new addon.Feed()
+        const it = feed.reader()
+        feed.push('a')
+        feed.end()
+        for await (const message of it) assert.equal(message, 'a')
+      }
+      // A parked read, ended by return().
+      for (let i = 0; i < 10; i++) {
+        const it = new addon.Feed().reader()
+        const waiting = it.next()
+        await eventually(() => addon.feedWaitingReads() >= 1, 'the read is parked')
+        await it.return()
+        await waiting
+      }
+      // A parked read-ahead step that nobody waits for: collecting the
+      // iterator ends it.
+      for (let i = 0; i < 10; i++) {
+        const feed = new addon.Feed()
+        const it = feed.reader(1)
+        feed.push('a')
+        assert.deepEqual(await it.next(), { value: 'a', done: false })
+        await eventually(() => addon.feedWaitingReads() >= 1, 'the read-ahead step is parked')
+      }
+    })()
+    assert.ok(await collectUntil(() => addon.liveAsyncIterators() <= before && addon.feedWaitingReads() === 0),
+      `live=${addon.liveAsyncIterators()} before=${before} waiting=${addon.feedWaitingReads()}`)
+    assert.equal(await addon.fibAsync(10), 55)
+  })
+})
+
+describe('Sink whose steps wait without a thread (napi.Poll)', () => {
+  test('writes wait for room, close waits for the flush', async () => {
+    const outbox = new addon.Outbox(1)
+    const base = addon.outboxStats()
+    const writer = outbox.sink().getWriter()
+    await writer.write('a')
+    const blocked = writer.write('b')
+    await eventually(() => addon.outboxStats().waitingWrites === base.waitingWrites + 1, 'the write is parked')
+    assert.equal(outbox.take(), 'a')
+    await blocked
+    const closing = writer.close()
+    await eventually(() => addon.outboxStats().waitingCloses === base.waitingCloses + 1, 'the close is parked')
+    assert.equal(outbox.closed(), false)
+    assert.equal(outbox.take(), 'b')
+    await closing
+    assert.equal(outbox.closed(), true)
+    assert.equal(outbox.take(), null)
+  })
+
+  test('stream.pipeline into a sink that waits', async () => {
+    const outbox = new addon.Outbox(2)
+    const taken = []
+    const draining = (async () => {
+      while (!outbox.closed()) {
+        const message = outbox.take()
+        if (message === null) await turn()
+        else taken.push(message)
+      }
+    })()
+    const messages = Array.from({ length: 50 }, (_, i) => `m${i}`)
+    await pipeline(Readable.from(messages), outbox.sink())
+    await draining
+    assert.deepEqual(taken, messages)
+  })
+
+  test('more waiting sinks than pool threads all progress', async () => {
+    const count = 32
+    const outboxes = Array.from({ length: count }, () => new addon.Outbox(1))
+    const writers = outboxes.map((outbox) => outbox.sink().getWriter())
+    await Promise.all(writers.map((writer, i) => writer.write(`a${i}`)))
+    const base = addon.outboxStats().waitingWrites
+    const writes = writers.map((writer, i) => writer.write(`b${i}`))
+    await eventually(() => addon.outboxStats().waitingWrites - base === count, 'every write is parked')
+    assert.equal(await addon.fibAsync(15), 610, 'the pool is free while they wait')
+    assert.deepEqual(outboxes.map((outbox) => outbox.take()), outboxes.map((_, i) => `a${i}`))
+    await Promise.all(writes)
+    const closes = writers.map((writer) => writer.close())
+    assert.deepEqual(outboxes.map((outbox) => outbox.take()), outboxes.map((_, i) => `b${i}`))
+    await Promise.all(closes)
+  })
+
+  test('errors and abort end parked steps, with the reason', async () => {
+    const abortsBefore = addon.outboxStats().aborts
+    {
+      const writer = new addon.Outbox().sink().getWriter()
+      await assert.rejects(writer.write('refused'), { code: 'Refused' })
+      await assert.rejects(writer.closed, { code: 'Refused' })
+    }
+    {
+      // A parked write, and the writer aborts: the write reports why, then
+      // the sink's abort runs.
+      const outbox = new addon.Outbox(1)
+      const writer = outbox.sink().getWriter()
+      await writer.write('a')
+      const waiting = writer.write('b')
+      await eventually(() => addon.outboxStats().waitingWrites >= 1, 'the write is parked')
+      const reason = new Error('stop')
+      const rejected = assert.rejects(waiting, (err) => err === reason)
+      await writer.abort(reason)
+      await rejected
+      await assert.rejects(writer.closed, (err) => err === reason)
+    }
+    {
+      // A parked close (a flush), and the writer aborts.
+      const outbox = new addon.Outbox(1)
+      const writer = outbox.sink().getWriter()
+      await writer.write('a')
+      const closing = writer.close()
+      await eventually(() => addon.outboxStats().waitingCloses >= 1, 'the close is parked')
+      const reason = new Error('give up')
+      const rejected = assert.rejects(closing, (err) => err === reason)
+      // (A close that fails rejects the pending abort with its error, and
+      // the streams call the sink's abort no more.)
+      await assert.rejects(writer.abort(reason), (err) => err === reason)
+      await rejected
+      assert.equal(outbox.closed(), false)
+    }
+    {
+      // The same while the write still runs, many times over: it reports
+      // the reason whether it returns .pending or fails on the abort.
+      for (let i = 0; i < 20; i++) {
+        const outbox = new addon.Outbox(1)
+        const writer = outbox.sink().getWriter()
+        await writer.write('a')
+        const waiting = writer.write('b')
+        const reason = new Error(`stop ${i}`)
+        const rejected = assert.rejects(waiting, (err) => err === reason)
+        await writer.abort(reason)
+        await rejected
+      }
+    }
+    {
+      // A Node.js Writable over the sink, destroyed while a write is parked.
+      const outbox = new addon.Outbox(1)
+      const node = Writable.fromWeb(outbox.sink(), { objectMode: true })
+      node.on('error', () => {})
+      node.write('a')
+      node.write('b')
+      await eventually(() => addon.outboxStats().waitingWrites >= 1, 'the write is parked')
+      node.destroy(new Error('stop'))
+      await new Promise((resolve) => node.once('close', resolve))
+    }
+    await eventually(() => addon.outboxStats().aborts - abortsBefore === 22, `aborts ${addon.outboxStats().aborts - abortsBefore}`)
+    await eventually(() => addon.outboxStats().waitingWrites === 0, 'no write waits')
+  })
+
+  test('a parked write keeps its sink alive', async () => {
+    const outbox = new addon.Outbox(1)
+    const written = (() => {
+      const writer = outbox.sink().getWriter()
+      writer.write('a')
+      // Only the pending step leads to this writer.
+      return writer.write('b').then(() => 'written')
+    })()
+    await eventually(() => addon.outboxStats().waitingWrites >= 1, 'the write is parked')
+    for (let i = 0; i < 10; i++) {
+      gc()
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal(outbox.take(), 'a')
+    assert.equal(await written, 'written')
+    assert.equal(outbox.take(), 'b')
+  })
+
+  test('abandoned sinks are released', async () => {
+    await collectUntil(() => addon.liveSinks() === 0)
+    const before = addon.liveSinks()
+    await (async () => {
+      const outbox = new addon.Outbox(1)
+      // Never written.
+      for (let i = 0; i < 10; i++) outbox.sink()
+      // Written and closed, after waiting.
+      for (let i = 0; i < 10; i++) {
+        const writer = outbox.sink().getWriter()
+        await writer.write('a')
+        const second = writer.write('b')
+        await eventually(() => addon.outboxStats().waitingWrites >= 1, 'the write is parked')
+        outbox.take()
+        await second
+        const closing = writer.close()
+        await eventually(() => addon.outboxStats().waitingCloses >= 1, 'the close is parked')
+        outbox.take()
+        await closing
+      }
+      // A parked write, aborted.
+      for (let i = 0; i < 10; i++) {
+        const writer = new addon.Outbox(1).sink().getWriter()
+        await writer.write('a')
+        const waiting = writer.write('b')
+        await eventually(() => addon.outboxStats().waitingWrites >= 1, 'the write is parked')
+        const settled = waiting.catch(() => {})
+        await writer.abort(new Error('stop'))
+        await settled
       }
     })()
     assert.ok(await collectUntil(() => addon.liveSinks() <= before), `live=${addon.liveSinks()} before=${before}`)

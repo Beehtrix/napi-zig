@@ -4,6 +4,7 @@ import { loadProject } from './project.mjs'
 import { DEFAULT_GLIBC, binaryName, findTarget, hostTargetId, zigTriple } from './targets.mjs'
 import { createUniversal } from './macho.mjs'
 import { run, zigExe } from './exec.mjs'
+import { wasmLoaderFiles } from './wasm.mjs'
 
 const OPTIMIZE_MODES = { debug: 'debug', safe: 'safe', fast: 'fast', small: 'small' }
 // Spellings used by Zig before 0.17.
@@ -77,6 +78,13 @@ export function build(options) {
       }
       copyFileSync(source, dest)
       built.push(dest)
+      // A wasm build comes with the JavaScript that loads it.
+      if (target.wasm) {
+        for (const [name, text] of Object.entries(wasmLoaderFiles(project, target))) {
+          writeFileSync(join(outDir, name), text)
+          built.push(join(outDir, name))
+        }
+      }
 
       const dts = join(prefix, project.dts)
       if (existsSync(dts)) copyFileSync(dts, join(outDir, project.dts))

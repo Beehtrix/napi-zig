@@ -203,7 +203,19 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         },
         .{
             .file = "poll_transform.zig",
-            .expected = "napi: poll_transform.Upper: steps that return napi.Poll need a concurrent duplex (pub const napi_duplex = .concurrent;)",
+            .expected = "napi: poll_transform.Upper: steps that return napi.Poll need a napi.Sink or a concurrent duplex (pub const napi_duplex = .concurrent;)",
+        },
+        .{
+            .file = "poll_iterator_without_waker.zig",
+            .expected = "napi.AsyncIterator: poll_iterator_without_waker.Ticks.next returns napi.Poll, so it must take a napi.Waker (after the allocator, if any) to be woken with",
+        },
+        .{
+            .file = "waker_without_poll.zig",
+            .expected = "napi: waker_without_poll.Log.write takes a napi.Waker, so it must return napi.Poll(...) (.pending until woken)",
+        },
+        .{
+            .file = "poll_close_value.zig",
+            .expected = "napi: poll_close_value.Log.close must return napi.Poll(void)",
         },
         .{
             .file = "poll_without_waker.zig",

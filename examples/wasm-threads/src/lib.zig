@@ -319,6 +319,98 @@ pub fn mailboxesWaiting() u32 {
     return mailboxes_waiting.load(.monotonic);
 }
 
+// --- an async iterator that waits without a thread --------------------------------
+
+/// Bell iterators whose `next` returned `.pending` and still waits.
+var bells_waiting = std.atomic.Value(u32).init(0);
+
+const BellShared = struct {
+    signal: Signal = .{},
+    rings: u32 = 0,
+    /// The iterator's waker; cleared by its `deinit`, after which the waker
+    /// may not be used.
+    waker: ?napi.Waker = null,
+    waiting: bool = false,
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn release(shared: *BellShared) void {
+        if (shared.refs.fetchSub(1, .acq_rel) == 1) napi.allocator.destroy(shared);
+    }
+
+    fn setWaiting(shared: *BellShared, now: bool) void {
+        if (shared.waiting == now) return;
+        shared.waiting = now;
+        _ = if (now) bells_waiting.fetchAdd(1, .monotonic) else bells_waiting.fetchSub(1, .monotonic);
+    }
+};
+
+/// Yields 1, 2, ... `count`, one per `ring()`; `next` waits for a ring
+/// without holding a pool thread.
+const Rings = struct {
+    shared: *BellShared,
+    /// Rings of the bell answered so far (the bell's count when it began).
+    seen: u32,
+    taken: u32 = 0,
+    count: u32,
+
+    pub fn next(self: *Rings, waker: napi.Waker) napi.Poll(?u32) {
+        if (self.taken == self.count) return .{ .ready = null };
+        const shared = self.shared;
+        shared.signal.lock();
+        defer shared.signal.unlock();
+        shared.waker = waker;
+        if (shared.rings == self.seen) {
+            shared.setWaiting(true);
+            return .pending;
+        }
+        shared.setWaiting(false);
+        self.seen += 1;
+        self.taken += 1;
+        return .{ .ready = self.taken };
+    }
+
+    pub fn deinit(self: *Rings) void {
+        self.shared.signal.lock();
+        self.shared.waker = null;
+        self.shared.setWaiting(false);
+        self.shared.signal.unlock();
+        self.shared.release();
+    }
+};
+
+/// A doorbell: `rings(n)` is an async iterator that waits for `ring()`.
+pub const Bell = struct {
+    _shared: *BellShared,
+
+    pub fn init() !Bell {
+        const shared = try napi.allocator.create(BellShared);
+        shared.* = .{};
+        return .{ ._shared = shared };
+    }
+
+    pub fn deinit(self: *Bell) void {
+        self._shared.release();
+    }
+
+    pub fn ring(self: *Bell) void {
+        self._shared.signal.lock();
+        defer self._shared.signal.unlock();
+        self._shared.rings += 1;
+        if (self._shared.waker) |waker| waker.wake();
+    }
+
+    /// The bell's iterator (one at a time), ending after `count` rings.
+    pub fn rings(self: *Bell, count: u32) napi.AsyncIterator(Rings) {
+        _ = self._shared.refs.fetchAdd(1, .monotonic);
+        return .{ .state = .{ .shared = self._shared, .seen = self._shared.rings, .count = count } };
+    }
+};
+
+/// How many bell iterators are parked.
+pub fn bellsWaiting() u32 {
+    return bells_waiting.load(.monotonic);
+}
+
 // --- ThreadsafeFunction from the pool -------------------------------------------
 
 /// Distinct threads that ran a pooled countdown.
