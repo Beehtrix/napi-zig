@@ -1,14 +1,15 @@
 import { test, describe, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fingerprint, zigName } from '../lib/new.mjs'
 import { optimizeMode } from '../lib/build.mjs'
 import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
+import { npmCommand } from '../lib/publish.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const cli = resolve(here, '..', 'bin', 'napi-zig.mjs')
@@ -51,7 +52,12 @@ describe('napi-zig', () => {
   let project
 
   before(() => {
-    tmp = mkdtempSync(join(tmpdir(), 'napi-zig-cli-'))
+    // The project depends on this checkout by relative path, which must
+    // stay on one drive on Windows (CI checks out to D:, TEMP is on C:).
+    const sameDrive = process.platform !== 'win32' || parse(tmpdir()).root.toLowerCase() === parse(repo).root.toLowerCase()
+    const base = sameDrive ? tmpdir() : join(repo, '.zig-cache')
+    mkdirSync(base, { recursive: true })
+    tmp = mkdtempSync(join(base, 'napi-zig-cli-'))
     project = join(tmp, 'hello-zig')
   })
   after(() => rmSync(tmp, { recursive: true, force: true }))
@@ -173,14 +179,16 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
 
     const result = napiZig(['publish', '--dry-run', '--tag', 'next'], project, { NAPI_ZIG_NPM: fakeNpm })
     assert.equal(result.status, 0, result.output)
-    assert.match(result.stdout, /dry run complete, 3 packages checked, nothing was uploaded/)
+    // The host package plus win32-x64; one package when the host is win32-x64.
+    const platforms = readdirSync(join(project, 'npm')).length
+    const total = platforms + 1
+    assert.match(result.stdout, new RegExp(`dry run complete, ${total} packages checked, nothing was uploaded`))
 
     const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
-    assert.equal(calls.length, 3)
+    assert.equal(calls.length, total)
     for (const call of calls) assert.deepEqual(call.args, ['publish', '--access', 'public', '--tag', 'next', '--dry-run'])
-    assert.match(calls[0].cwd, /npm[\\/]/)
-    assert.match(calls[1].cwd, /npm[\\/]/)
-    assert.ok(calls[2].cwd.endsWith('hello-zig'), 'the main package goes last')
+    for (const call of calls.slice(0, -1)) assert.match(call.cwd, /npm[\\/]/)
+    assert.ok(calls.at(-1).cwd.endsWith('hello-zig'), 'the main package goes last')
   })
 
   test('publish stops at the first failing package', () => {
@@ -192,8 +200,12 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     assert.match(result.stderr, /exited with code 1/)
   })
 
-  test('npm pack sees the right files', { skip: spawnSync('npm', ['--version']).status !== 0 && 'npm not found' }, () => {
-    const pack = (cwd) => JSON.parse(spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd, encoding: 'utf8' }).stdout)[0]
+  const npm = (args, options = {}) => {
+    const [command, argv, spawnOptions] = npmCommand(args)
+    return spawnSync(command, argv, { ...spawnOptions, ...options, encoding: 'utf8' })
+  }
+  test('npm pack sees the right files', { skip: npm(['--version']).status !== 0 && 'npm not found' }, () => {
+    const pack = (cwd) => JSON.parse(npm(['pack', '--dry-run', '--json'], { cwd }).stdout)[0]
     const host = hostTargetId()
     const platform = pack(join(project, 'npm', host))
     assert.equal(platform.name, `@acme/hello-zig-${host}`)

@@ -1,12 +1,31 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
 import { platformPackageName } from './artifacts.mjs'
 import { run } from './exec.mjs'
 
-export function npmExe() {
-  return process.env.NAPI_ZIG_NPM ?? (process.platform === 'win32' ? 'npm.cmd' : 'npm')
+/**
+ * How to start npm with `args`, as `[command, argv, spawnOptions]`.
+ *
+ * Node cannot spawn `npm.cmd` (or a script file) directly on Windows, so a
+ * JavaScript entry point (`NAPI_ZIG_NPM=path/to/npm-cli.js`, or the npm that
+ * ships next to the running node) is started with this node; only as a last
+ * resort does Windows go through the shell, with every argument quoted.
+ */
+export function npmCommand(args) {
+  const isScript = (file) => /\.[cm]?js$/i.test(file)
+  const override = process.env.NAPI_ZIG_NPM
+  if (override) {
+    return isScript(override) ? [process.execPath, [override, ...args], {}] : [override, args, {}]
+  }
+  if (process.platform !== 'win32') return ['npm', args, {}]
+  const bundled = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  if (existsSync(bundled)) return [process.execPath, [bundled, ...args], {}]
+  for (const arg of args) {
+    if (/["%^&|<>!\r\n]/.test(arg)) throw new Error(`cannot pass ${JSON.stringify(arg)} to npm.cmd safely`)
+  }
+  return ['npm.cmd', args.map((arg) => `"${arg}"`), { shell: true }]
 }
 
 /**
@@ -63,7 +82,8 @@ export function publish(options) {
 
   for (const dir of dirs) {
     console.log(`napi-zig: ${options.dryRun ? '[dry run] ' : ''}npm ${args.join(' ')}  (in ${dir})`)
-    run(npmExe(), args, { cwd: dir })
+    const [command, argv, spawnOptions] = npmCommand(args)
+    run(command, argv, { ...spawnOptions, cwd: dir })
   }
   console.log(
     options.dryRun
