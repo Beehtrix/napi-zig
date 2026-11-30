@@ -122,6 +122,36 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     await assert.rejects(other.writable.getWriter().write('x'), /stop/)
   })
 
+  await t.test('more waiting duplexes than pool threads (napi.Poll)', async () => {
+    // Six reads wait at once on a pool of two threads: they return
+    // .pending instead of blocking, so the pool stays free.
+    const count = 6
+    const boxes = Array.from({ length: count }, () => addon.mailbox())
+    const readers = boxes.map((box) => box.readable.getReader())
+    const writers = boxes.map((box) => box.writable.getWriter())
+    const reads = readers.map((reader) => reader.read())
+    for (let i = 0; i < 5000 && addon.mailboxesWaiting() < count; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+    assert.equal(addon.mailboxesWaiting(), count, 'every read is parked')
+    assert.equal(await addon.fibAsync(20), 6765, 'the pool is free while they wait')
+    await Promise.all(writers.map((writer, i) => writer.write(`m${i}`)))
+    assert.deepEqual((await Promise.all(reads)).map((r) => r.value), boxes.map((_, i) => `m${i}`))
+    // A write to a full slot waits too, until a read empties it.
+    await writers[0].write('a')
+    const waiting = writers[0].write('b')
+    assert.deepEqual(await readers[0].read(), { value: 'a', done: false })
+    await waiting
+    assert.deepEqual(await readers[0].read(), { value: 'b', done: false })
+    // close wakes a parked read, which ends; cancel ends one as well.
+    const ending = readers[1].read()
+    await writers[1].close()
+    assert.deepEqual(await ending, { value: undefined, done: true })
+    const cancelled = readers[2].read()
+    await readers[2].cancel(new Error('stop'))
+    assert.deepEqual(await cancelled, { value: undefined, done: true })
+    await Promise.all(writers.filter((_, i) => i !== 1 && i !== 2).map((writer) => writer.close()))
+    assert.equal(addon.mailboxesWaiting(), 0)
+  })
+
   await t.test('ThreadsafeFunction called from jobs on the pool', async () => {
     // Twelve jobs at once share the pool's two threads instead of starting
     // twelve threads of their own.

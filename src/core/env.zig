@@ -197,6 +197,13 @@ pub const InstanceData = struct {
     /// Native instance address -> weak reference to its JS object, so that a
     /// `*T` returned from Zig maps back to the object that owns it.
     instances: std.AutoHashMapUnmanaged(usize, c.napi_ref) = .empty,
+    /// How stream steps parked on a `napi.Waker` are woken: one
+    /// thread-safe function for the env, created on first use and never
+    /// released (it closes with the env). See `async/waker.zig`.
+    wake_tsfn: c.napi_threadsafe_function = null,
+    /// Stream steps parked on a waker; while there are any, `wake_tsfn`
+    /// keeps the event loop alive.
+    parked_steps: u32 = 0,
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };

@@ -54,3 +54,8 @@ export const socket: { readable: ReadableStream<string>; writable: WritableStrea
 export const pipeCounters: number = addon.pipeStats().maxHeld + addon.pipeStats().taken + addon.pipeStats().aborts
 // @ts-expect-error a pipe carries strings
 addon.pipe().writable.getWriter().write(new Uint8Array(1))
+// A channel waits without a pool thread (napi.Poll); in JS it is the same pair.
+export const channel: { readable: ReadableStream<string>; writable: WritableStream<string> } = addon.channel(4, 0)
+export const channelCounters: number = addon.channelStats().waitingReads + addon.channelStats().waitingWrites + addon.channelStats().aborts
+// @ts-expect-error a channel carries strings
+addon.channel().writable.getWriter().write(new Uint8Array(1))

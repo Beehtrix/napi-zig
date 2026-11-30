@@ -163,6 +163,14 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: static getter 'Config.default_level' must take no JS arguments",
         },
         .{
+            .file = "poll_transform.zig",
+            .expected = "napi: poll_transform.Upper: steps that return napi.Poll need a concurrent duplex (pub const napi_duplex = .concurrent;)",
+        },
+        .{
+            .file = "poll_without_waker.zig",
+            .expected = "napi: poll_without_waker.Socket.next returns napi.Poll, so it must take a napi.Waker (after the allocator, if any) to be woken with",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,

@@ -239,6 +239,86 @@ pub fn loopback() napi.Duplex(Loopback) {
     return .{ .state = .{} };
 }
 
+/// Mailboxes whose `next` returned `.pending` and still waits.
+var mailboxes_waiting = std.atomic.Value(u32).init(0);
+
+/// `Loopback` without waiting on a pool thread: `next` on an empty slot
+/// and `write` to a full one return `.pending`, and the other side wakes
+/// them with the stream's `napi.Waker`. Any number of mailboxes can wait
+/// at once on the pool's two threads.
+const Mailbox = struct {
+    pub const napi_duplex = .concurrent;
+
+    signal: Signal = .{},
+    slot: ?[]u8 = null,
+    closed: bool = false,
+    aborted: bool = false,
+    waker: ?napi.Waker = null,
+    reader_waiting: bool = false,
+
+    fn readerWaiting(self: *Mailbox, now: bool) void {
+        if (self.reader_waiting == now) return;
+        self.reader_waiting = now;
+        _ = if (now) mailboxes_waiting.fetchAdd(1, .monotonic) else mailboxes_waiting.fetchSub(1, .monotonic);
+    }
+
+    pub fn write(self: *Mailbox, waker: napi.Waker, message: []const u8) !napi.Poll(void) {
+        self.signal.lock();
+        defer self.signal.unlock();
+        if (self.aborted) return error.Aborted;
+        self.waker = waker;
+        if (self.slot != null) return .pending;
+        self.slot = try napi.allocator.dupe(u8, message);
+        waker.wake();
+        return .{ .ready = {} };
+    }
+
+    pub fn next(self: *Mailbox, alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll(?[]const u8) {
+        self.signal.lock();
+        defer self.signal.unlock();
+        if (self.aborted) return error.Aborted;
+        self.waker = waker;
+        const message = self.slot orelse {
+            self.readerWaiting(!self.closed);
+            return if (self.closed) .{ .ready = null } else .pending;
+        };
+        self.readerWaiting(false);
+        defer napi.allocator.free(message);
+        self.slot = null;
+        waker.wake();
+        return .{ .ready = try alloc.dupe(u8, message) };
+    }
+
+    pub fn close(self: *Mailbox) void {
+        self.signal.lock();
+        defer self.signal.unlock();
+        self.closed = true;
+        if (self.waker) |waker| waker.wake();
+    }
+
+    pub fn abort(self: *Mailbox) void {
+        self.signal.lock();
+        defer self.signal.unlock();
+        self.aborted = true;
+        self.readerWaiting(false);
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        self.readerWaiting(false);
+        if (self.slot) |message| napi.allocator.free(message);
+    }
+};
+
+/// Socket-style, with steps that wait without holding a pool thread.
+pub fn mailbox() napi.Duplex(Mailbox) {
+    return .{ .state = .{} };
+}
+
+/// How many mailbox reads are parked.
+pub fn mailboxesWaiting() u32 {
+    return mailboxes_waiting.load(.monotonic);
+}
+
 // --- ThreadsafeFunction from the pool -------------------------------------------
 
 /// Distinct threads that ran a pooled countdown.

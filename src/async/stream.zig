@@ -78,17 +78,36 @@
 //! it must make a blocked `next` / `write` return (an error, or null) -
 //! like shutting a socket down.
 //!
+//! ## Waiting without a thread (`napi.Poll`)
+//!
+//!     pub fn next(self: *D, [allocator,] waker: napi.Waker) !napi.Poll(?Out)
+//!     pub fn write(self: *D, [allocator,] waker: napi.Waker, chunk: In) !napi.Poll(void)
+//!
+//! A concurrent duplex's `next` and `write` may instead take a
+//! `napi.Waker` and return `napi.Poll`: `.ready` with what the blocking
+//! form returns, or `.pending` when there is nothing to do yet - after
+//! arranging for `waker.wake()` to be called, from any thread, once there
+//! may be. The step then gives its pool thread back and is *parked*; a
+//! wake runs it again (a wake that comes while it is still running is not
+//! lost: it runs again at once). So any number of streams can wait at
+//! once, whatever the size of the pool. Each of the two may use either
+//! form; a pending write keeps its chunk for the next attempt (its
+//! allocator is per attempt). On teardown parked steps end without
+//! running again, and `abort` has nothing to wake. The waker is the same
+//! for both steps of a stream and stays valid until `deinit` returns.
+//!
 //! ## Lifetime
 //!
 //! With no step in flight a stream is held only by its JS objects, so an
-//! abandoned one is collected and `deinit` runs. While a step runs, the
-//! side it will settle is held strongly: whoever waits on it (a reader, a
-//! writer, a pipeline) may be reachable only through the stream. So a
-//! concurrent duplex whose `next` or `write` waits - like a socket with a
-//! read pending - stays alive, and keeps its pool thread, until that call
-//! returns: end it with `close`, `cancel` or `abort` rather than dropping
-//! it, and keep fewer such calls waiting at once than the pool has
-//! threads.
+//! abandoned one is collected and `deinit` runs. While a step runs (or is
+//! parked), the side it will settle is held strongly: whoever waits on it
+//! (a reader, a writer, a pipeline) may be reachable only through the
+//! stream. So a concurrent duplex whose `next` or `write` waits - like a
+//! socket with a read pending - stays alive until that call returns or is
+//! woken: end it with `close`, `cancel` or `abort` rather than dropping
+//! it. A blocking step also keeps its pool thread, so keep fewer of them
+//! waiting at once than the pool has threads; a parked one keeps none
+//! (but, like a pending socket read, keeps the process alive).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -100,6 +119,8 @@ const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
 const step = @import("step.zig");
+const waker = @import("waker.zig");
+const Waker = waker.Waker;
 
 /// A Zig value consuming chunks: a `WritableStream<Chunk>` in JS.
 /// (1.3)
@@ -129,13 +150,14 @@ pub const DuplexMode = enum {
     transform,
     /// Socket-style: reads and writes run independently and at the same
     /// time, `null` from `next` ends the readable side, `abort` runs on the
-    /// JS thread. (1.4, experimental)
+    /// JS thread. `next` and `write` may return `napi.Poll` to wait
+    /// without a thread. (1.4; stable from 1.5)
     concurrent,
 };
 
 /// A Zig value with a writable and a readable side: `{ readable:
 /// ReadableStream<Out>, writable: WritableStream<In> }` in JS.
-/// (1.3; the concurrent mode, `napi_duplex = .concurrent`, is 1.4 and experimental)
+/// (1.3; the concurrent mode, `napi_duplex = .concurrent`, is 1.4)
 pub fn Duplex(comptime D: type) type {
     const E = Engine(D, true);
     return struct {
@@ -158,20 +180,36 @@ pub fn Duplex(comptime D: type) type {
     };
 }
 
-/// The parameter shapes of `T.write`, `T.next`, `T.close`.
+/// The parameter shapes of `T.write`, `T.next`, `T.close`: `self`, then
+/// the injected `Allocator` and `Waker` (each optional), then `extra` JS
+/// values (the chunk of a write).
 fn Shape(comptime T: type, comptime name: []const u8, comptime extra: usize) type {
     const info = @typeInfo(@TypeOf(@field(T, name))).@"fn";
     const params = info.param_types;
     const what = "napi: " ++ @typeName(T) ++ "." ++ name;
     if (params.len == 0 or params[0] != *T) @compileError(what ++ " must take *" ++ @typeName(T) ++ " first");
     const with_allocator = params.len > 1 and params[1] == Allocator;
-    if (params.len != 1 + @as(usize, @intFromBool(with_allocator)) + extra) {
+    const waker_index = 1 + @as(usize, @intFromBool(with_allocator));
+    const with_waker = params.len > waker_index and params[waker_index] == Waker;
+    if (params.len != waker_index + @as(usize, @intFromBool(with_waker)) + extra) {
         @compileError(what ++ " has the wrong parameters (see napi.Sink / napi.Duplex)");
     }
+    const Payload = switch (@typeInfo(info.return_type.?)) {
+        .error_union => |eu| eu.payload,
+        else => info.return_type.?,
+    };
+    const polls = waker.isPoll(Payload);
+    if (polls and !with_waker) @compileError(what ++ " returns napi.Poll, so it must take a napi.Waker (after the allocator, if any) to be woken with");
+    if (with_waker and !polls) @compileError(what ++ " takes a napi.Waker, so it must return napi.Poll(...) (.pending until woken)");
     return struct {
         pub const wants_allocator = with_allocator;
+        pub const wants_waker = with_waker;
+        /// Whether the step may return `.pending`.
+        pub const is_poll = polls;
         pub const Last = if (extra == 1) params[params.len - 1].? else void;
         pub const Return = info.return_type.?;
+        /// What the step produces when it is ready (`Poll`'s payload).
+        pub const Ready = if (polls) Payload.napi_poll else Payload;
     };
 }
 
@@ -186,11 +224,17 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
     const mode: DuplexMode = if (duplex and @hasDecl(T, "napi_duplex")) T.napi_duplex else .transform;
     const concurrent = mode == .concurrent;
 
+    const write_polls = WriteShape.is_poll;
+    const read_polls = duplex and NextShape.is_poll;
+    const polls = write_polls or read_polls;
+    if (polls and !concurrent) {
+        @compileError("napi: " ++ @typeName(T) ++ ": steps that return napi.Poll need a concurrent duplex (pub const napi_duplex = .concurrent;)");
+    }
+    if (has_close and CloseShape.wants_waker) @compileError("napi: " ++ @typeName(T) ++ ".close cannot take a napi.Waker (only write and next can wait)");
+    if (write_polls and WriteShape.Ready != void) @compileError("napi: " ++ @typeName(T) ++ ".write must return napi.Poll(void)");
+
     const OutType = if (duplex) blk: {
-        const R = switch (@typeInfo(NextShape.Return)) {
-            .error_union => |eu| eu.payload,
-            else => NextShape.Return,
-        };
+        const R = NextShape.Ready;
         break :blk switch (@typeInfo(R)) {
             .optional => |o| o.child,
             else => @compileError("napi.Duplex: " ++ @typeName(T) ++ ".next must return an optional (null: " ++
@@ -242,6 +286,24 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             aborted: bool = false,
             errored: bool = false,
 
+            // Steps that may return `.pending` (`napi.Poll`):
+            /// Wakes parked steps.
+            hub: if (polls) waker.Hub else void = if (polls) undefined else {},
+            /// The lanes whose step returned `.pending` and waits for a
+            /// wake. A parked lane stays `busy`, with its reference and
+            /// its root, exactly like a step that is running.
+            parked: std.EnumSet(Lane) = .empty,
+            /// The epoch each lane's current step started at.
+            started_at: [2]u32 = .{ 0, 0 },
+            /// Set by a step that returned `.pending`.
+            returned_pending: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
+            /// The write being run (again and again while it returns
+            /// `.pending`): its chunk must outlive every attempt.
+            current_write: ?Write = null,
+            /// Released while a wake was still on its way to the JS
+            /// thread; the wake frees the memory.
+            dead: bool = false,
+
             fn release(box: *Box, env: Env) void {
                 box.refs -= 1;
                 if (box.refs != 0) return;
@@ -249,13 +311,34 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     if (ref != null) _ = c.napi_delete_reference(env.raw, ref);
                 }
                 if (box.write) |w| w.discard();
+                if (polls) {
+                    if (box.current_write) |w| w.discard();
+                }
                 box.abort.deinit(config.allocator);
                 if (@hasDecl(T, "deinit")) box.state.deinit();
+                // A waker may be called until `deinit` returns, so a wake
+                // posted just before may still be on its way.
+                if (polls and box.hub.postInFlight()) {
+                    box.dead = true;
+                    return;
+                }
                 config.allocator.destroy(box);
             }
         };
 
         const Lane = enum { read, write, abort };
+
+        fn laneIndex(lane: Lane) usize {
+            return switch (lane) {
+                .read => 0,
+                .write => 1,
+                .abort => unreachable,
+            };
+        }
+
+        fn laneBit(lane: Lane) u32 {
+            return @as(u32, 1) << @intCast(laneIndex(lane));
+        }
 
         /// The promises a stream may be waiting on. Their resolving
         /// functions live on the underlying JS object, not in a native
@@ -303,9 +386,11 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         pub fn create(env: Env, state: T, writable_hwm: u32, readable_hwm: u32) Error!c.napi_value {
             const box = try config.allocator.create(Box);
             box.* = .{ .state = state, .refs = 1 };
+            if (polls) box.hub = .{ .tsfn = null, .instance = undefined, .on_wake = &onWake };
             // Until the sink owns it, the box is released here.
             var sink_owned = false;
             errdefer if (!sink_owned) box.release(env);
+            if (polls) box.hub = try waker.Hub.init(env, &onWake);
 
             const global: Value = .{ .env = env, .raw = try env.getGlobal() };
 
@@ -372,9 +457,36 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         // --- pool side ------------------------------------------------------
 
+        /// `T.<name>(self, [allocator,] [waker,] rest...)`
+        fn invoke(comptime Sh: type, comptime func: anytype, box: *Box, alloc: Allocator, rest: anytype) Sh.Return {
+            var args: std.meta.ArgsTuple(@TypeOf(func)) = undefined;
+            args[0] = &box.state;
+            comptime var i: usize = 1;
+            if (Sh.wants_allocator) {
+                args[i] = alloc;
+                i += 1;
+            }
+            if (Sh.wants_waker) {
+                args[i] = .{ .hub = &box.hub };
+                i += 1;
+            }
+            inline for (rest) |arg| {
+                args[i] = arg;
+                i += 1;
+            }
+            return @call(.auto, func, args);
+        }
+
         fn writeWork(alloc: Allocator, box: *Box, chunk: In) anyerror!void {
-            const r = if (WriteShape.wants_allocator) box.state.write(alloc, chunk) else box.state.write(chunk);
-            if (@typeInfo(@TypeOf(r)) == .error_union) try r;
+            const r = invoke(WriteShape, T.write, box, alloc, .{chunk});
+            const result = if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+            if (write_polls) box.returned_pending[laneIndex(.write)].store(result == .pending, .release);
+        }
+
+        /// A write that may return `.pending`: its chunk lives in
+        /// `current_write` (each attempt has an arena of its own).
+        fn pollWriteWork(alloc: Allocator, box: *Box) anyerror!void {
+            return writeWork(alloc, box, box.current_write.?.chunk);
         }
 
         fn closeWork(alloc: Allocator, box: *Box) anyerror!void {
@@ -402,8 +514,13 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         fn readWork(alloc: Allocator, box: *Box) anyerror!Read {
             if (!duplex) unreachable;
-            const produced = if (NextShape.wants_allocator) box.state.next(alloc) else box.state.next();
-            const item: ?Out = if (@typeInfo(@TypeOf(produced)) == .error_union) try produced else produced;
+            const r = invoke(NextShape, T.next, box, alloc, .{});
+            const result = if (@typeInfo(@TypeOf(r)) == .error_union) try r else r;
+            const item: ?Out = if (read_polls) switch (result) {
+                .pending => null,
+                .ready => |item| item,
+            } else result;
+            if (read_polls) box.returned_pending[laneIndex(.read)].store(result == .pending, .release);
             box.produced.store(item != null, .release);
             return .{ .item = item };
         }
@@ -449,6 +566,15 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 // the output.
                 if (duplex and !concurrent and !box.starved and !box.readable_done) return;
                 box.write = null;
+                if (write_polls) {
+                    // The chunk outlives the attempts; `stepOver` frees it.
+                    box.current_write = w;
+                    return begin(env, box, .write, null, void, pollWriteWork, .{box}, writeDone) catch |err| {
+                        box.current_write = null;
+                        w.discard();
+                        return err;
+                    };
+                }
                 // (`begin` owns the arena, also when it fails.)
                 return begin(env, box, .write, w.arena, void, writeWork, .{ box, w.chunk }, writeDone);
             }
@@ -473,6 +599,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 box.busy.remove(lane);
                 box.refs -= 1;
             }
+            if (polls and lane != .abort) box.started_at[laneIndex(lane)] = box.hub.epochNow();
             if (arena) |a| {
                 try step.runIn(env, a, R, func, args, box, done);
             } else {
@@ -483,9 +610,79 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
 
         fn stepOver(env: Env, box: *Box, lane: Lane) void {
             box.busy.remove(lane);
+            if (polls and lane == .write) {
+                if (box.current_write) |w| {
+                    box.current_write = null;
+                    w.discard();
+                }
+            }
             unroot(env, box, lane);
             schedule(env, box);
             box.release(env);
+        }
+
+        // --- JS thread: steps that wait for a wake ----------------------------
+
+        /// Runs the step of `lane` again (it is still busy, referenced and
+        /// rooted from its first attempt). If that fails, the stream fails
+        /// and the step is over.
+        fn rerun(env: Env, box: *Box, comptime lane: Lane) void {
+            box.started_at[laneIndex(lane)] = box.hub.epochNow();
+            const started = switch (lane) {
+                .read => step.run(env, Read, readWork, .{box}, box, readDone),
+                .write => step.run(env, void, pollWriteWork, .{box}, box, writeDone),
+                .abort => unreachable,
+            };
+            started catch |err| {
+                fail(env, box, failure(env, err));
+                stepOver(env, box, lane);
+            };
+        }
+
+        /// The step of `lane` returned `.pending`: park it until a wake,
+        /// or run it again at once if one came while it ran.
+        fn park(env: Env, box: *Box, comptime lane: Lane) void {
+            if (!box.hub.park(env, laneBit(lane), box.started_at[laneIndex(lane)])) return rerun(env, box, lane);
+            box.parked.insert(lane);
+        }
+
+        fn unpark(env: Env, box: *Box, comptime lane: Lane) void {
+            box.parked.remove(lane);
+            box.hub.unpark(env, laneBit(lane));
+        }
+
+        /// A wake arrived on the JS thread: run the parked steps it is for.
+        fn onWake(hub: *waker.Hub, maybe_env: ?Env) void {
+            const box: *Box = @alignCast(@fieldParentPtr("hub", hub));
+            hub.received();
+            if (box.dead) return config.allocator.destroy(box);
+            const env = maybe_env orelse return;
+            // (Held here: a step that fails to restart can end the others.)
+            box.refs += 1;
+            defer box.release(env);
+            inline for (.{ Lane.read, Lane.write }) |lane| {
+                if (box.parked.contains(lane) and hub.wokenSince(box.started_at[laneIndex(lane)])) {
+                    unpark(env, box, lane);
+                    rerun(env, box, lane);
+                }
+            }
+        }
+
+        /// Teardown: parked steps are over without running again (their
+        /// promises have been or are settled here).
+        fn unparkAll(env: Env, box: *Box, reason: c.napi_value) void {
+            if (!polls) return;
+            inline for (.{ Lane.read, Lane.write }) |lane| {
+                if (box.parked.contains(lane)) {
+                    unpark(env, box, lane);
+                    switch (lane) {
+                        .read => settle(env, box, .pull, .resolved, null),
+                        .write => settle(env, box, .write, .rejected, reason),
+                        .abort => unreachable,
+                    }
+                    stepOver(env, box, lane);
+                }
+            }
         }
 
         /// While a step runs, the side whose promise it will settle is
@@ -516,6 +713,12 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn readDone(box: *Box, env: Env, outcome: step.Outcome) void {
+            if (read_polls and outcome == .resolved and box.returned_pending[laneIndex(.read)].load(.acquire) and
+                !box.readable_done and !box.aborted and !box.errored)
+            {
+                // Not over: it waits for a wake.
+                return park(env, box, .read);
+            }
             defer stepOver(env, box, .read);
             switch (outcome) {
                 .rejected => |reason| return fail(env, box, reason),
@@ -523,6 +726,10 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     if (box.readable_done) return settle(env, box, .pull, .resolved, null);
                     if (box.produced.load(.acquire)) {
                         controllerCall(env, box.readable_controller, "enqueue", item) catch |err| return fail(env, box, failure(env, err));
+                        settle(env, box, .pull, .resolved, null);
+                    } else if (read_polls and box.returned_pending[laneIndex(.read)].load(.acquire)) {
+                        // Pending, but the stream was torn down meanwhile
+                        // (which settled the pull).
                         settle(env, box, .pull, .resolved, null);
                     } else if (concurrent or box.input_closed) {
                         // (A concurrent duplex's writable side carries on.)
@@ -538,6 +745,13 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         }
 
         fn writeDone(box: *Box, env: Env, outcome: step.Outcome) void {
+            if (write_polls and outcome == .resolved and box.returned_pending[laneIndex(.write)].load(.acquire)) {
+                // Not over: it waits for a wake...
+                if (!box.aborted and !box.errored) return park(env, box, .write);
+                // ...unless the stream was torn down while it ran.
+                settle(env, box, .write, .rejected, env.createZigError(error.Aborted) catch null);
+                return stepOver(env, box, .write);
+            }
             defer stepOver(env, box, .write);
             switch (outcome) {
                 .resolved => {
@@ -585,6 +799,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             // The step still running on the other side may be waiting for
             // this one.
             if (concurrent) abortNow(box);
+            unparkAll(env, box, why);
         }
 
         /// A concurrent duplex's teardown: `T.abort` on the JS thread,
@@ -776,6 +991,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     settle(env, box, .pull, .resolved, null);
                     if (concurrent) {
                         abortNow(box);
+                        unparkAll(env, box, args[0]);
                         return resolved(env);
                     }
                     return abortWith(env, box);
@@ -820,6 +1036,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     controllerCall(env, box.writable_controller, "error", args[0]) catch {};
                     if (concurrent) {
                         abortNow(box);
+                        unparkAll(env, box, args[0]);
                         return resolved(env);
                     }
                     return abortWith(env, box);
