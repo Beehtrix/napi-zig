@@ -79,3 +79,9 @@ addon.describeValue({})
 addon.colorOf('pink')
 // @ts-expect-error the result is a `#...` string
 export const notHex: `rgb(${string})` = addon.hexColor(1, 2, 3)
+
+// How the addon was bound to its host
+export const binding: 'import' | 'delay_load' | 'dynamic' = addon.hostBinding()
+export const source: string = addon.hostSource()
+// @ts-expect-error not a binding mode
+export const noBinding: 'static' = addon.hostBinding()

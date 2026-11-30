@@ -390,6 +390,20 @@ pub fn externalBytesAlive() i64 {
     return external_bytes.load(.monotonic);
 }
 
+// --- the host --------------------------------------------------------------------
+
+/// How this build reaches Node-API: "import", "delay_load" (import binding
+/// on Windows: each function is bound on first use) or "dynamic".
+pub fn hostBinding() napi.Typed([]const u8, "'import' | 'delay_load' | 'dynamic'") {
+    return .{ .value = @tagName(napi.sys.binding) };
+}
+
+/// The module Node-API comes from: "executable", "node_dll", "libnode_dll"
+/// or "module_scan" on Windows, "global_scope" elsewhere.
+pub fn hostSource() []const u8 {
+    return @tagName(napi.sys.hostSource());
+}
+
 comptime {
     napi.module(@This());
 }

@@ -2,8 +2,9 @@ const std = @import("std");
 const napi = @import("napi");
 
 pub fn build(b: *std.Build) void {
-    // -Ddynamic-host: resolve Node-API in the host process at load time
-    // instead of importing it from `node.exe` (needed for Electron on Windows).
+    // -Ddynamic-host: resolve every Node-API function in the host process
+    // when the addon is loaded instead of binding them as imports (the
+    // setup tested with Electron).
     const dynamic_host = b.option(bool, "dynamic-host", "Bind Node-API at load time (Electron, renamed hosts)") orelse false;
 
     const addon = napi.addAddon(b, .{

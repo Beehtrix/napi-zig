@@ -67,7 +67,8 @@ fn validateClass(comptime Root: type, comptime T: type) void {
     }
 }
 
-/// Dynamic host binding: makes sure the functions registration itself
+/// Dynamic host binding and delay loading (Windows import binding): makes
+/// sure the functions registration itself
 /// depends on were found, and says which one was not. (Functions used only
 /// by individual features fail when called, with their own error.)
 fn hostIsUsable(raw_env: c.napi_env) bool {
@@ -142,7 +143,7 @@ pub fn module(comptime Root: type) void {
     const Registration = struct {
         fn register(raw_env: c.napi_env, exports: c.napi_value) callconv(.c) c.napi_value {
             c.bindHost();
-            if (config.dynamic_host and !hostIsUsable(raw_env)) return null;
+            if (c.binding != .import and !hostIsUsable(raw_env)) return null;
             const env: Env = .{ .raw = raw_env };
             class.check_receivers.store(!hostChecksReceivers(env), .monotonic);
             populate(env, exports) catch |err| {

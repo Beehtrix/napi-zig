@@ -9,13 +9,18 @@
 //! the single source of truth), then generated `pub inline fn` wrappers so
 //! that callers simply write `c.napi_create_object(env, &result)`.
 //!
-//! How a call reaches Node.js depends on `config.dynamic_host`:
-//!   - false (default): a normal import, bound by the loader when the addon
-//!     is loaded (ELF/Mach-O lazy lookup, `node.exe` import library on Windows);
-//!   - true: a pointer looked up in the running host process by
-//!     `bindHost()` (see `host.zig`). This works whatever the host
-//!     executable is called (Electron and other embedders), with no import
-//!     library at all.
+//! How a call reaches Node.js is `binding`:
+//!   - `.import`: a normal import, bound by the loader when the addon is
+//!     loaded (ELF/Mach-O lazy lookup against the host process);
+//!   - `.delay_load`: import binding on Windows. The addon imports nothing
+//!     from its host; each function is resolved on its first call from the
+//!     module of the process that provides Node-API - the executable
+//!     (`node.exe`, `bun.exe`, `deno.exe`, `electron.exe`, ...), else
+//!     `node.dll` / `libnode.dll` - which is what node-gyp's delay-load hook
+//!     achieves, without a delay-load helper or an import library;
+//!   - `.dynamic` (`config.dynamic_host`): every function is looked up at
+//!     registration by `bindHost()` (see `host.zig`), on every platform,
+//!     with no import library at all.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -299,9 +304,25 @@ const symbol_names = @typeInfo(sig).@"struct".decl_names;
 
 pub const host_lookup = @import("host.zig");
 
-/// Runtime-resolved entry points, used only with dynamic host binding.
-/// After `bindHost` every slot is callable: functions the host does not
-/// have point to a stub that fails with `generic_failure`.
+/// How the Node-API functions are reached (see the top of this file).
+pub const Binding = enum { import, delay_load, dynamic };
+
+pub const binding: Binding = if (config.dynamic_host)
+    .dynamic
+else if (builtin.os.tag == .windows or config.delay_load)
+    // A load-time import would have to name the host executable, and
+    // Windows binds imports by file name: an addon importing from
+    // `node.exe` cannot load in `bun.exe`. (`config.delay_load` elsewhere
+    // is a testing aid that runs this code path on any platform.)
+    .delay_load
+else
+    .import;
+
+/// Runtime-resolved entry points (dynamic host binding and delay loading).
+/// Dynamic binding fills every slot in `bindHost`; delay loading fills a
+/// slot on the first call of its function. A filled slot is callable:
+/// functions the host does not have point to a stub that fails with
+/// `generic_failure`.
 var table: [symbol_names.len]?*const anyopaque = @splat(null);
 var available: [symbol_names.len]bool = @splat(false);
 var provider: host_lookup.Provider = .{ .source = .none };
@@ -317,16 +338,26 @@ fn symbolIndex(comptime name: []const u8) usize {
 }
 
 inline fn host(comptime name: [:0]const u8) *const @field(sig, name) {
-    if (config.dynamic_host) {
-        @setEvalBranchQuota(100_000);
-        return @ptrCast(@alignCast(table[comptime symbolIndex(name)].?));
+    switch (binding) {
+        .dynamic => {
+            @setEvalBranchQuota(100_000);
+            return @ptrCast(@alignCast(table[comptime symbolIndex(name)].?));
+        },
+        .delay_load => {
+            @setEvalBranchQuota(100_000);
+            const index = comptime symbolIndex(name);
+            // A slot only ever goes from null to an address in a module
+            // that stays loaded, so a relaxed load is enough here.
+            const address = @atomicLoad(?*const anyopaque, &table[index], .monotonic) orelse delayLoad(index);
+            return @ptrCast(@alignCast(address));
+        },
+        // On WebAssembly the functions are imports from the "napi" module,
+        // which is what emnapi provides.
+        .import => return @extern(*const @field(sig, name), .{
+            .name = name,
+            .library_name = if (builtin.cpu.arch.isWasm()) "napi" else null,
+        }),
     }
-    // On WebAssembly the functions are imports from the "napi" module,
-    // which is what emnapi provides.
-    return @extern(*const @field(sig, name), .{
-        .name = name,
-        .library_name = if (builtin.cpu.arch.isWasm()) "napi" else null,
-    });
 }
 
 /// Stands in for a function the host does not export. Every Node-API
@@ -346,38 +377,93 @@ fn MissingStub(comptime index: usize) type {
     };
 }
 
-/// Resolves the Node-API entry points from the running process. Called by
-/// the module registration before anything else; a no-op unless the addon
-/// was built with dynamic host binding. Safe to call repeatedly and from
-/// several threads (they all compute the same table).
-pub fn bindHost() void {
-    if (!config.dynamic_host) return;
-    if (bound.load(.acquire)) return;
-    const found = host_lookup.locate(config.dynamic_host_scan);
+/// The stub for each function, indexed like `symbol_names`.
+const stubs = blk: {
     @setEvalBranchQuota(100_000);
-    inline for (symbol_names, 0..) |name, i| {
+    var list: [symbol_names.len]*const anyopaque = undefined;
+    for (symbol_names, 0..) |name, i| {
         const returns = @typeInfo(@field(sig, name)).@"fn".return_type.?;
-        const stub: *const anyopaque = if (returns == noreturn) &MissingStub(i).abort else &MissingStub(i).call;
-        const address = found.symbol(name);
-        @atomicStore(bool, &available[i], address != null, .release);
-        @atomicStore(?*const anyopaque, &table[i], address orelse stub, .release);
+        list[i] = if (returns == noreturn) &MissingStub(i).abort else &MissingStub(i).call;
     }
-    provider = found;
-    bound.store(true, .release);
+    break :blk list;
+};
+
+/// Resolves the Node-API entry points from the running process. Called by
+/// the module registration before anything else; a no-op with load-time
+/// import binding. With dynamic binding it fills the whole table; with
+/// delay loading it only finds the module the functions will come from.
+/// Safe to call repeatedly and from several threads (they all compute the
+/// same result).
+pub fn bindHost() void {
+    switch (binding) {
+        .import => return,
+        .delay_load => _ = delayProvider(),
+        .dynamic => {
+            if (bound.load(.acquire)) return;
+            const found = host_lookup.locate(config.dynamic_host_scan);
+            @setEvalBranchQuota(100_000);
+            inline for (symbol_names, 0..) |name, i| {
+                const address = found.symbol(name);
+                @atomicStore(bool, &available[i], address != null, .release);
+                @atomicStore(?*const anyopaque, &table[i], address orelse stubs[i], .release);
+            }
+            provider = found;
+            bound.store(true, .release);
+        },
+    }
+}
+
+/// Delay loading: the module that provides Node-API, found on first use.
+/// Threads that race here all find the same module.
+fn delayProvider() host_lookup.Provider {
+    if (!bound.load(.acquire)) {
+        const found = host_lookup.locate(false);
+        @atomicStore(?*anyopaque, &provider.module, found.module, .monotonic);
+        @atomicStore(host_lookup.Source, &provider.source, found.source, .monotonic);
+        bound.store(true, .release);
+    }
+    return .{
+        .source = @atomicLoad(host_lookup.Source, &provider.source, .monotonic),
+        .module = @atomicLoad(?*anyopaque, &provider.module, .monotonic),
+    };
+}
+
+/// Delay loading: binds function `index` on its first call (the delay-load
+/// helper of a PE delay import, in effect). A function the host lacks gets
+/// its stub, so the call fails with a status naming it.
+noinline fn delayLoad(index: usize) *const anyopaque {
+    @branchHint(.cold);
+    const address = delayProvider().symbol(symbol_names[index]);
+    // (`available` first: `isAvailable` reads it after seeing the slot.)
+    @atomicStore(bool, &available[index], address != null, .release);
+    const callable = address orelse stubs[index];
+    @atomicStore(?*const anyopaque, &table[index], callable, .release);
+    return callable;
 }
 
 /// Where the Node-API functions come from. `.none` after `bindHost` means
 /// the process does not provide Node-API at all.
 pub fn hostSource() host_lookup.Source {
-    if (!config.dynamic_host) return if (builtin.os.tag == .windows) .executable else .global_scope;
-    return provider.source;
+    return switch (binding) {
+        .import => if (builtin.os.tag == .windows) .executable else .global_scope,
+        .delay_load => delayProvider().source,
+        .dynamic => provider.source,
+    };
 }
 
-/// Whether the host provides `name`. Always true for import binding, where
-/// a missing function prevents the addon from loading in the first place.
+/// Whether the host provides `name`. Always true for load-time import
+/// binding, where a missing function prevents the addon from loading in
+/// the first place; delay loading looks the function up to answer.
 pub fn isAvailable(comptime name: [:0]const u8) bool {
-    if (!config.dynamic_host) return true;
-    return available[comptime symbolIndex(name)];
+    const index = comptime symbolIndex(name);
+    switch (binding) {
+        .import => return true,
+        .delay_load => if (@atomicLoad(?*const anyopaque, &table[index], .acquire) == null) {
+            _ = delayLoad(index);
+        },
+        .dynamic => {},
+    }
+    return @atomicLoad(bool, &available[index], .acquire);
 }
 
 /// The first function in `names` the host lacks, if any.
@@ -391,7 +477,7 @@ pub fn firstMissing(comptime names: []const [:0]const u8) ?[:0]const u8 {
 /// If a missing function has been called since the last check, its name.
 /// Lets the caller turn the stub's `generic_failure` into a precise error.
 pub fn takeMissingCall() ?[:0]const u8 {
-    if (!config.dynamic_host) return null;
+    if (binding == .import) return null;
     const value = missing_called.swap(0, .acq_rel);
     return if (value == 0) null else symbol_names[value - 1];
 }
@@ -403,6 +489,22 @@ test "missing-function stubs fail cleanly" {
     var result: napi_value = null;
     try std.testing.expectEqual(napi_status.generic_failure, as_real(null, &result));
     try std.testing.expectEqual(comptime symbolIndex("napi_create_object") + 1, missing_called.swap(0, .acq_rel));
+}
+
+test "delay loading binds a function on first use, or its stub" {
+    // The test runner exports no Node-API, so the lookup finds nothing -
+    // on every platform - and the slot gets the stub.
+    const index = comptime symbolIndex("napi_get_undefined");
+    const callable = delayLoad(index);
+    try std.testing.expectEqual(stubs[index], callable);
+    try std.testing.expectEqual(callable, table[index].?);
+    try std.testing.expect(!available[index]);
+    try std.testing.expectEqual(host_lookup.Source.none, delayProvider().source);
+    var result: napi_value = null;
+    const as_real: *const sig.napi_get_undefined = @ptrCast(@alignCast(callable));
+    try std.testing.expectEqual(napi_status.generic_failure, as_real(null, &result));
+    try std.testing.expectEqual(index + 1, missing_called.swap(0, .acq_rel));
+    table[index] = null;
 }
 
 // BEGIN GENERATED WRAPPERS (tools/gen_c_wrappers.py)
