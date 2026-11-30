@@ -34,6 +34,7 @@
         mapped: addon.mapInts([1, 2, 3], (v) => v * 2),
         // (`napi.Buffer` results need Node's Buffer; browsers use typed arrays.)
         counter: [counter.inc(), counter.value, counter instanceof addon.Counter],
+        scaled: Array.from(addon.scale(new Float64Array([1, 2.5, -4]), 2)),
         thrown,
       }
     } catch (err) {

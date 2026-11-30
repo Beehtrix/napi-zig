@@ -4,11 +4,15 @@
 //
 // Serves the repository over HTTP with cross-origin isolation headers (the
 // threaded build needs SharedArrayBuffer), opens the pages in this directory
-// in headless Chromium through Playwright, and checks what they report.
+// in headless browsers through Playwright, and checks what they report.
+//
+// Every browser engine Playwright has installed is tested: Chromium,
+// Firefox and WebKit. NAPI_ZIG_BROWSERS=firefox,webkit picks some, and
+// then a missing one is a failure rather than a skip.
 //
 // Playwright is not a dependency of the repository: `npm install --no-save
-// playwright && npx playwright install chromium`. Without it (or without
-// emnapi) the tests are skipped.
+// playwright && npx playwright install chromium firefox webkit`. Without it
+// (or without emnapi) the tests are skipped.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
@@ -21,15 +25,35 @@ const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../..', import.meta.url))
 const [wasmPath, threadsPath] = process.argv.slice(2).map((p) => resolve(p))
 
-let chromium = null
+const engines = ['chromium', 'firefox', 'webkit']
+const requested = process.env.NAPI_ZIG_BROWSERS?.split(',').map((name) => name.trim()).filter(Boolean)
+for (const name of requested ?? []) {
+  if (!engines.includes(name)) throw new Error(`NAPI_ZIG_BROWSERS: unknown browser '${name}' (${engines.join(', ')})`)
+}
+
+let playwright = null
 let skip = false
 try {
-  chromium = require('playwright').chromium
+  playwright = require('playwright')
 } catch {
   skip = 'playwright is not installed (npm install --no-save playwright && npx playwright install chromium)'
 }
 if (!skip && !existsSync(join(root, 'node_modules', '@emnapi', 'core'))) {
   skip = 'emnapi is not installed (npm install at the repository root)'
+}
+
+/// Why `name` is not tested, or false.
+function unavailable(name) {
+  if (skip) return skip
+  if (requested && !requested.includes(name)) return `not in NAPI_ZIG_BROWSERS`
+  let executable = null
+  try {
+    executable = playwright[name].executablePath()
+  } catch {}
+  if (executable && existsSync(executable)) return false
+  // Asked for by name: not having it is an error, reported by launch().
+  if (requested) return false
+  return `${name} is not installed (npx playwright install ${name})`
 }
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.wasm': 'application/wasm' }
@@ -78,37 +102,44 @@ async function reportFrom(browser, origin, page_path) {
   }
 }
 
-test('WebAssembly examples in Chromium', { skip, timeout: 180_000 }, async (t) => {
-  const server = await startServer()
-  const origin = `http://127.0.0.1:${server.address().port}`
-  const browser = await chromium.launch()
-  try {
-    await t.test('single-threaded module on the page', async () => {
-      const result = await reportFrom(browser, origin, '/tests/browser/single.html')
-      assert.equal(result.sum, 5)
-      assert.equal(result.greet, 'Hello, browser!')
-      assert.deepEqual(result.midpoint, { x: 1, y: 2 })
-      assert.deepEqual(result.mapped, [2, 4, 6])
-      assert.deepEqual(result.counter, [42, 42, true])
-      assert.deepEqual(result.thrown, { name: 'Error', code: 'EmptyName' })
-      assert.ok(result.exports.includes('Counter'))
-    })
+for (const name of engines) {
+  test(`WebAssembly examples in ${name}`, { skip: unavailable(name), timeout: 180_000 }, async (t) => {
+    const server = await startServer()
+    const origin = `http://127.0.0.1:${server.address().port}`
+    let browser = null
+    try {
+      browser = await playwright[name].launch()
+      await t.test('single-threaded module on the page', async () => {
+        const result = await reportFrom(browser, origin, '/tests/browser/single.html')
+        assert.equal(result.sum, 5)
+        assert.equal(result.greet, 'Hello, browser!')
+        assert.deepEqual(result.midpoint, { x: 1, y: 2 })
+        assert.deepEqual(result.mapped, [2, 4, 6])
+        assert.deepEqual(result.counter, [42, 42, true])
+        assert.deepEqual(result.scaled, [2, 5, -8])
+        assert.deepEqual(result.thrown, { name: 'Error', code: 'EmptyName' })
+        assert.ok(result.exports.includes('Counter'))
+      })
 
-    await t.test('threaded module in a worker: Async, pool, cancellation, ThreadsafeFunction', async () => {
-      const result = await reportFrom(browser, origin, '/tests/browser/threads.html')
-      assert.equal(result.isolated, true, 'the page must be cross-origin isolated')
-      assert.equal(result.sum, 5)
-      assert.equal(result.fib, 75025)
-      assert.equal(result.shout, 'WASM WASM ')
-      assert.equal(result.rejected, 'NothingToShout')
-      assert.deepEqual(result.concurrent, [5, 55, 610, 6765])
-      assert.equal(result.aborted, 'AbortError')
-      assert.deepEqual(result.pooled, Array(8).fill(100000))
-      assert.ok(result.peak >= 1 && result.peak <= 2, `peak ${result.peak}`)
-      assert.deepEqual(result.countdown, [[2, 'tick 2'], [1, 'tick 1'], [0, 'done']])
-    })
-  } finally {
-    await browser.close()
-    server.close()
-  }
-})
+      await t.test('threaded module in a worker: Async, pool, cancellation, ThreadsafeFunction, streams', async () => {
+        const result = await reportFrom(browser, origin, '/tests/browser/threads.html')
+        assert.equal(result.isolated, true, 'the page must be cross-origin isolated')
+        assert.equal(result.sum, 5)
+        assert.equal(result.fib, 75025)
+        assert.equal(result.shout, 'WASM WASM ')
+        assert.equal(result.rejected, 'NothingToShout')
+        assert.deepEqual(result.concurrent, [5, 55, 610, 6765])
+        assert.equal(result.aborted, 'AbortError')
+        assert.deepEqual(result.pooled, Array(8).fill(100000))
+        assert.ok(result.peak >= 1 && result.peak <= 2, `peak ${result.peak}`)
+        assert.deepEqual(result.countdown, [[2, 'tick 2'], [1, 'tick 1'], [0, 'done']])
+        assert.deepEqual(result.pooled_countdowns, Array(8).fill(3))
+        assert.ok(result.pooled_threads >= 1 && result.pooled_threads <= 2, `pooled jobs ran on ${result.pooled_threads} threads`)
+        assert.equal(result.stream, 'STREAMS IN A BROWSER')
+      })
+    } finally {
+      await browser?.close()
+      server.close()
+    }
+  })
+}

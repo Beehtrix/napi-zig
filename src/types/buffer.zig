@@ -1,6 +1,7 @@
 //! Binary data: `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const c = @import("napi-sys");
 const Env = @import("../core/env.zig").Env;
@@ -105,10 +106,28 @@ pub const ArrayBuffer = struct {
         var result: c.napi_value = null;
         var ptr: ?*anyopaque = null;
         try env.check(c.napi_create_arraybuffer(env.raw, self.data.len, &ptr, &result));
-        if (self.data.len != 0) @memcpy(bytes(ptr, self.data.len), self.data);
+        try fill(env, result, ptr, self.data);
         return result;
     }
 };
+
+/// Copies `data` into a new `ArrayBuffer`, through the `ptr` that
+/// `napi_create_arraybuffer` returned for it.
+fn fill(env: Env, arraybuffer: c.napi_value, ptr: ?*anyopaque, data: []const u8) Error!void {
+    if (data.len == 0) return;
+    @memcpy(bytes(ptr, data.len), data);
+    if (builtin.cpu.arch.isWasm()) {
+        // emnapi keeps the contents of a JS ArrayBuffer outside the wasm
+        // memory: `ptr` is a copy in wasm memory that has to be written
+        // back explicitly.
+        const sync = @extern(*const fn (c.napi_env, bool, *c.napi_value, usize, usize) callconv(.c) c.napi_status, .{
+            .name = "emnapi_sync_memory",
+            .library_name = "emnapi",
+        });
+        var handle = arraybuffer;
+        try env.check(sync(env.raw, false, &handle, 0, data.len));
+    }
+}
 
 fn bytes(ptr: ?*anyopaque, len: usize) []u8 {
     if (len == 0 or ptr == null) return &.{};
@@ -157,7 +176,7 @@ pub fn TypedArray(comptime T: type) type {
             var ptr: ?*anyopaque = null;
             const byte_len = self.data.len * @sizeOf(T);
             try env.check(c.napi_create_arraybuffer(env.raw, byte_len, &ptr, &buffer));
-            if (byte_len != 0) @memcpy(bytes(ptr, byte_len), std.mem.sliceAsBytes(self.data));
+            try fill(env, buffer, ptr, std.mem.sliceAsBytes(self.data));
             var result: c.napi_value = null;
             try env.check(c.napi_create_typedarray(env.raw, kind, self.data.len, buffer, 0, &result));
             return result;
@@ -211,7 +230,7 @@ pub const Bytes = struct {
         var buffer: c.napi_value = null;
         var ptr: ?*anyopaque = null;
         try env.check(c.napi_create_arraybuffer(env.raw, self.data.len, &ptr, &buffer));
-        if (self.data.len != 0) @memcpy(bytes(ptr, self.data.len), self.data);
+        try fill(env, buffer, ptr, self.data);
         var result: c.napi_value = null;
         try env.check(c.napi_create_typedarray(env.raw, .uint8_array, self.data.len, buffer, 0, &result));
         return result;

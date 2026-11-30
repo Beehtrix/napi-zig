@@ -87,4 +87,26 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     })
     assert.deepEqual(calls, [[3, 'tick 3'], [2, 'tick 2'], [1, 'tick 1'], [0, 'done']])
   })
+
+  await t.test('streams run their steps on the pool', async () => {
+    const text = 'streams on wasm threads\n'.repeat(50)
+    const chunks = []
+    for await (const chunk of new Blob([text]).stream().pipeThrough(addon.upperStream())) chunks.push(chunk)
+    assert.ok(chunks.every((chunk) => chunk instanceof Uint8Array))
+    assert.equal(new TextDecoder().decode(Buffer.concat(chunks)), text.toUpperCase())
+  })
+
+  await t.test('ThreadsafeFunction called from jobs on the pool', async () => {
+    // Twelve jobs at once share the pool's two threads instead of starting
+    // twelve threads of their own.
+    const runs = await Promise.all(Array.from({ length: 12 }, (_, job) => new Promise((resolve) => {
+      const calls = []
+      addon.countdownPooled(2, (remaining, label) => {
+        calls.push([remaining, label])
+        if (remaining === 0) resolve({ job, calls })
+      })
+    })))
+    for (const { calls } of runs) assert.deepEqual(calls, [[2, 'tick 2'], [1, 'tick 1'], [0, 'done']])
+    assert.ok(addon.pooledThreadCount() >= 1 && addon.pooledThreadCount() <= 2, `ran on ${addon.pooledThreadCount()} threads`)
+  })
 })

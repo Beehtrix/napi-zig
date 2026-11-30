@@ -107,11 +107,19 @@ jobs:
         env:
           NAPI_ZIG_REQUIRE_RUNTIME: '1'
 
-  # The WebAssembly examples in a real browser: the single-threaded module
-  # on a page, the threaded one (Async pool, ThreadsafeFunction) in a worker
-  # of a cross-origin isolated page.
+  # The WebAssembly examples in real browsers - Chromium, Firefox and
+  # WebKit: the single-threaded module on a page, the threaded one (Async
+  # pool, ThreadsafeFunction, streams) in a worker of a cross-origin
+  # isolated page. Firefox and WebKit are new in 1.3 and informational
+  # until they have been green for a release.
   browser:
+    name: browser (${{ matrix.browser }})
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.browser != 'chromium' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -122,8 +130,10 @@ jobs:
           node-version: 22
       - run: npm install
       - run: npm install --no-save playwright
-      - run: npx playwright install --with-deps chromium
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
       - run: zig build test-browser --summary all
+        env:
+          NAPI_ZIG_BROWSERS: ${{ matrix.browser }}
 
   lint:
     runs-on: ubuntu-latest

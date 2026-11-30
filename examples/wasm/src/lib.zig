@@ -30,6 +30,13 @@ pub fn reverse(alloc: std.mem.Allocator, input: napi.Buffer) !napi.Buffer {
     return .{ .data = out };
 }
 
+/// Typed array results also work where there is no `Buffer` (a browser).
+pub fn scale(alloc: std.mem.Allocator, values: napi.TypedArray(f64), by: f64) !napi.TypedArray(f64) {
+    const out = try alloc.alloc(f64, values.data.len);
+    for (values.data, out) |v, *slot| slot.* = v * by;
+    return .{ .data = out };
+}
+
 pub const Counter = struct {
     value: i64,
 

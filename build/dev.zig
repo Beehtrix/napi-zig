@@ -225,14 +225,15 @@ fn addWasm(b: *std.Build, runtime_steps: RuntimeSteps) *std.Build.Step {
         @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, "examples/wasm-threads/test", threads).step);
     }
 
-    // Both modules in headless Chromium (Playwright). Not part of `test`:
-    // it needs the `playwright` package and a browser download.
+    // Both modules in headless Chromium, Firefox and WebKit (whichever
+    // Playwright has installed; NAPI_ZIG_BROWSERS picks). Not part of
+    // `test`: it needs the `playwright` package and browser downloads.
     const browser_run = b.addSystemCommand(&.{"node"});
     browser_run.addFileArg(b.path("tests/browser/run.mjs"));
     browser_run.addFileArg(wasm.node_file);
     browser_run.addFileArg(threads.node_file);
     browser_run.has_side_effects = true;
-    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium (needs playwright)");
+    const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium, Firefox and WebKit (needs playwright)");
     browser_step.dependOn(&browser_run.step);
     return wasm_test_step;
 }
