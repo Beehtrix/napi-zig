@@ -121,7 +121,7 @@ for (const name of engines) {
         assert.ok(result.exports.includes('Counter'))
       })
 
-      await t.test('threaded module in a worker: Async, pool, cancellation, ThreadsafeFunction, streams', async () => {
+      await t.test('threaded module in a worker: Async (also polling), pool, cancellation, ThreadsafeFunction, streams', async () => {
         const result = await reportFrom(browser, origin, '/tests/browser/threads.html')
         assert.equal(result.isolated, true, 'the page must be cross-origin isolated')
         assert.equal(result.sum, 5)
@@ -142,6 +142,10 @@ for (const name of engines) {
         assert.deepEqual(result.mailboxes, ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'])
         assert.equal(result.bells_parked, 6, 'six iterator steps parked on a pool of two threads')
         assert.deepEqual(result.bells, [1, 1, 1, 1, 1, 1])
+        assert.equal(result.gate_parked, 7, 'seven Async tasks parked on a pool of two threads')
+        assert.equal(result.fib_while_gated, 6765, 'the pool is free while they wait')
+        assert.equal(result.gate_aborted, 'closed')
+        assert.deepEqual(result.gate, [3, 3, 3, 3, 3, 3])
       })
     } finally {
       await browser?.close()

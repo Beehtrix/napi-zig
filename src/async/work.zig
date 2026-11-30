@@ -31,6 +31,37 @@
 //! When the signal aborts, the promise rejects with `signal.reason`. A task
 //! still waiting in the queue never runs; a running one can poll its
 //! `CancelToken` (a leading parameter, like the allocator) to stop early.
+//!
+//! ## Waiting without a thread (`napi.Poll`)
+//!
+//!     fn nextJobWork(waker: napi.Waker, queue: *JobQueue) !napi.Poll(Job) {
+//!         queue.mutex.lock(); defer queue.mutex.unlock();
+//!         if (queue.pop()) |job| return .{ .ready = job };
+//!         queue.waiter = waker;                 // whoever pushes calls waiter.wake()
+//!         return .pending;
+//!     }
+//!
+//!     pub fn nextJob(signal: ?napi.AbortSignal) napi.Async(Job) {
+//!         return napi.Async(Job).spawn(nextJobWork, .{&queue}).cancelOn(signal);
+//!     }
+//!
+//! A work function that takes a `napi.Waker` (injected like the allocator)
+//! and returns `napi.Poll(T)` (or `!napi.Poll(T)`) may return `.pending`
+//! when it has to wait for something outside - a message, a device, another
+//! thread - after arranging for `waker.wake()` to be called, from any
+//! thread, once it may be able to finish. Its pool thread is then free for
+//! other tasks; the work function runs again (with the same arguments and
+//! arena) after a wake, so any number of tasks can wait at once whatever
+//! the size of the pool. A wake that comes while it is still running is
+//! not lost: it runs again at once. Spurious wakes are harmless (return
+//! `.pending` again).
+//!
+//! A parked task keeps the process alive, like a pending socket read.
+//! Aborting its signal ends it at once, without running it again: the
+//! promise rejects with `signal.reason`. The arena lives until the promise
+//! settles, across every run. The waker may be called at any time while the
+//! JS environment lives, even after the task has settled (a late wake is
+//! ignored), so it can stay registered with whatever calls it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -39,6 +70,8 @@ const c = @import("napi-sys");
 const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
 const wasm_pool = @import("wasm_pool.zig");
+const waker = @import("waker.zig");
+const Waker = waker.Waker;
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 const Value = @import("../core/value.zig").Value;
@@ -104,6 +137,19 @@ pub const Task = struct {
     native_context: *anyopaque = undefined,
     pool_node: wasm_pool.Node = .{ .run = undefined },
 
+    // A work function that returns `napi.Poll` (see "Waiting without a
+    // thread" above):
+    /// Its waker, from the env's pool; set by `launch`.
+    hub: ?*TaskHub = null,
+    /// The epoch the current run started at (JS thread).
+    started_at: u32 = 0,
+    /// Set by a run that returned `.pending` (read on the JS thread once
+    /// the run is over).
+    returned_pending: std.atomic.Value(bool) = .init(false),
+    /// The task returned `.pending` and waits for a wake: nothing of it is
+    /// queued or running (JS thread).
+    parked: bool = false,
+
     pub const VTable = struct {
         /// Worker thread: run the user function and store its result.
         execute: *const fn (task: *Task) void,
@@ -111,6 +157,8 @@ pub const Task = struct {
         /// `.rejected`; a conversion failure is returned as an error.
         settle: *const fn (task: *Task, env: Env) Error!Settlement,
         destroy: *const fn (task: *Task) void,
+        /// The work function returns `napi.Poll` and takes a `Waker`.
+        polls: bool = false,
     };
 
     pub const Settlement = union(enum) { resolved: c.napi_value, rejected: c.napi_value };
@@ -148,6 +196,14 @@ pub const Task = struct {
         if (c.napi_get_cb_info(raw_env, info, null, null, null, &data) != .ok) return null;
         const task: *Task = @ptrCast(@alignCast(data.?));
         task.cancelled.store(true, .release);
+        if (task.parked) {
+            // Waiting for a wake: nothing runs it any more, so it ends here
+            // (with `signal.reason`).
+            task.parked = false;
+            task.hub.?.hub.unpark(.{ .raw = raw_env }, lane_bit);
+            completeCallback(raw_env, .ok, task);
+            return null;
+        }
         // Succeeds only while the work is still queued; a running work
         // function finds out through its CancelToken.
         if (task.work != null) _ = c.napi_cancel_async_work(raw_env, task.work);
@@ -174,13 +230,64 @@ pub const Task = struct {
 
     fn deinit(task: *Task, env: Env) void {
         task.unlisten(env);
+        task.free(env);
+    }
+
+    /// `deinit` without calling into JS (at env teardown).
+    fn free(task: *Task, env: Env) void {
+        if (task.signal_ref != null) _ = c.napi_delete_reference(env.raw, task.signal_ref);
+        if (task.listener_ref != null) _ = c.napi_delete_reference(env.raw, task.listener_ref);
+        task.signal_ref = null;
+        task.listener_ref = null;
         if (task.work != null) _ = c.napi_delete_async_work(env.raw, task.work);
+        if (task.hub) |hub| hub.release(env, task);
         const arena = task.arena;
         task.vtable.destroy(task);
         if (arena) |a| {
             a.deinit();
             config.allocator.destroy(a);
         }
+    }
+
+    /// Queues the task's first run (with its waker, if it polls). On
+    /// failure nothing was queued.
+    fn launch(task: *Task, env: Env) Error!void {
+        if (task.vtable.polls) task.hub = try TaskHub.acquire(env, task);
+        try task.run(env);
+    }
+
+    /// Queues one run of the work function.
+    fn run(task: *Task, env: Env) Error!void {
+        if (task.hub) |hub| task.started_at = hub.hub.epochNow();
+        if (config.wasm_threads) return task.startOnWasmPool(env);
+        const name = try env.createString("napi-zig:async");
+        try env.check(c.napi_create_async_work(env.raw, null, name, &Task.executeCallback, &Task.completeCallback, task, &task.work));
+        errdefer {
+            _ = c.napi_delete_async_work(env.raw, task.work);
+            task.work = null;
+        }
+        try env.check(c.napi_queue_async_work(env.raw, task.work));
+    }
+
+    /// The run that just ended returned `.pending`: wait for a wake, or run
+    /// again at once if one came while it ran.
+    fn parkOrRerun(task: *Task, env: Env) void {
+        if (task.work != null) {
+            _ = c.napi_delete_async_work(env.raw, task.work);
+            task.work = null;
+        }
+        if (task.hub.?.hub.park(env, lane_bit, task.started_at)) {
+            task.parked = true;
+        } else {
+            task.rerun(env);
+        }
+    }
+
+    fn rerun(task: *Task, env: Env) void {
+        task.run(env) catch |err| {
+            const reason = env.takeException() orelse (env.createZigError(err) catch null);
+            task.finish(env, .{ .rejected = reason });
+        };
     }
 
     // --- threaded WebAssembly ----------------------------------------------
@@ -225,8 +332,10 @@ pub const Task = struct {
     fn completeCallback(raw_env: c.napi_env, status: c.napi_status, data: ?*anyopaque) callconv(.c) void {
         const env: Env = .{ .raw = raw_env };
         const task: *Task = @ptrCast(@alignCast(data.?));
-        defer task.deinit(env);
-
+        if (status == .ok and task.returned_pending.load(.acquire) and !task.cancelled.load(.acquire)) {
+            task.returned_pending.store(false, .monotonic);
+            return task.parkOrRerun(env);
+        }
         // (A null rejection: not even the error object could be created.)
         const settlement: Task.Settlement = if (task.cancelled.load(.acquire))
             .{ .rejected = task.abortReason(env) catch null }
@@ -236,16 +345,107 @@ pub const Task = struct {
             task.vtable.settle(task, env) catch |err| .{
                 .rejected = env.takeException() orelse (env.createZigError(err) catch null),
             };
+        task.finish(env, settlement);
+    }
+
+    /// Hands the outcome over and frees the task.
+    fn finish(task: *Task, env: Env, settlement: Settlement) void {
+        defer task.deinit(env);
         if (task.native_done) |done| return done(task.native_context, env, settlement);
         if (settlement == .rejected and settlement.rejected == null) return;
         _ = switch (settlement) {
-            .resolved => |v| c.napi_resolve_deferred(raw_env, task.deferred, v),
-            .rejected => |v| c.napi_reject_deferred(raw_env, task.deferred, v),
+            .resolved => |v| c.napi_resolve_deferred(env.raw, task.deferred, v),
+            .rejected => |v| c.napi_reject_deferred(env.raw, task.deferred, v),
         };
     }
 };
 
+/// A polling task's bit in its hub.
+const lane_bit: u32 = 1;
+
+/// The wake state of a task whose work function polls. Unlike a stream's,
+/// a task's waker has no `deinit` to say when it is no longer called, so
+/// hubs are pooled per env, reused from task to task and never freed: a
+/// late wake lands on a free hub (and is ignored) or on another task's (a
+/// spurious wake, which `Poll` allows) - or, once the env has gone, on a
+/// hub with nothing parked, which does nothing.
+pub const TaskHub = struct {
+    hub: waker.Hub,
+    /// The task using it, if any.
+    task: ?*Task = null,
+
+    /// Per env, in `InstanceData` (JS thread only).
+    pub const Pool = struct {
+        free: std.ArrayList(*TaskHub) = .empty,
+        /// Every hub of the env (`free` has room for all of them).
+        all: std.ArrayList(*TaskHub) = .empty,
+
+        /// At env teardown: a parked task can no longer be woken, so it
+        /// is freed. The hubs stay (a few bytes per task that ever waited
+        /// at the same time), so that a late wake is still harmless.
+        pub fn deinit(pool: *Pool, env: Env) void {
+            for (pool.all.items) |th| {
+                if (th.task) |task| {
+                    if (task.parked) {
+                        task.parked = false;
+                        th.task = null;
+                        task.hub = null;
+                        task.free(env);
+                    }
+                }
+                // Nothing parked: `wake` only bumps the epoch now.
+                th.hub.parked.store(0, .seq_cst);
+            }
+            pool.all.deinit(config.allocator);
+            pool.free.deinit(config.allocator);
+        }
+    };
+
+    fn acquire(env: Env, task: *Task) Error!*TaskHub {
+        const pool = &(try env.instanceData()).task_hubs;
+        const th = pool.free.pop() orelse blk: {
+            try pool.all.ensureUnusedCapacity(config.allocator, 1);
+            try pool.free.ensureTotalCapacity(config.allocator, pool.all.items.len + 1);
+            const th = try config.allocator.create(TaskHub);
+            errdefer config.allocator.destroy(th);
+            th.* = .{ .hub = try waker.Hub.init(env, &onWake) };
+            pool.all.appendAssumeCapacity(th);
+            break :blk th;
+        };
+        th.task = task;
+        return th;
+    }
+
+    fn release(th: *TaskHub, env: Env, task: *Task) void {
+        std.debug.assert(th.task == task);
+        if (task.parked) {
+            task.parked = false;
+            th.hub.unpark(env, lane_bit);
+        }
+        task.hub = null;
+        th.task = null;
+        // (Room was made for it in `acquire`.)
+        th.hub.instance.task_hubs.free.appendAssumeCapacity(th);
+    }
+
+    /// A wake arrived on the JS thread.
+    fn onWake(hub: *waker.Hub, maybe_env: ?Env) void {
+        const th: *TaskHub = @alignCast(@fieldParentPtr("hub", hub));
+        hub.received();
+        const env = maybe_env orelse return;
+        const task = th.task orelse return;
+        if (!task.parked or !hub.wokenSince(task.started_at)) return;
+        task.parked = false;
+        hub.unpark(env, lane_bit);
+        task.rerun(env);
+    }
+};
+
 pub fn Async(comptime T: type) type {
+    if (waker.isPoll(T)) {
+        const Ready = @typeName(T.napi_poll);
+        @compileError("napi.Async(napi.Poll(" ++ Ready ++ ")): a task is typed by what it resolves with: a work function that returns napi.Poll(" ++ Ready ++ ") makes a napi.Async(" ++ Ready ++ ")");
+    }
     return struct {
         task: ?*Task,
 
@@ -293,16 +493,9 @@ pub fn Async(comptime T: type) type {
                     task.deinit(env);
                     return promise;
                 }
+                try task.listen(env, signal);
             }
-            const name = try env.createString("napi-zig:async");
-            if (config.wasm_threads) {
-                try task.startOnWasmPool(env);
-                if (task.pending_signal) |signal| try task.listen(env, signal);
-                return promise;
-            }
-            try env.check(c.napi_create_async_work(env.raw, null, name, &Task.executeCallback, &Task.completeCallback, task, &task.work));
-            if (task.pending_signal) |signal| try task.listen(env, signal);
-            try env.check(c.napi_queue_async_work(env.raw, task.work));
+            try task.launch(env);
             return promise;
         }
 
@@ -328,14 +521,24 @@ pub fn Async(comptime T: type) type {
             task.native_done = done;
             task.native_context = context;
             errdefer task.deinit(env);
-            if (config.wasm_threads) return task.startOnWasmPool(env);
-            const name = try env.createString("napi-zig:async");
-            try env.check(c.napi_create_async_work(env.raw, null, name, &Task.executeCallback, &Task.completeCallback, task, &task.work));
-            try env.check(c.napi_queue_async_work(env.raw, task.work));
+            try task.launch(env);
         }
 
         fn Job(comptime func: anytype, comptime Args: type) type {
             const FnArgs = std.meta.ArgsTuple(@TypeOf(func));
+            const info = @typeInfo(@TypeOf(func)).@"fn";
+            const Returned = info.return_type.?;
+            const Payload = switch (@typeInfo(Returned)) {
+                .error_union => |eu| eu.payload,
+                else => Returned,
+            };
+            const polls = waker.isPoll(Payload);
+            const takes_waker = comptime for (info.param_types) |P| {
+                if (P == Waker) break true;
+            } else false;
+            const what = "napi.Async(" ++ @typeName(T) ++ "): the work function";
+            if (polls and !takes_waker) @compileError(what ++ " returns napi.Poll, so it must take a napi.Waker to be woken with");
+            if (takes_waker and !polls) @compileError(what ++ " takes a napi.Waker, so it must return napi.Poll(" ++ @typeName(T) ++ ") (.pending until woken)");
 
             return struct {
                 task: Task,
@@ -343,12 +546,12 @@ pub fn Async(comptime T: type) type {
                 result: anyerror!T,
 
                 const J = @This();
-                const vtable: Task.VTable = .{ .execute = &execute, .settle = &settle, .destroy = &destroy };
+                const vtable: Task.VTable = .{ .execute = &execute, .settle = &settle, .destroy = &destroy, .polls = polls };
 
                 fn execute(task: *Task) void {
                     const job: *J = @alignCast(@fieldParentPtr("task", task));
-                    // Leading Allocator / CancelToken parameters are
-                    // injected; the rest come from `spawn`'s tuple.
+                    // Leading Allocator / CancelToken / Waker parameters
+                    // are injected; the rest come from `spawn`'s tuple.
                     var call_args: FnArgs = undefined;
                     comptime var user_index: usize = 0;
                     inline for (0..call_args.len) |i| {
@@ -357,12 +560,26 @@ pub fn Async(comptime T: type) type {
                             call_args[i] = task.arena.?.allocator();
                         } else if (P == CancelToken) {
                             call_args[i] = .{ .flag = &task.cancelled };
+                        } else if (P == Waker) {
+                            call_args[i] = .{ .hub = &task.hub.?.hub };
                         } else {
                             call_args[i] = job.args[user_index];
                             user_index += 1;
                         }
                     }
-                    job.result = @call(.auto, func, call_args);
+                    if (!polls) {
+                        job.result = @call(.auto, func, call_args);
+                        return;
+                    }
+                    const produced = @call(.auto, func, call_args);
+                    const poll = if (@typeInfo(Returned) == .error_union) produced catch |err| {
+                        job.result = err;
+                        return;
+                    } else produced;
+                    switch (poll) {
+                        .pending => task.returned_pending.store(true, .release),
+                        .ready => |value| job.result = value,
+                    }
                 }
 
                 fn settle(task: *Task, env: Env) Error!Task.Settlement {

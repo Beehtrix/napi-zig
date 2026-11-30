@@ -105,6 +105,22 @@ async function main() {
   report.bells_parked = addon.bellsWaiting()
   for (const bell of bells) bell.ring()
   report.bells = (await Promise.all(rings)).map((r) => r.value)
+
+  // Six Async tasks whose work returns .pending until the gate opens, and
+  // one aborted while it waits - on the same pool of two threads.
+  const gateController = new AbortController()
+  const gated = Array.from({ length: 6 }, () => addon.gateWait())
+  const abortedGate = addon.gateWait(gateController.signal)
+  for (let i = 0; i < 5000 && addon.gateWaiting() < 7; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  report.gate_parked = addon.gateWaiting()
+  report.fib_while_gated = await addon.fibAsync(20)
+  gateController.abort(new Error('closed'))
+  report.gate_aborted = await abortedGate.then(
+    () => null,
+    (err) => err.message,
+  )
+  addon.gateSet(3)
+  report.gate = await Promise.all(gated)
   return report
 }
 

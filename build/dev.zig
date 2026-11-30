@@ -222,6 +222,18 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: poll_without_waker.Socket.next returns napi.Poll, so it must take a napi.Waker (after the allocator, if any) to be woken with",
         },
         .{
+            .file = "poll_async_without_waker.zig",
+            .expected = "napi.Async(u32): the work function returns napi.Poll, so it must take a napi.Waker to be woken with",
+        },
+        .{
+            .file = "waker_async_without_poll.zig",
+            .expected = "napi.Async(u32): the work function takes a napi.Waker, so it must return napi.Poll(u32) (.pending until woken)",
+        },
+        .{
+            .file = "async_of_poll.zig",
+            .expected = "napi.Async(napi.Poll(u32)): a task is typed by what it resolves with: a work function that returns napi.Poll(u32) makes a napi.Async(u32)",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,

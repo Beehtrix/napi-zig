@@ -411,6 +411,56 @@ pub fn bellsWaiting() u32 {
     return bells_waiting.load(.monotonic);
 }
 
+// --- Async tasks that wait without a thread -------------------------------------
+
+/// A gate that `Async` tasks wait for: their work function returns
+/// `.pending` until it opens, holding none of the pool's two threads
+/// meanwhile. Static, so that a task never outlives it.
+const Gate = struct {
+    signal: Signal = .{},
+    value: ?u32 = null,
+    wakers: [64]napi.Waker = undefined,
+    waiting: usize = 0,
+};
+
+var gate: Gate = .{};
+
+fn gateWork(waker: napi.Waker) !napi.Poll(u32) {
+    gate.signal.lock();
+    defer gate.signal.unlock();
+    if (gate.value) |value| return .{ .ready = value };
+    for (gate.wakers[0..gate.waiting]) |registered| {
+        if (registered.hub == waker.hub) break;
+    } else {
+        if (gate.waiting == gate.wakers.len) return error.TooManyWaiting;
+        gate.wakers[gate.waiting] = waker;
+        gate.waiting += 1;
+    }
+    return .pending;
+}
+
+/// Resolves with the gate's value once it opens.
+pub fn gateWait(signal: ?napi.AbortSignal) napi.Async(u32) {
+    return napi.Async(u32).spawn(gateWork, .{}).cancelOn(signal);
+}
+
+/// Opens the gate (`null` closes it again).
+pub fn gateSet(value: ?u32) void {
+    gate.signal.lock();
+    defer gate.signal.unlock();
+    gate.value = value;
+    if (value == null) return;
+    for (gate.wakers[0..gate.waiting]) |waker| waker.wake();
+    gate.waiting = 0;
+}
+
+/// Tasks waiting on the gate (an aborted one counts until it opens).
+pub fn gateWaiting() u32 {
+    gate.signal.lock();
+    defer gate.signal.unlock();
+    return @intCast(gate.waiting);
+}
+
 // --- ThreadsafeFunction from the pool -------------------------------------------
 
 /// Distinct threads that ran a pooled countdown.
