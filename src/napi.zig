@@ -66,19 +66,14 @@ test "c.zig only declares symbols that Node.js exports" {
     var lines = std.mem.tokenizeAny(u8, def, "\r\n");
     while (lines.next()) |line| try exported.put(std.testing.allocator, std.mem.trim(u8, line, " \t"), {});
 
-    // The declarations are read from the source text: referencing the
-    // externs themselves would require linking against node.
-    const source: []const u8 = @embedFile("c.zig");
-    const marker = "extern fn ";
     var checked: usize = 0;
-    var rest = source;
-    while (std.mem.indexOf(u8, rest, marker)) |pos| {
-        rest = rest[pos + marker.len ..];
-        const name = rest[0..std.mem.indexOfScalar(u8, rest, '(').?];
+    inline for (@typeInfo(c.sig).@"struct".decl_names) |name| {
         if (!exported.contains(name)) {
             std.debug.print("src/c.zig declares '{s}', which node does not export\n", .{name});
             return error.UnknownSymbol;
         }
+        // Every signature has its generated wrapper.
+        try std.testing.expect(@hasDecl(c, name));
         checked += 1;
     }
     try std.testing.expect(checked > 100);

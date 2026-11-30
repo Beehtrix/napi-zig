@@ -8,6 +8,10 @@ const build_options = @import("napi_build_options");
 /// generator: nothing is exported and no `napi_*` symbol is referenced.
 pub const typegen: bool = build_options.typegen;
 
+/// True when Node-API functions are looked up in the host process at load
+/// time instead of being imported by name (see `c.zig`).
+pub const dynamic_host: bool = build_options.dynamic_host;
+
 /// The Node-API version reported to Node.js.
 pub const napi_version: i32 = build_options.napi_version;
 
@@ -17,5 +21,7 @@ pub const napi_version: i32 = build_options.napi_version;
 ///     pub const napi_allocator: std.mem.Allocator = my_allocator;
 pub const allocator: std.mem.Allocator = if (@hasDecl(root, "napi_allocator"))
     root.napi_allocator
+else if (@import("builtin").cpu.arch.isWasm())
+    std.heap.wasm_allocator
 else
     std.heap.smp_allocator;

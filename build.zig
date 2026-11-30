@@ -37,11 +37,24 @@ pub const AddonOptions = struct {
     dts: ?[]const u8 = "index.d.ts",
     /// Node-API version the addon declares to Node.js.
     napi_version: i32 = default_napi_version,
+    /// How the addon finds the Node-API functions of the process that loads it.
+    host_binding: HostBinding = .import,
     /// Defaults to true everywhere except Windows. Threads created by an
     /// addon must be libc threads to coexist with Node.js.
     link_libc: ?bool = null,
     /// Defaults to stripping debug info in fast and small release modes.
     strip: ?bool = null,
+};
+
+pub const HostBinding = enum {
+    /// Import the functions by name; the OS loader binds them. On Windows
+    /// this ties the addon to a host executable named `node.exe`.
+    import,
+    /// Look the functions up in the running process when the addon is
+    /// loaded. Works with any host executable name (Electron, renamed or
+    /// embedded Node.js) and needs no import library - the equivalent of
+    /// node-gyp's Windows delay-load hook, on every platform.
+    dynamic,
 };
 
 pub const Addon = struct {
@@ -82,18 +95,36 @@ pub fn addAddon(b: *std.Build, options: AddonOptions) *Addon {
 fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) *Addon {
     const os = options.target.result.os.tag;
 
-    const napi_module = createNapiModule(b, napi_builder, .{ .typegen = false, .napi_version = options.napi_version });
+    const dynamic_host = options.host_binding == .dynamic and !options.target.result.cpu.arch.isWasm();
+    const napi_module = createNapiModule(b, napi_builder, .{
+        .typegen = false,
+        .napi_version = options.napi_version,
+        .dynamic_host = dynamic_host,
+    });
     const module = b.createModule(.{
         .root_source_file = options.root_source_file,
         .target = options.target,
         .optimize = options.optimize,
-        .link_libc = options.link_libc orelse (os != .windows),
+        // (dlsym, used for dynamic binding, also comes from libc.)
+        .link_libc = if (dynamic_host and os != .windows) true else options.link_libc orelse (os != .windows),
         .strip = options.strip orelse (options.optimize == .fast or options.optimize == .small),
         .imports = options.imports,
     });
     module.addImport("napi", napi_module);
 
-    const lib = b.addLibrary(.{
+    const is_wasm = options.target.result.cpu.arch.isWasm();
+    const lib = if (is_wasm) wasm: {
+        // Experimental: a WebAssembly module for emnapi-style runtimes. The
+        // host supplies `napi_*` as imports and needs `malloc`/`free`.
+        const exe = b.addExecutable(.{ .name = options.name, .root_module = module });
+        exe.entry = .disabled;
+        exe.rdynamic = true;
+        exe.wasi_exec_model = .reactor;
+        // Callbacks are called through the function table.
+        exe.export_table = true;
+        module.export_symbol_names = &.{ "malloc", "free" };
+        break :wasm exe;
+    } else b.addLibrary(.{
         .linkage = .dynamic,
         .name = options.name,
         .root_module = module,
@@ -102,11 +133,11 @@ fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) 
     // the addon is loaded: ELF allows them to stay undefined, Mach-O needs
     // `-undefined dynamic_lookup`, and Windows needs an import library.
     lib.linker_allow_shlib_undefined = true;
-    if (os == .windows) {
+    if (os == .windows and !dynamic_host) {
         module.addObjectFile(nodeImportLibrary(b, napi_builder, options.target));
     }
 
-    const node_file_name = b.fmt("{s}.node", .{options.name});
+    const node_file_name = b.fmt("{s}.{s}", .{ options.name, if (is_wasm) "wasm" else "node" });
     const addon = b.allocator.create(Addon) catch @panic("OOM");
     addon.* = .{
         .name = options.name,
@@ -151,12 +182,13 @@ fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptions) 
     return addon;
 }
 
-const NapiModuleOptions = struct { typegen: bool, napi_version: i32 };
+const NapiModuleOptions = struct { typegen: bool, napi_version: i32, dynamic_host: bool = false };
 
 fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiModuleOptions) *std.Build.Module {
     const build_options = b.addOptions();
     build_options.addOption(bool, "typegen", options.typegen);
     build_options.addOption(i32, "napi_version", options.napi_version);
+    build_options.addOption(bool, "dynamic_host", options.dynamic_host);
     const module = b.createModule(.{ .root_source_file = napi_builder.path("src/napi.zig") });
     module.addOptions("napi_build_options", build_options);
     return module;
@@ -190,6 +222,7 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption(bool, "typegen", false);
     build_options.addOption(i32, "napi_version", default_napi_version);
+    build_options.addOption(bool, "dynamic_host", false);
     const napi_module = b.addModule("napi", .{
         .root_source_file = b.path("src/napi.zig"),
         .target = target,
@@ -259,7 +292,46 @@ pub fn build(b: *std.Build) void {
     const node_step = b.step("test-node", "Run the Node.js end-to-end tests against the example addon");
     node_step.dependOn(&node_tests.step);
 
+    // The same suite against the example built with dynamic host binding.
+    const dynamic_example = addAddonFrom(b, b, .{
+        .name = "basic",
+        .root_source_file = b.path("examples/basic/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+        .host_binding = .dynamic,
+    });
+    const dynamic_step = b.step("example-dynamic", "Build the example addon with dynamic host binding into zig-out/example-dynamic");
+    dynamic_example.installTo(b, dynamic_step, .{ .custom = "example-dynamic" });
+    const dynamic_tests = b.addSystemCommand(&.{"node"});
+    dynamic_tests.addFileArg(b.path("examples/basic/test/run.mjs"));
+    dynamic_tests.addFileArg(dynamic_example.node_file);
+    dynamic_tests.addFileArg(dynamic_example.dts_file.?);
+    dynamic_tests.has_side_effects = true;
+    const node_dynamic_step = b.step("test-node-dynamic", "Run the Node.js tests against the dynamically bound example");
+    node_dynamic_step.dependOn(&dynamic_tests.step);
+
+    // Experimental WebAssembly build of a thread-free fixture, run through
+    // emnapi when its runtime is installed (see test/wasm/README.md).
+    const wasm_fixture = addAddonFrom(b, b, .{
+        .name = "fixture",
+        .root_source_file = b.path("test/wasm/lib.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }),
+        .optimize = .small,
+        .napi = undefined,
+    });
+    const wasm_step = b.step("wasm", "Build the WebAssembly fixture into zig-out/wasm");
+    wasm_fixture.installTo(b, wasm_step, .{ .custom = "wasm" });
+    const wasm_tests = b.addSystemCommand(&.{"node"});
+    wasm_tests.addFileArg(b.path("test/wasm/run.mjs"));
+    wasm_tests.addFileArg(wasm_fixture.node_file);
+    wasm_tests.has_side_effects = true;
+    const wasm_test_step = b.step("test-wasm", "Run the WebAssembly fixture under emnapi (skips if emnapi is not installed)");
+    wasm_test_step.dependOn(&wasm_tests.step);
+
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(unit_step);
     test_step.dependOn(node_step);
+    test_step.dependOn(node_dynamic_step);
+    test_step.dependOn(wasm_test_step);
 }

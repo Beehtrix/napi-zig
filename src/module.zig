@@ -65,6 +65,7 @@ pub fn module(comptime Root: type) void {
 
     const Registration = struct {
         fn register(raw_env: c.napi_env, exports: c.napi_value) callconv(.c) c.napi_value {
+            c.bindHost();
             const env: Env = .{ .raw = raw_env };
             populate(env, exports) catch |err| {
                 env.throwZigError(err);
@@ -101,6 +102,8 @@ pub fn module(comptime Root: type) void {
         }
     };
 
-    @export(&Registration.register, .{ .name = "napi_register_module_v1" });
+    // emnapi (Node-API for WebAssembly) looks for its own entry point name.
+    const is_wasm = @import("builtin").cpu.arch.isWasm();
+    @export(&Registration.register, .{ .name = if (is_wasm) "napi_register_wasm_v1" else "napi_register_module_v1" });
     @export(&Registration.apiVersion, .{ .name = "node_api_module_get_api_version_v1" });
 }

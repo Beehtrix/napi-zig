@@ -20,10 +20,15 @@ pub const Env = struct {
     pub fn check(env: Env, status: c.napi_status) error{PendingException}!void {
         if (status == .ok) return;
         if (!env.isExceptionPending()) {
-            var info: ?*const c.napi_extended_error_info = null;
-            _ = c.napi_get_last_error_info(env.raw, &info);
-            const msg: [*:0]const u8 = if (info) |i| (i.error_message orelse "Node-API call failed") else "Node-API call failed";
-            const thrower: *const @TypeOf(c.napi_throw_error) = switch (status) {
+            var msg: [*:0]const u8 = "Node-API call failed";
+            // emnapi implements this one in C, which a pure Zig build does
+            // not link; fall back to the generic message there.
+            if (!comptime @import("builtin").cpu.arch.isWasm()) {
+                var info: ?*const c.napi_extended_error_info = null;
+                _ = c.napi_get_last_error_info(env.raw, &info);
+                if (info) |i| msg = i.error_message orelse msg;
+            }
+            _ = switch (status) {
                 .object_expected,
                 .string_expected,
                 .name_expected,
@@ -34,10 +39,9 @@ pub const Env = struct {
                 .bigint_expected,
                 .date_expected,
                 .arraybuffer_expected,
-                => &c.napi_throw_type_error,
-                else => &c.napi_throw_error,
+                => c.napi_throw_type_error(env.raw, null, msg),
+                else => c.napi_throw_error(env.raw, null, msg),
             };
-            _ = thrower(env.raw, null, msg);
         }
         return error.PendingException;
     }

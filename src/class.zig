@@ -145,8 +145,9 @@ pub const ClassInfo = struct {
     parent: ?*const ClassInfo,
     /// Offset of the embedded base inside this class's struct.
     parent_offset: usize,
-    /// Offset of the struct inside its `Box`.
-    value_offset: usize,
+    /// Where the struct sits relative to the box header. (Zig is free to
+    /// order the two fields either way, so this may be negative.)
+    value_delta: isize,
 };
 
 /// What `napi_wrap` actually stores: a header followed by the struct.
@@ -177,7 +178,7 @@ pub fn Class(comptime T: type) type {
             .name = js_name,
             .parent = if (Base) |B| &Class(B).info else null,
             .parent_offset = if (Base) |B| @offsetOf(T, baseFieldName(T, B)) else 0,
-            .value_offset = @offsetOf(Box, "value"),
+            .value_delta = @as(isize, @offsetOf(Box, "value")) - @as(isize, @offsetOf(Box, "header")),
         };
 
         /// Identifies this class in the per-env constructor table.
@@ -311,7 +312,7 @@ pub fn Class(comptime T: type) type {
                 try env.check(c.napi_unwrap(env.raw, value, &raw));
                 const header: *Header = @ptrCast(@alignCast(raw.?));
                 var current: ?*const ClassInfo = header.info;
-                var address = @intFromPtr(header) + header.info.value_offset;
+                var address = @intFromPtr(header) +% @as(usize, @bitCast(header.info.value_delta));
                 while (current) |class_info| : (current = class_info.parent) {
                     if (class_info == &info) return @ptrFromInt(address);
                     address += class_info.parent_offset;
@@ -382,7 +383,8 @@ pub fn Class(comptime T: type) type {
 
         fn finalize(raw_env: c.napi_env, raw: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void {
             const env: Env = .{ .raw = raw_env };
-            const box: *Box = @ptrCast(@alignCast(raw.?));
+            const header: *Header = @ptrCast(@alignCast(raw.?));
+            const box: *Box = @alignCast(@fieldParentPtr("header", header));
             const data: *@import("env.zig").InstanceData = @ptrCast(@alignCast(hint.?));
             const self_ref = data.instances.get(@intFromPtr(&box.value));
             forEachAddress(box, data, struct {
