@@ -173,6 +173,152 @@ pub fn countdownFrom(progress: Progress, from: u32) !void {
     return countdown(from, progress);
 }
 
+// --- thread-safe functions that return (1.8) -----------------------------------
+
+/// The callback answers with a number - or a promise of one.
+const Ask = napi.ThreadsafeFunction(fn (u32) i64);
+
+fn sumAnswersWork(alloc: std.mem.Allocator, ask: Ask, count: u32) !napi.Outcome(i64) {
+    defer ask.release();
+    var sum: i64 = 0;
+    for (0..count) |i| switch (try ask.callWait(alloc, .{@intCast(i)})) {
+        .returned => |answer| sum += answer,
+        // Rejects with exactly what the callback threw.
+        .threw => |thrown| return .{ .threw = thrown },
+    };
+    return .{ .returned = sum };
+}
+
+/// Asks `ask(0)`, `ask(1)`, ... `ask(count - 1)` from a pool thread, one
+/// at a time, waiting for each answer; resolves with their sum.
+pub fn sumAnswers(count: u32, ask: Ask) napi.Async(napi.Outcome(i64)) {
+    return .spawn(sumAnswersWork, .{ ask, count });
+}
+
+fn askWithin(alloc: std.mem.Allocator, ask: Ask, timeout_ms: u32) !napi.Outcome(i64) {
+    defer ask.release();
+    const pending = try ask.start(.{1});
+    errdefer pending.deinit();
+    return pending.timedWait(alloc, @as(u64, timeout_ms) * std.time.ns_per_ms);
+}
+
+/// `ask(1)`, rejecting with `Timeout` if the answer takes longer than
+/// `timeout_ms`.
+pub fn askTimeout(timeout_ms: u32, ask: Ask) napi.Async(napi.Outcome(i64)) {
+    return .spawn(askWithin, .{ ask, timeout_ms });
+}
+
+/// Waiting on the JS thread would deadlock: this throws `WouldDeadlock`.
+pub fn askOnJsThread(alloc: std.mem.Allocator, ask: Ask) !i64 {
+    defer ask.release();
+    return (try ask.callWait(alloc, .{1})).unwrap();
+}
+
+const Rewrite = napi.ThreadsafeFunction(fn ([]const u8) []const u8);
+
+fn rewriteWork(alloc: std.mem.Allocator, waker: napi.Waker, pending: Rewrite.Pending) !napi.Poll(napi.Outcome([]const u8)) {
+    return switch (pending.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |outcome| .{ .ready = try outcome },
+    };
+}
+
+/// `rewrite(text)`, awaited by a task that holds no thread while JS runs.
+pub fn rewriteAsync(text: []const u8, rewrite: Rewrite) !napi.Async(napi.Outcome([]const u8)) {
+    defer rewrite.release();
+    // Queued now; it runs on the JS thread once this call has returned.
+    const pending = try rewrite.start(.{text});
+    return .spawn(rewriteWork, .{pending});
+}
+
+const Report = napi.ThreadsafeFunction(fn (?anyerror, u32) void);
+
+fn reportThread(fail: bool, report: Report) void {
+    defer report.release();
+    report.call(.{ if (fail) error.DiskFull else null, 7 }) catch {};
+}
+
+/// Calls `report(null, 7)` or `report(Error('DiskFull'), 7)` from another
+/// thread (an err-first callback).
+pub fn reportFrom(fail: bool, report: Report) !void {
+    errdefer report.release();
+    try napi.spawnDetached(reportThread, .{ fail, report });
+}
+
+const Echo = napi.ThreadsafeFunction(fn (napi.Captured) void);
+
+fn echoThread(value: napi.Captured, echo: Echo) void {
+    defer echo.release();
+    echo.call(.{value}) catch value.deinit();
+}
+
+/// Hands `value` - any JS value - to another thread and back to `echo`.
+pub fn echoLater(value: napi.Captured, echo: Echo) !void {
+    errdefer echo.release();
+    errdefer value.deinit();
+    try napi.spawnDetached(echoThread, .{ value, echo });
+}
+
+// --- pool jobs that wait without a thread (1.8) --------------------------------
+
+/// A gate that pool jobs wait at (process-wide).
+var pool_gate: struct {
+    mutex: std.Io.Mutex = .init,
+    open: bool = false,
+    waiters: [64]napi.Waker = undefined,
+    waiting: usize = 0,
+    runs: u32 = 0,
+} = .{};
+
+fn gatedJob(waker: napi.Waker, id: u32, report: Progress) !napi.Poll(void) {
+    {
+        pool_gate.mutex.lockUncancelable(io);
+        defer pool_gate.mutex.unlock(io);
+        pool_gate.runs += 1;
+        if (!pool_gate.open) {
+            if (pool_gate.waiting == pool_gate.waiters.len) return error.TooManyWaiters;
+            pool_gate.waiters[pool_gate.waiting] = waker;
+            pool_gate.waiting += 1;
+            return .pending; // the pool thread is free again
+        }
+    }
+    defer report.release();
+    try report.call(.{ id, "through" });
+    return .{ .ready = {} };
+}
+
+/// A job on the `Async` pool that waits for `openPoolGate` without holding
+/// a pool thread, then calls `report(id, 'through')`.
+pub fn waitAtPoolGate(env: napi.Env, id: u32, report: Progress) !void {
+    errdefer report.release();
+    try napi.spawnOnPool(env, gatedJob, .{ id, report });
+}
+
+/// Opens (or closes again) the gate; opening wakes every waiting job.
+pub fn setPoolGate(open: bool) void {
+    var wake: [64]napi.Waker = undefined;
+    var count: usize = 0;
+    {
+        pool_gate.mutex.lockUncancelable(io);
+        defer pool_gate.mutex.unlock(io);
+        pool_gate.open = open;
+        if (open) {
+            count = pool_gate.waiting;
+            @memcpy(wake[0..count], pool_gate.waiters[0..count]);
+            pool_gate.waiting = 0;
+        }
+    }
+    for (wake[0..count]) |w| w.wake();
+}
+
+/// How many times gated jobs have run (a parked job runs once more when
+/// woken).
+pub fn poolGateRuns() u32 {
+    pool_gate.mutex.lockUncancelable(io);
+    defer pool_gate.mutex.unlock(io);
+    return pool_gate.runs;
+}
+
 // --- env cleanup hooks ---------------------------------------------------------
 
 var teardowns = std.atomic.Value(u32).init(0);

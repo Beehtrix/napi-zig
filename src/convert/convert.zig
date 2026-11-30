@@ -116,7 +116,7 @@ pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) 
     switch (@typeInfo(T)) {
         .void, .bool, .float, .@"enum" => return null,
         .int => |i| return if (i.bits <= 128) null else unsupported,
-        .comptime_int, .comptime_float, .null => return if (dir == .output) null else unsupported,
+        .comptime_int, .comptime_float, .null, .error_set => return if (dir == .output) null else unsupported,
         .optional => |o| return problem(o.child, dir, Root),
         .array => |a| return problem(a.child, dir, Root),
         .pointer => |p| switch (p.size) {
@@ -526,6 +526,8 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
                 }
             },
         },
+        // An `Error` whose message and `code` are the error's name (1.8).
+        .error_set => return env.createZigError(value),
         .error_union => @compileError("napi: unwrap the error union before converting '" ++ @typeName(T) ++ "'"),
         else => @compileError("napi: type '" ++ @typeName(T) ++ "' cannot be converted to a JS value"),
     }

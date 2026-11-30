@@ -211,6 +211,9 @@ pub const InstanceData = struct {
     /// thread-safe function for the env, created on first use and never
     /// released (it closes with the env). See `async/waker.zig`.
     wake_tsfn: c.napi_threadsafe_function = null,
+    /// Where `napi.Captured.deinit` sends a value to be released on the JS
+    /// thread: created on first use, closes with the env.
+    release_tsfn: c.napi_threadsafe_function = null,
     /// Stream steps parked on a waker; while there are any, `wake_tsfn`
     /// keeps the event loop alive.
     parked_steps: u32 = 0,

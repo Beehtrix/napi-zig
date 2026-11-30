@@ -11,6 +11,7 @@
 const std = @import("std");
 const config = @import("../core/config.zig");
 const work = @import("work.zig");
+const Waker = @import("waker.zig").Waker;
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
 
@@ -105,8 +106,27 @@ fn reap() void {
 /// to start, and a browser page has only so many). Jobs that live long or
 /// wait for JS - an event loop, a watcher - would hold a pool thread the
 /// whole time; give those `spawnDetached`. (1.3)
+///
+/// A job that has to wait can instead take a `napi.Waker` and return
+/// `napi.Poll(void)` (or `!napi.Poll(void)`), like the work function of a
+/// `napi.Async` task: `.pending` frees the pool thread, and the job runs
+/// again after `waker.wake()`. A parked job keeps the process alive
+/// until it finishes. (1.8)
 pub fn spawnOnPool(env: Env, comptime func: anytype, args: anytype) Error!void {
     const Args = @TypeOf(args);
+    const takes_waker = comptime for (@typeInfo(@TypeOf(func)).@"fn".param_types) |P| {
+        if (P == Waker) break true;
+    } else false;
+    if (takes_waker) {
+        // The task machinery runs it as is: injected waker, re-runs.
+        const Polled = struct {
+            fn done(_: *anyopaque, _: Env, _: work.Task.Settlement) void {}
+            var no_context: u8 = 0;
+        };
+        const arena = try config.allocator.create(std.heap.ArenaAllocator);
+        arena.* = .init(config.allocator);
+        return work.Async(void).spawn(func, args).startNative(env, arena, &Polled.no_context, &Polled.done);
+    }
     const Job = struct {
         fn run(job_args: Args) void {
             const result = @call(.auto, func, job_args);

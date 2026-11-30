@@ -57,6 +57,10 @@ pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
 pub const Typed = @import("types/typed.zig").Typed;
 pub const ThreadsafeFunction = @import("async/threadsafe_function.zig").ThreadsafeFunction;
+/// A thrown JS value held across threads (1.8).
+pub const Captured = @import("types/captured.zig").Captured;
+/// What a JS call did: returned a `T` or threw (1.8).
+pub const Outcome = @import("types/captured.zig").Outcome;
 pub const Class = @import("binding/class.zig").Class;
 pub const Reference = @import("binding/class.zig").Reference;
 

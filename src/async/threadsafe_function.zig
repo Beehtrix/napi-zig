@@ -12,6 +12,34 @@
 //! Arguments are deep-copied when `call` is made, so they may point to
 //! memory that is freed right afterwards. The function keeps the event loop
 //! alive until `release` is called (or use `unref`).
+//!
+//! ## Getting the result back (1.8)
+//!
+//! When the signature has a return type, a call can wait for what the JS
+//! function returned - or threw:
+//!
+//!     const Ask = napi.ThreadsafeFunction(fn (u32) []const u8);
+//!
+//!     fn worker(alloc: Allocator, ask: Ask) !void {
+//!         switch (try ask.callWait(alloc, .{42})) {      // blocks this thread
+//!             .returned => |answer| ...,                  // converted into `alloc`
+//!             .threw => |thrown| thrown.deinit(),         // or hand it back to JS
+//!         }
+//!     }
+//!
+//! If the JS function returns a promise (or any thenable), the call waits
+//! for it to settle. The result is converted on the JS thread; a value
+//! that does not convert counts as a throw of the conversion's `TypeError`.
+//! `start` queues the call and returns a `Pending` instead, which can be
+//! waited for (`wait`, `timedWait`) or polled from a step that takes a
+//! `napi.Waker` (`poll`), e.g. the work function of a `napi.Async` task,
+//! so that no thread is held while JS runs. Never wait on the JS thread
+//! itself: that would deadlock (`error.WouldDeadlock`).
+//!
+//! Arguments may also be Zig errors (`?anyerror` for an err-first
+//! callback: `null`, or an `Error` whose message and `code` are the error
+//! name) and handles made on the JS thread that are `napi_sendable`
+//! (`napi.Captured`, `napi.Reference(T)`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,6 +49,13 @@ const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
+const Value = @import("../core/value.zig").Value;
+const waker_mod = @import("waker.zig");
+const Waker = waker_mod.Waker;
+const Poll = waker_mod.Poll;
+const captured_mod = @import("../types/captured.zig");
+const Captured = captured_mod.Captured;
+const Outcome = captured_mod.Outcome;
 
 pub const CallError = error{
     /// The function has been released/aborted or the env is shutting down.
@@ -28,24 +63,38 @@ pub const CallError = error{
     QueueFull,
     OutOfMemory,
     Unexpected,
+    /// A wait on the JS thread, which is the one that would have to run
+    /// the call. (1.8)
+    WouldDeadlock,
 };
 
 pub fn ThreadsafeFunction(comptime Signature: type) type {
-    switch (@typeInfo(Signature)) {
-        .@"fn" => {},
+    const fn_info = switch (@typeInfo(Signature)) {
+        .@"fn" => |f| f,
         else => @compileError("napi.ThreadsafeFunction expects a function type, e.g. napi.ThreadsafeFunction(fn (u32) void)"),
-    }
+    };
 
     return struct {
         raw: c.napi_threadsafe_function,
+        /// The thread the function was received on (the JS thread).
+        js_thread: std.Thread.Id,
 
         const Self = @This();
         pub const Args = std.meta.ArgsTuple(Signature);
-        pub const napi_ts = .{ .function = Signature, .returns_void = true };
+        /// What the JS function returns (converted on the JS thread).
+        pub const Result = fn_info.return_type.?;
+        pub const napi_ts = if (Result == void)
+            .{ .function = Signature, .returns_void = true }
+        else
+            .{ .function = Signature, .returns_awaitable = true };
 
         const Packet = struct {
             arena: ArenaAllocator,
             args: Args,
+            /// Set for a call whose result is waited for.
+            reply: ?*Reply = null,
+            /// How many arguments were handed to JS.
+            args_taken: usize = 0,
         };
 
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
@@ -53,7 +102,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             const name = try env.createString("napi-zig:tsfn");
             var result: c.napi_threadsafe_function = null;
             try env.check(c.napi_create_threadsafe_function(env.raw, raw, null, name, 0, 1, null, null, null, &callJs, &result));
-            return .{ .raw = result };
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
         }
 
         /// Called by the binding layer when a later argument fails to
@@ -62,17 +111,39 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             self.release();
         }
 
-        /// Queues a call to the JS function; returns immediately.
+        /// Queues a call to the JS function; returns immediately. What it
+        /// returns is ignored (an exception it throws is uncaught).
         pub fn call(self: Self, args: Args) CallError!void {
-            return self.enqueue(args, .nonblocking);
+            return self.enqueue(args, .nonblocking, null);
         }
 
         /// Like `call`, but blocks while the queue is full.
         pub fn callBlocking(self: Self, args: Args) CallError!void {
-            return self.enqueue(args, .blocking);
+            return self.enqueue(args, .blocking, null);
         }
 
-        fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode) CallError!void {
+        /// Calls the JS function and blocks the calling thread until it has
+        /// returned (or a promise it returned has settled). The result is
+        /// converted into `alloc`. Not on the JS thread. (1.8)
+        pub fn callWait(self: Self, alloc: Allocator, args: Args) CallError!Outcome(Result) {
+            const pending = try self.start(args);
+            return pending.wait(alloc);
+        }
+
+        /// Queues a call whose result is wanted later: wait for it, poll it
+        /// or drop it (`deinit`). Any thread. (1.8)
+        pub fn start(self: Self, args: Args) CallError!Pending {
+            const reply = try config.allocator.create(Reply);
+            reply.* = .{ .arena = .init(config.allocator), .js_thread = self.js_thread };
+            errdefer {
+                reply.arena.deinit();
+                config.allocator.destroy(reply);
+            }
+            try self.enqueue(args, .nonblocking, reply);
+            return .{ .reply = reply };
+        }
+
+        fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply) CallError!void {
             const packet = try config.allocator.create(Packet);
             packet.arena = .init(config.allocator);
             errdefer {
@@ -80,6 +151,8 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
                 config.allocator.destroy(packet);
             }
             packet.args = try clone(Args, packet.arena.allocator(), args);
+            packet.reply = reply;
+            packet.args_taken = 0;
             switch (c.napi_call_threadsafe_function(self.raw, packet, mode)) {
                 .ok => {},
                 .closing => return error.Closing,
@@ -116,24 +189,263 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         fn callJs(raw_env: c.napi_env, js_callback: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
             const packet: *Packet = @ptrCast(@alignCast(data orelse return));
+            const reply = packet.reply;
             defer {
+                abandonArgs(raw_env, packet);
                 packet.arena.deinit();
                 config.allocator.destroy(packet);
             }
             // Both are null when the env is being torn down.
-            if (raw_env == null or js_callback == null) return;
+            if (raw_env == null or js_callback == null) {
+                if (reply) |r| r.complete(error.Closing);
+                return;
+            }
             const env: Env = .{ .raw = raw_env };
 
             var argv: [packet.args.len]c.napi_value = undefined;
+            var converted: usize = 0;
             inline for (0..packet.args.len) |i| {
-                argv[i] = convert.toJs(env, packet.args[i]) catch return;
+                argv[i] = convert.toJs(env, packet.args[i]) catch {
+                    packet.args_taken = converted;
+                    // (Without a reply, the exception is reported as
+                    // uncaught, like a throw of the callback.)
+                    if (reply) |r| r.settleWithException(env);
+                    return;
+                };
+                converted = i + 1;
             }
-            const recv = env.getUndefined() catch return;
-            // A JS exception left pending here is reported by Node.js as an
-            // uncaught exception, which is the right outcome for a callback.
-            _ = c.napi_call_function(raw_env, recv, js_callback, argv.len, &argv, null);
+            packet.args_taken = converted;
+            const recv = env.getUndefined() catch {
+                if (reply) |r| r.complete(error.Unexpected);
+                return;
+            };
+            if (reply == null) {
+                // A JS exception left pending here is reported by Node.js
+                // as an uncaught exception, which is the right outcome for
+                // a callback.
+                _ = c.napi_call_function(raw_env, recv, js_callback, argv.len, &argv, null);
+                return;
+            }
+            var result: c.napi_value = null;
+            if (c.napi_call_function(raw_env, recv, js_callback, argv.len, &argv, &result) != .ok) {
+                return reply.?.settleWithException(env);
+            }
+            reply.?.settleWith(env, result);
         }
+
+        /// Sendable handles among the arguments that were never converted
+        /// (so never handed to JS) are released.
+        fn abandonArgs(raw_env: c.napi_env, packet: *Packet) void {
+            inline for (0..packet.args.len) |i| {
+                const A = @TypeOf(packet.args[i]);
+                if (comptime convert.hasHook(A, "napi_sendable") and convert.hasHook(A, "napiAbandon")) {
+                    if (i >= packet.args_taken) {
+                        if (raw_env != null) packet.args[i].napiAbandon(.{ .raw = raw_env });
+                    }
+                }
+            }
+        }
+
+        /// A call in flight whose result is wanted. Shared by the caller
+        /// and the JS thread; freed by whichever lets go last.
+        const Reply = struct {
+            /// The caller and the JS side.
+            holders: std.atomic.Value(u8) = .init(2),
+            done: std.Io.Event = .unset,
+            /// Guards `waker` against `complete`.
+            locked: std.atomic.Value(bool) = .init(false),
+            waker: ?Waker = null,
+            finished: bool = false,
+            /// What `outcome` points into.
+            arena: ArenaAllocator,
+            outcome: CallError!Outcome(Result) = error.Closing,
+            js_thread: std.Thread.Id,
+
+            fn lock(r: *Reply) void {
+                while (r.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            }
+
+            fn unlock(r: *Reply) void {
+                r.locked.store(false, .release);
+            }
+
+            /// JS thread: the callback returned `value`. A promise (or
+            /// thenable) is waited for.
+            fn settleWith(r: *Reply, env: Env, value: c.napi_value) void {
+                if (isThenable(env, value)) {
+                    r.adopt(env, value) catch r.settleWithException(env);
+                    return;
+                }
+                r.settleWithValue(env, value);
+            }
+
+            fn settleWithValue(r: *Reply, env: Env, value: c.napi_value) void {
+                if (Result == void) return r.complete(.{ .returned = {} });
+                const converted = convert.fromJs(Result, env, value, r.arena.allocator()) catch
+                    return r.settleWithException(env);
+                r.complete(.{ .returned = converted });
+            }
+
+            /// JS thread: what is pending in the env is the outcome.
+            fn settleWithException(r: *Reply, env: Env) void {
+                const thrown = (Captured.takePending(env) catch null) orelse
+                    return r.complete(error.Unexpected);
+                r.complete(.{ .threw = thrown });
+            }
+
+            fn settleWithCaptured(r: *Reply, env: Env, value: c.napi_value) void {
+                const thrown = Captured.capture(env, value) catch return r.complete(error.OutOfMemory);
+                r.complete(.{ .threw = thrown });
+            }
+
+            /// `Promise.resolve(value).then(onFulfilled, onRejected)`.
+            fn adopt(r: *Reply, env: Env, value: c.napi_value) Error!void {
+                const global: Value = .{ .env = env, .raw = try env.getGlobal() };
+                const promise_ctor = try global.get("Promise");
+                const promise = try (try promise_ctor.get("resolve")).call(promise_ctor, .{Value{ .env = env, .raw = value }});
+                var on_fulfilled: c.napi_value = null;
+                var on_rejected: c.napi_value = null;
+                try env.check(c.napi_create_function(env.raw, "", 0, &fulfilled, r, &on_fulfilled));
+                try env.check(c.napi_create_function(env.raw, "", 0, &rejected, r, &on_rejected));
+                _ = try (try promise.get("then")).call(promise, .{ Value{ .env = env, .raw = on_fulfilled }, Value{ .env = env, .raw = on_rejected } });
+            }
+
+            fn fulfilled(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+                const r, const arg = settledArg(raw_env, info) orelse return null;
+                r.settleWithValue(.{ .raw = raw_env }, arg);
+                return null;
+            }
+
+            fn rejected(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+                const r, const arg = settledArg(raw_env, info) orelse return null;
+                r.settleWithCaptured(.{ .raw = raw_env }, arg);
+                return null;
+            }
+
+            fn settledArg(raw_env: c.napi_env, info: c.napi_callback_info) ?struct { *Reply, c.napi_value } {
+                var argv: [1]c.napi_value = .{null};
+                var argc: usize = 1;
+                var data: ?*anyopaque = null;
+                if (c.napi_get_cb_info(raw_env, info, &argc, &argv, null, &data) != .ok) return null;
+                const r: *Reply = @ptrCast(@alignCast(data.?));
+                if (argv[0] == null) argv[0] = (Env{ .raw = raw_env }).getUndefined() catch return null;
+                return .{ r, argv[0] };
+            }
+
+            /// JS thread (or teardown): hands the outcome over, once.
+            fn complete(r: *Reply, outcome: CallError!Outcome(Result)) void {
+                r.lock();
+                r.outcome = outcome;
+                r.finished = true;
+                const w = r.waker;
+                r.unlock();
+                r.done.set(io);
+                if (w) |w_| w_.wake();
+                r.let_go();
+            }
+
+            fn let_go(r: *Reply) void {
+                if (r.holders.fetchSub(1, .acq_rel) != 1) return;
+                // The caller dropped it first: nobody takes the outcome.
+                if (r.outcome) |o| o.deinit() else |_| {}
+                r.arena.deinit();
+                config.allocator.destroy(r);
+            }
+        };
+
+        /// A call queued by `start`. Exactly one of `wait`, a `timedWait`
+        /// that does not time out, a `poll` that returns `.ready`, or
+        /// `deinit` consumes it. (1.8)
+        pub const Pending = struct {
+            reply: *Reply,
+
+            /// Blocks until the call has completed; the result is copied
+            /// into `alloc`. Not on the JS thread.
+            pub fn wait(self: Pending, alloc: Allocator) CallError!Outcome(Result) {
+                if (std.Thread.getCurrentId() == self.reply.js_thread) {
+                    self.deinit();
+                    return error.WouldDeadlock;
+                }
+                self.reply.done.waitUncancelable(io);
+                return self.take(alloc);
+            }
+
+            /// `wait`, giving up after `timeout_ns` nanoseconds with
+            /// `error.Timeout` (the call stays pending: wait again or
+            /// `deinit`).
+            pub fn timedWait(self: Pending, alloc: Allocator, timeout_ns: u64) (CallError || error{Timeout})!Outcome(Result) {
+                if (std.Thread.getCurrentId() == self.reply.js_thread) return error.WouldDeadlock;
+                self.reply.done.waitTimeout(io, .{ .duration = .{
+                    .raw = .fromNanoseconds(@intCast(timeout_ns)),
+                    .clock = .awake,
+                } }) catch |err| switch (err) {
+                    error.Timeout => if (!self.reply.done.isSet()) return error.Timeout,
+                    error.Canceled => return error.Timeout,
+                };
+                return self.take(alloc);
+            }
+
+            /// For a step that takes a `napi.Waker`: `.ready` (the result
+            /// copied into `alloc`) once the call has completed, else
+            /// `.pending`, and `waker` is woken when it completes.
+            pub fn poll(self: Pending, alloc: Allocator, waker: Waker) Poll(CallError!Outcome(Result)) {
+                const r = self.reply;
+                r.lock();
+                if (!r.finished) {
+                    r.waker = waker;
+                    r.unlock();
+                    return .pending;
+                }
+                r.unlock();
+                return .{ .ready = self.take(alloc) };
+            }
+
+            /// Whether the call has completed (`wait` would not block).
+            pub fn isDone(self: Pending) bool {
+                return self.reply.done.isSet();
+            }
+
+            /// Drops the call: its result, when it comes, is discarded.
+            /// Any thread.
+            pub fn deinit(self: Pending) void {
+                const r = self.reply;
+                r.lock();
+                r.waker = null;
+                r.unlock();
+                r.let_go();
+            }
+
+            fn take(self: Pending, alloc: Allocator) CallError!Outcome(Result) {
+                const r = self.reply;
+                defer {
+                    // Ownership of a thrown value has moved to the result.
+                    r.outcome = error.Closing;
+                    r.let_go();
+                }
+                const outcome = try r.outcome;
+                return switch (outcome) {
+                    .returned => |v| .{ .returned = try clone(Result, alloc, v) },
+                    .threw => |t| .{ .threw = t },
+                };
+            }
+        };
     };
+}
+
+/// What callers block with. napi-zig's threads are not tasks of an `Io`
+/// instance; the futexes of the process-wide one work from any thread.
+const io = std.Io.Threaded.global_single_threaded.io();
+
+fn isThenable(env: Env, value: c.napi_value) bool {
+    const kind = env.typeOf(value) catch return false;
+    if (kind != .object and kind != .function) return false;
+    var is_promise = false;
+    if (c.napi_is_promise(env.raw, value, &is_promise) == .ok and is_promise) return true;
+    const then = (Value{ .env = env, .raw = value }).get("then") catch {
+        _ = env.takeException();
+        return false;
+    };
+    return (then.typeOf() catch return false) == .function;
 }
 
 /// Deep-copies `value` into `arena` so it can cross threads.
@@ -145,35 +457,44 @@ pub fn clone(comptime T: type, arena: Allocator, value: T) Allocator.Error!T {
                     try arena.allocSentinel(p.child, value.len, s)
                 else
                     try arena.alloc(p.child, value.len);
-                for (out, value) |*dst, src| dst.* = try clone(p.child, arena, src);
+                for (out, value) |*dst, src| dst.* = (if (comptime isErrorSet(p.child)) src else try clone(p.child, arena, src));
                 return out;
             },
             else => @compileError("napi: '" ++ @typeName(T) ++ "' cannot be sent to a thread-safe function"),
         },
-        .optional => |o| return if (value) |v| try clone(o.child, arena, v) else null,
+        .optional => |o| {
+            if (comptime isErrorSet(o.child)) return @as(T, value);
+            return if (value) |v| try clone(o.child, arena, v) else null;
+        },
         .array => |a| {
             var out: T = undefined;
-            for (&out, value) |*dst, src| dst.* = try clone(a.child, arena, src);
+            for (&out, value) |*dst, src| dst.* = (if (comptime isErrorSet(a.child)) src else try clone(a.child, arena, src));
             return out;
         },
         .@"struct" => |s| {
+            // A handle made on the JS thread for exactly this: moved as is.
+            if (comptime convert.hasHook(T, "napi_sendable")) return value;
             if (comptime convert.hasHook(T, "toNapi")) {
                 @compileError("napi: '" ++ @typeName(T) ++ "' cannot be sent to a thread-safe function; send plain data instead");
             }
             var out: T = undefined;
             inline for (s.field_names, s.field_types) |name, F| {
-                @field(out, name) = try clone(F, arena, @field(value, name));
+                @field(out, name) = if (comptime isErrorSet(F)) @field(value, name) else try clone(F, arena, @field(value, name));
             }
             return out;
         },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError("napi: untagged union '" ++ @typeName(T) ++ "' cannot be cloned");
             switch (value) {
-                inline else => |payload, tag| return @unionInit(T, @tagName(tag), try clone(@TypeOf(payload), arena, payload)),
+                inline else => |payload, tag| return @unionInit(T, @tagName(tag), (if (comptime isErrorSet(@TypeOf(payload))) payload else try clone(@TypeOf(payload), arena, payload))),
             }
         },
         else => return value,
     }
+}
+
+fn isErrorSet(comptime T: type) bool {
+    return @typeInfo(T) == .error_set;
 }
 
 test clone {

@@ -2004,6 +2004,151 @@ pub fn callbackInSpawn(env: Env, callback: napi.ThreadsafeFunction(fn (FooBar) v
     try napi.spawnOnPool(env, callOnce, .{ @TypeOf(callback), callback, .{FooBar{ .foo = "bar" }} });
 }
 
+// --- thread-safe function results (napi.Outcome, 1.8) ----------------------------------------
+// napi-rs `call_with_return_value` / `call_async`: the JS return value (or
+// exception, or a returned promise's outcome) comes back to the calling
+// thread. Here a pool task polls the call (`Pending.poll`), so no thread
+// waits while JS runs, and settles with the outcome: a throw rejects the
+// promise with the very value JS threw.
+
+fn PollCall(comptime Tsfn: type) type {
+    return struct {
+        fn run(alloc: Allocator, waker: napi.Waker, pending: Tsfn.Pending) !napi.Poll(napi.Outcome(Tsfn.Result)) {
+            return switch (pending.poll(alloc, waker)) {
+                .pending => .pending,
+                .ready => |outcome| .{ .ready = try outcome },
+            };
+        }
+    };
+}
+
+/// Starts `tsfn(args...)` and returns a task that settles with its outcome.
+fn awaitCall(comptime Tsfn: type, tsfn: Tsfn, args: Tsfn.Args) !napi.Async(napi.Outcome(Tsfn.Result)) {
+    defer tsfn.release();
+    const pending = try tsfn.start(args);
+    return .spawn(PollCall(Tsfn).run, .{pending});
+}
+
+fn rejectWith(value: napi.Captured) napi.Outcome(void) {
+    return .{ .threw = value };
+}
+
+/// A task that rejects with a JS value captured on the JS thread.
+pub fn asyncTaskRejectWithCapturedValue(value: napi.Captured) napi.Async(napi.Outcome(void)) {
+    return .spawn(rejectWith, .{value});
+}
+
+const ReturnsString = napi.ThreadsafeFunction(fn () []const u8);
+
+fn callWithCallbackThread(tsfn: ReturnsString) void {
+    defer tsfn.release();
+    var arena: std.heap.ArenaAllocator = .init(napi.allocator);
+    defer arena.deinit();
+    // (Blocks this thread until JS has returned.)
+    const outcome = tsfn.callWait(arena.allocator(), .{}) catch return;
+    outcome.deinit();
+}
+
+pub fn tsfnCallWithCallback(tsfn: ReturnsString) !void {
+    errdefer tsfn.release();
+    try napi.spawnDetached(callWithCallbackThread, .{tsfn});
+}
+
+const ThreeArgs = napi.ThreadsafeFunction(fn (u32, u32, u32) []const u8);
+
+pub fn tsfnAsyncCall(tsfn: ThreeArgs) !napi.Async(napi.Outcome([]const u8)) {
+    return awaitCall(ThreeArgs, tsfn, .{ 0, 1, 2 });
+}
+
+/// Whatever the callback returns (or its promise resolves with) is ignored.
+const NoArgs = napi.ThreadsafeFunction(fn () void);
+
+pub fn tsfnThrowFromJs(tsfn: NoArgs) !napi.Async(napi.Outcome(void)) {
+    return awaitCall(NoArgs, tsfn, .{});
+}
+
+pub fn tsfnThrowFromJsCallbackContainsTsfn(tsfn: NoArgs) !napi.Async(napi.Outcome(void)) {
+    return awaitCall(NoArgs, tsfn, .{});
+}
+
+pub fn tsfnThrowFromJsCatchRecover(tsfn: NoArgs) !napi.Async(napi.Outcome(void)) {
+    return awaitCall(NoArgs, tsfn, .{});
+}
+
+const TakesString = napi.ThreadsafeFunction(fn ([]const u8) void);
+
+pub fn tsfnThrowFromJsCatch(tsfn: TakesString) !napi.Async(napi.Outcome(void)) {
+    return awaitCall(TakesString, tsfn, .{"foo"});
+}
+
+/// Err-first: `(null, 'foo')`.
+const ErrFirstString = napi.ThreadsafeFunction(fn (?anyerror, []const u8) void);
+
+pub fn tsfnThrowFromJsCatchHandled(tsfn: ErrFirstString) !napi.Async(napi.Outcome(void)) {
+    return awaitCall(ErrFirstString, tsfn, .{ null, "foo" });
+}
+
+const ErrFirstAnswer = napi.ThreadsafeFunction(fn (?anyerror, u32) u32);
+
+pub fn tsfnReturnPromise(tsfn: ErrFirstAnswer) !napi.Async(napi.Outcome(u32)) {
+    return awaitCall(ErrFirstAnswer, tsfn, .{ null, 3 });
+}
+
+fn returnPromiseTimeoutWork(alloc: Allocator, tsfn: ErrFirstAnswer) !napi.Outcome(u32) {
+    defer tsfn.release();
+    const pending = try tsfn.start(.{ null, 3 });
+    errdefer pending.deinit();
+    return pending.timedWait(alloc, 150 * std.time.ns_per_ms);
+}
+
+/// Rejects with `Timeout` when the promise takes longer than 150 ms.
+pub fn tsfnReturnPromiseTimeout(tsfn: ErrFirstAnswer) napi.Async(napi.Outcome(u32)) {
+    return .spawn(returnPromiseTimeoutWork, .{tsfn});
+}
+
+const ErrFirstUnknown = napi.ThreadsafeFunction(fn (?anyerror, u32) void);
+
+fn plus110(alloc: Allocator, waker: napi.Waker, pending: ErrFirstUnknown.Pending) !napi.Poll(u32) {
+    return switch (pending.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |outcome| blk: {
+            try (try outcome).unwrap();
+            break :blk .{ .ready = 110 };
+        },
+    };
+}
+
+pub fn callAsyncWithUnknownReturnValue(tsfn: ErrFirstUnknown) !napi.Async(u32) {
+    defer tsfn.release();
+    const pending = try tsfn.start(.{ null, 42 });
+    return .spawn(plus110, .{pending});
+}
+
+// Errors created off the JS thread reach the callback as `Error` objects
+// (message and `code`: the error's name).
+const ErrFirst = napi.ThreadsafeFunction(fn (?anyerror) void);
+
+pub fn threadsafeFunctionThrowError(tsfn: ErrFirst) !void {
+    try napi.spawnDetached(callOnce, .{ ErrFirst, tsfn, .{error.ThrowFromNative} });
+}
+
+pub fn threadsafeFunctionThrowErrorWithStatus(tsfn: ErrFirst) !void {
+    try napi.spawnDetached(callOnce, .{ ErrFirst, tsfn, .{error.CustomErrorStatus} });
+}
+
+pub fn threadsafeFunctionBuildThrowErrorWithStatus(tsfn: ErrFirst) !void {
+    try napi.spawnDetached(callOnce, .{ ErrFirst, tsfn, .{error.CustomErrorStatus} });
+}
+
+const PassBack = napi.ThreadsafeFunction(fn (napi.Captured) void);
+
+/// The JS value captured on the JS thread is handed to the callback from
+/// another thread, as itself.
+pub fn threadsafeFunctionClosureCapture(value: napi.Captured, tsfn: PassBack) !void {
+    errdefer value.deinit();
+    try napi.spawnDetached(callOnce, .{ PassBack, tsfn, .{value} });
+}
+
 // --- handle scopes -------------------------------------------------------------------------
 
 /// The length of each string, 1 for objects, 0 otherwise; each element is

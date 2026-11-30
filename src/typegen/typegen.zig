@@ -547,7 +547,13 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         if (@hasField(D, "async_iterator")) return "AsyncIterableIterator<" ++ tsTypeIn(Root, d.async_iterator, subst) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsTypeIn(Root, d.iterator, subst) ++ ">";
         if (@hasField(D, "promise")) return "Promise<" ++ tsTypeIn(Root, d.promise, subst) ++ ">";
-        if (@hasField(D, "function")) return functionType(Root, d.function, @hasField(D, "returns_void"), subst);
+        if (@hasField(D, "function")) {
+            const ret = functionType(Root, d.function, @hasField(D, "returns_void"), subst);
+            if (!@hasField(D, "returns_awaitable")) return ret;
+            // A thread-safe function waits for a returned promise.
+            const R = @typeInfo(d.function).@"fn".return_type.?;
+            return ret ++ " | Promise<" ++ tsTypeIn(Root, R, subst) ++ ">";
+        }
         @compileError("napi: unknown napi_ts descriptor on '" ++ @typeName(T) ++ "'");
     }
     if (convert.hasHook(T, "fromNapi") or convert.hasHook(T, "toNapi")) return "unknown";
@@ -558,6 +564,7 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         .bool => "boolean",
         .int => |i| if (i.bits > 64) "bigint" else "number",
         .float, .comptime_int, .comptime_float => "number",
+        .error_set => "Error",
         .optional => |o| tsTypeIn(Root, o.child, subst) ++ " | null",
         .error_union => |eu| tsTypeIn(Root, eu.payload, subst),
         .array => |a| fixedArray(tsTypeIn(Root, a.child, subst), a.len),
