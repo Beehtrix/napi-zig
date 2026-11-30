@@ -42,6 +42,8 @@ pub const Field = struct {
 
 pub const ClassDecl = struct {
     name: []const u8,
+    /// Name of the base class, for `extends`.
+    extends: ?[]const u8 = null,
     /// Parameters of `init`, or null when the class is constructed from an
     /// object of its fields.
     init: ?[]const Param,
@@ -122,16 +124,27 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type) []const P
 fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
     const s = @typeInfo(T).@"struct";
 
-    var fields: [s.field_names.len]Field = undefined;
+    var fields: [s.field_names.len + class.accessorNames(T).len]Field = undefined;
     var field_count: usize = 0;
     for (s.field_names, s.field_types) |name, F| {
-        const access = class.fieldAccess(name, F);
+        const access = class.fieldAccess(T, name, F);
         if (access == .none) continue;
         fields[field_count] = .{
             .zig_name = name,
             .js_name = naming.jsName(name),
             .ts = tsType(Root, F),
             .readonly = access == .read_only,
+        };
+        field_count += 1;
+    }
+
+    for (class.accessorNames(T)) |name| {
+        const A = class.Accessor(T, name);
+        fields[field_count] = .{
+            .zig_name = name,
+            .js_name = naming.jsName(name),
+            .ts = tsType(Root, A.Type),
+            .readonly = !A.has_set,
         };
         field_count += 1;
     }
@@ -151,6 +164,7 @@ fn describeClass(comptime Root: type, comptime T: type) ClassDecl {
     const has_init = @hasDecl(T, "init");
     return .{
         .name = convert.shortName(T),
+        .extends = if (class.baseOf(T)) |B| (exportedName(Root, B) orelse convert.shortName(B)) else null,
         .init = if (has_init) params(Root, @TypeOf(T.init), null) else null,
         .shape = if (has_init) &.{} else objectFields(Root, T),
         .fields = &final_fields,
@@ -210,6 +224,7 @@ pub fn tsType(comptime Root: type, comptime T: type) []const u8 {
         const d = T.napi_ts;
         const D = @TypeOf(d);
         if (@hasField(D, "literal")) return d.literal;
+        if (@hasField(D, "type")) return tsType(Root, d.type);
         if (@hasField(D, "record")) return "Record<string, " ++ tsType(Root, d.record) ++ ">";
         if (@hasField(D, "map")) return "Map<" ++ tsType(Root, d.map[0]) ++ ", " ++ tsType(Root, d.map[1]) ++ ">";
         if (@hasField(D, "iterator")) return "IterableIterator<" ++ tsType(Root, d.iterator) ++ ">";
@@ -312,7 +327,9 @@ pub fn render(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInfo
         },
         .class => |cls| {
             try renderDoc(w, source, null, cls.name, "");
-            try w.print("export declare class {s} {{\n", .{cls.name});
+            try w.print("export declare class {s}", .{cls.name});
+            if (cls.extends) |base| try w.print(" extends {s}", .{base});
+            try w.writeAll(" {\n");
             if (cls.init) |init_params| {
                 try renderDoc(w, source, cls.name, "init", "  ");
                 try w.writeAll("  constructor(");

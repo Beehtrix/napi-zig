@@ -329,6 +329,119 @@ pub const Vec2 = struct {
     }
 };
 
+/// Computed properties and returning an existing instance.
+pub const Temperature = struct {
+    celsius: f64,
+
+    pub const napi_accessors = .{
+        .fahrenheit = .{ .get = getFahrenheit, .set = setFahrenheit },
+        .is_freezing = .{ .get = isFreezing },
+    };
+
+    pub fn init(celsius: f64) Temperature {
+        return .{ .celsius = celsius };
+    }
+
+    fn getFahrenheit(self: *const Temperature) f64 {
+        return self.celsius * 9 / 5 + 32;
+    }
+
+    fn setFahrenheit(self: *Temperature, value: f64) !void {
+        if (value < -459.67) return error.BelowAbsoluteZero;
+        self.celsius = (value - 32) * 5 / 9;
+    }
+
+    fn isFreezing(self: Temperature) bool {
+        return self.celsius <= 0;
+    }
+
+    /// Returns `this`, so calls can be chained.
+    pub fn warm(self: *Temperature, by: f64) *Temperature {
+        self.celsius += by;
+        return self;
+    }
+};
+
+var live_animals = std.atomic.Value(i32).init(0);
+
+pub const Animal = struct {
+    name: []u8,
+    legs: u32,
+
+    pub fn init(name: []const u8, legs: u32) !Animal {
+        _ = live_animals.fetchAdd(1, .monotonic);
+        return .{ .name = try napi.allocator.dupe(u8, name), .legs = legs };
+    }
+
+    pub fn deinit(self: *Animal) void {
+        napi.allocator.free(self.name);
+        _ = live_animals.fetchSub(1, .monotonic);
+    }
+
+    pub fn describe(self: *const Animal, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s} has {d} legs", .{ self.name, self.legs });
+    }
+
+    pub fn rename(self: *Animal, name: []const u8) !void {
+        const copy = try napi.allocator.dupe(u8, name);
+        napi.allocator.free(self.name);
+        self.name = copy;
+    }
+
+    pub fn kingdom() []const u8 {
+        return "animalia";
+    }
+
+    pub fn liveCount() i32 {
+        return live_animals.load(.monotonic);
+    }
+};
+
+/// `class Dog extends Animal`: the base is embedded, not inherited.
+pub const Dog = struct {
+    pub const napi_extends = Animal;
+
+    tricks: u32 = 0,
+    animal: Animal,
+
+    pub fn init(name: []const u8) !Dog {
+        return .{ .animal = try Animal.init(name, 4) };
+    }
+
+    pub fn learn(self: *Dog) u32 {
+        self.tricks += 1;
+        return self.tricks;
+    }
+
+    /// Overrides `Animal.describe`.
+    pub fn describe(self: *const Dog, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s} the dog knows {d} tricks", .{ self.animal.name, self.tricks });
+    }
+};
+
+/// Accepts an `Animal` or anything derived from it.
+pub fn legCount(animal: *const Animal) u32 {
+    return animal.legs;
+}
+
+/// Keeps another instance alive with a strong reference.
+pub const Leash = struct {
+    dog: napi.Reference(Dog),
+    length: f64,
+
+    pub fn init(dog: napi.Reference(Dog), length: f64) Leash {
+        return .{ .dog = dog, .length = length };
+    }
+
+    pub fn deinit(self: *Leash, env: napi.Env) void {
+        self.dog.deinit(env);
+    }
+
+    pub fn teach(self: *Leash) u32 {
+        return self.dog.ptr.learn();
+    }
+};
+
 pub fn sumCounters(a: *const Counter, b: *const Counter) i64 {
     return a.value + b.value;
 }
@@ -370,6 +483,88 @@ fn statsWork(values: []const f64) Point {
 pub fn statsAsync(values: []const f64) !napi.Async(Point) {
     if (values.len == 0) return error.EmptyInput;
     return .spawn(statsWork, .{values});
+}
+
+fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
+    var i: u64 = 0;
+    while (i < iterations) : (i += 1) {
+        if (i % 1024 == 0 and token.isCancelled()) return error.Cancelled;
+        std.atomic.spinLoopHint();
+    }
+    return i;
+}
+
+/// A long computation that can be cancelled with an `AbortSignal`.
+pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
+    return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
+}
+
+// --- iterators -----------------------------------------------------------------
+
+const FibIterator = struct {
+    a: u64 = 0,
+    b: u64 = 1,
+    left: u32,
+
+    pub fn next(self: *FibIterator) ?u64 {
+        if (self.left == 0) return null;
+        self.left -= 1;
+        const value = self.a;
+        self.a = self.b;
+        self.b += value;
+        return value;
+    }
+};
+
+/// A lazy JS iterable backed by a Zig iterator.
+pub fn fibonacci(count: u32) napi.Iterator(FibIterator) {
+    return .{ .state = .{ .left = count } };
+}
+
+var live_word_iterators = std.atomic.Value(i32).init(0);
+
+const WordIterator = struct {
+    text: []u8,
+    tokens: std.mem.TokenIterator(u8, .scalar),
+
+    pub fn next(self: *WordIterator, alloc: std.mem.Allocator) !?[]const u8 {
+        const word = self.tokens.next() orelse return null;
+        if (std.mem.eql(u8, word, "boom")) return error.Boom;
+        return try std.ascii.allocUpperString(alloc, word);
+    }
+
+    pub fn deinit(self: *WordIterator) void {
+        napi.allocator.free(self.text);
+        _ = live_word_iterators.fetchSub(1, .monotonic);
+    }
+};
+
+pub fn upperWords(text: []const u8) !napi.Iterator(WordIterator) {
+    const copy = try napi.allocator.dupe(u8, text);
+    _ = live_word_iterators.fetchAdd(1, .monotonic);
+    return .{ .state = .{ .text = copy, .tokens = std.mem.tokenizeScalar(u8, copy, ' ') } };
+}
+
+pub fn liveWordIterators() i32 {
+    return live_word_iterators.load(.monotonic);
+}
+
+// --- env cleanup hooks ---------------------------------------------------------
+
+var teardowns = std.atomic.Value(u32).init(0);
+
+fn onTeardown(counter: *std.atomic.Value(u32)) void {
+    _ = counter.fetchAdd(1, .monotonic);
+}
+
+/// Registers a hook that runs when the calling env (e.g. a worker thread)
+/// shuts down.
+pub fn trackTeardown(env: napi.Env) !void {
+    try env.addCleanupHook(&teardowns, onTeardown);
+}
+
+pub fn teardownCount() u32 {
+    return teardowns.load(.monotonic);
 }
 
 // --- promises ------------------------------------------------------------------

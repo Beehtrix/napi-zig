@@ -8,7 +8,26 @@
 //!   - pub fns taking `T`, `*T`, `*const T` -> methods
 //!   - other pub fns                        -> static methods
 //!   - fields                               -> accessor properties
+//!   - `pub const napi_accessors = .{ .area = .{ .get = getArea, .set = setArea } };`
+//!                                          -> computed properties
+//!   - `pub const napi_extends = Base;`     -> `class T extends Base` (see below)
 //!   - `pub fn deinit(self: *T) void`       -> called when the object is collected
+//!     (it may also take a `napi.Env`)
+//!
+//! ## Inheritance by composition
+//!
+//! Zig has no inheritance, so a derived class *embeds* its base:
+//!
+//!     pub const Dog = struct {
+//!         pub const napi_extends = Animal;
+//!         animal: Animal,      // exactly one field of the base type
+//!         ...
+//!     };
+//!
+//! In JS `Dog.prototype` inherits from `Animal.prototype`, `dog instanceof
+//! Animal` holds, and base methods called on a `Dog` receive a pointer to
+//! the embedded `Animal`. A `Dog` is accepted wherever an `*Animal` is
+//! expected. The derived `init` builds the whole struct, base included.
 
 const std = @import("std");
 const ArenaAllocator = std.heap.ArenaAllocator;
@@ -27,7 +46,7 @@ pub const reserved_decls = [_][]const u8{ "init", "deinit", "fromNapi", "toNapi"
 
 pub fn isReserved(comptime name: []const u8) bool {
     for (reserved_decls) |r| if (std.mem.eql(u8, r, name)) return true;
-    return false;
+    return std.mem.startsWith(u8, name, "napi_");
 }
 
 pub fn isClass(comptime T: type) bool {
@@ -61,49 +80,170 @@ pub fn memberKind(comptime T: type, comptime name: []const u8) MemberKind {
 
 pub const FieldAccess = enum { none, read_only, read_write };
 
-pub fn fieldAccess(comptime name: []const u8, comptime F: type) FieldAccess {
+pub fn fieldAccess(comptime T: type, comptime name: []const u8, comptime F: type) FieldAccess {
     if (name.len > 0 and name[0] == '_') return .none;
+    if (baseOf(T)) |B| {
+        // The embedded base is reached through inheritance, not as a property.
+        if (F == B) return .none;
+    }
+    if (hasAccessor(T, naming.jsName(name))) return .none;
     if (!convert.isSupported(F)) return .none;
     return if (convert.isPlainData(F)) .read_write else .read_only;
 }
+
+/// The declared base class of `T`, if any.
+pub fn baseOf(comptime T: type) ?type {
+    if (!@hasDecl(T, "napi_extends")) return null;
+    const B: type = T.napi_extends;
+    if (!isClass(B)) @compileError("napi: " ++ @typeName(T) ++ ".napi_extends must name a class struct");
+    _ = baseFieldName(T, B);
+    return B;
+}
+
+fn baseFieldName(comptime T: type, comptime B: type) []const u8 {
+    const s = @typeInfo(T).@"struct";
+    var found: ?[]const u8 = null;
+    for (s.field_names, s.field_types) |name, F| {
+        if (F != B) continue;
+        if (found != null) @compileError("napi: " ++ @typeName(T) ++ " extends " ++ @typeName(B) ++ " but has several fields of that type");
+        found = name;
+    }
+    return found orelse @compileError("napi: " ++ @typeName(T) ++ " extends " ++ @typeName(B) ++
+        ", so it must embed it: add a field of type " ++ @typeName(B));
+}
+
+/// Names of the computed properties declared in `napi_accessors`.
+pub fn accessorNames(comptime T: type) []const [:0]const u8 {
+    if (!@hasDecl(T, "napi_accessors")) return &.{};
+    return @typeInfo(@TypeOf(T.napi_accessors)).@"struct".field_names;
+}
+
+pub fn hasAccessor(comptime T: type, comptime js_name: []const u8) bool {
+    for (accessorNames(T)) |name| {
+        if (std.mem.eql(u8, naming.jsName(name), js_name)) return true;
+    }
+    return false;
+}
+
+pub fn Accessor(comptime T: type, comptime name: []const u8) type {
+    const spec = @field(T.napi_accessors, name);
+    const Spec = @TypeOf(spec);
+    if (!@hasField(Spec, "get")) @compileError("napi: accessor '" ++ name ++ "' of " ++ @typeName(T) ++ " needs a .get function");
+    return struct {
+        pub const get = spec.get;
+        pub const has_set = @hasField(Spec, "set");
+        pub const set = if (has_set) spec.set else {};
+        /// The property type: what the getter returns.
+        pub const Type = function.Payload(@TypeOf(spec.get));
+    };
+}
+
+/// Static description of a class, shared by every instance box. The chain
+/// of `parent` links is what lets a derived instance be used as its base.
+pub const ClassInfo = struct {
+    name: []const u8,
+    parent: ?*const ClassInfo,
+    /// Offset of the embedded base inside this class's struct.
+    parent_offset: usize,
+    /// Offset of the struct inside its `Box`.
+    value_offset: usize,
+};
+
+/// What `napi_wrap` actually stores: a header followed by the struct.
+const Header = struct {
+    info: *const ClassInfo,
+};
+
+/// One tag for every object wrapped by this build of napi-zig; the class is
+/// then identified through the header. (A foreign object never has the tag.)
+const box_tag: c.napi_type_tag = .{
+    .lower = 0x6e6170692d7a6967, // "napi-zig"
+    .upper = std.hash.Wyhash.hash(1, @typeName(Header) ++ @typeName(ClassInfo)),
+};
 
 pub fn Class(comptime T: type) type {
     if (!isClass(T)) @compileError("napi: '" ++ @typeName(T) ++ "' is not a class (it needs fields and at least one pub fn)");
 
     return struct {
         pub const js_name = convert.shortName(T);
+        pub const Base: ?type = baseOf(T);
+
+        const Box = struct {
+            header: Header,
+            value: T,
+        };
+
+        pub const info: ClassInfo = .{
+            .name = js_name,
+            .parent = if (Base) |B| &Class(B).info else null,
+            .parent_offset = if (Base) |B| @offsetOf(T, baseFieldName(T, B)) else 0,
+            .value_offset = @offsetOf(Box, "value"),
+        };
 
         /// Identifies this class in the per-env constructor table.
-        var id_anchor: u8 = 0;
-        const id: *const anyopaque = &id_anchor;
-
-        const type_tag: c.napi_type_tag = .{
-            .lower = std.hash.Wyhash.hash(0x6e617069, @typeName(T)),
-            .upper = std.hash.Wyhash.hash(0x7a6967, @typeName(T)),
-        };
+        const id: *const anyopaque = &info;
 
         const properties = blk: {
             @setEvalBranchQuota(1_000_000);
-            const s = @typeInfo(T).@"struct";
-            var list: [s.field_names.len + s.decl_names.len]c.napi_property_descriptor = undefined;
+            var list: [propertyCount(T)]c.napi_property_descriptor = undefined;
+            var n: usize = 0;
+            // Own members first: they shadow inherited ones of the same name.
+            var Owner: ?type = T;
+            while (Owner) |O| : (Owner = baseOf(O)) {
+                for (ownProperties(O)) |prop| {
+                    if (prop.attributes & c.napi_static != 0 and O != T) continue;
+                    var shadowed = false;
+                    for (list[0..n]) |earlier| {
+                        if (std.mem.orderZ(u8, earlier.utf8name.?, prop.utf8name.?) == .eq) shadowed = true;
+                    }
+                    if (shadowed) continue;
+                    list[n] = prop;
+                    n += 1;
+                }
+            }
+            const final = list[0..n].*;
+            break :blk final;
+        };
+
+        fn propertyCount(comptime O: type) usize {
+            const s = @typeInfo(O).@"struct";
+            const own = s.field_names.len + s.decl_names.len + accessorNames(O).len;
+            return own + if (baseOf(O)) |B| propertyCount(B) else 0;
+        }
+
+        /// Properties declared by `O` itself. Callbacks unwrap `this` as `O`,
+        /// so they also work on instances of classes derived from `O`.
+        fn ownProperties(comptime O: type) []const c.napi_property_descriptor {
+            const s = @typeInfo(O).@"struct";
+            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len]c.napi_property_descriptor = undefined;
             var n: usize = 0;
             for (s.field_names, s.field_types) |name, F| {
-                const access = fieldAccess(name, F);
+                const access = fieldAccess(O, name, F);
                 if (access == .none) continue;
                 list[n] = .{
                     .utf8name = naming.jsName(name).ptr,
-                    .getter = &Accessor(name).get,
-                    .setter = if (access == .read_write) &Accessor(name).set else null,
+                    .getter = &FieldAccessor(O, name).get,
+                    .setter = if (access == .read_write) &FieldAccessor(O, name).set else null,
+                    .attributes = c.napi_enumerable | c.napi_configurable,
+                };
+                n += 1;
+            }
+            for (accessorNames(O)) |name| {
+                const A = Accessor(O, name);
+                list[n] = .{
+                    .utf8name = naming.jsName(name).ptr,
+                    .getter = function.callback(A.get, O),
+                    .setter = if (A.has_set) function.callback(A.set, O) else null,
                     .attributes = c.napi_enumerable | c.napi_configurable,
                 };
                 n += 1;
             }
             for (s.decl_names) |name| {
-                const kind = memberKind(T, name);
+                const kind = memberKind(O, name);
                 if (kind == .skip) continue;
                 list[n] = .{
                     .utf8name = naming.jsName(name).ptr,
-                    .method = function.callback(@field(T, name), T),
+                    .method = function.callback(@field(O, name), O),
                     .attributes = if (kind == .static_method)
                         c.napi_default_method | c.napi_static
                     else
@@ -112,15 +252,15 @@ pub fn Class(comptime T: type) type {
                 n += 1;
             }
             const final = list[0..n].*;
-            break :blk final;
-        };
+            return &final;
+        }
 
         /// Defines the class in `env` and returns its constructor.
         pub fn define(env: Env) Error!c.napi_value {
             const data = try env.instanceData();
-            if (data.findConstructor(id)) |existing| {
+            if (data.findConstructor(id)) |known| {
                 var ctor: c.napi_value = null;
-                try env.check(c.napi_get_reference_value(env.raw, existing, &ctor));
+                try env.check(c.napi_get_reference_value(env.raw, known, &ctor));
                 return ctor;
             }
             var ctor: c.napi_value = null;
@@ -134,6 +274,8 @@ pub fn Class(comptime T: type) type {
                 &properties,
                 &ctor,
             ));
+            if (Base) |B| try inherit(env, ctor, try Class(B).define(env));
+
             var ref: c.napi_ref = null;
             try env.check(c.napi_create_reference(env.raw, ctor, 1, &ref));
             errdefer _ = c.napi_delete_reference(env.raw, ref);
@@ -141,16 +283,41 @@ pub fn Class(comptime T: type) type {
             return ctor;
         }
 
+        /// Links the prototype chains: instance members (for `instanceof`
+        /// and overriding in JS subclasses) and static members.
+        fn inherit(env: Env, ctor: c.napi_value, base_ctor: c.napi_value) Error!void {
+            var object_ctor: c.napi_value = null;
+            var set_prototype_of: c.napi_value = null;
+            try env.check(c.napi_get_named_property(env.raw, try env.getGlobal(), "Object", &object_ctor));
+            try env.check(c.napi_get_named_property(env.raw, object_ctor, "setPrototypeOf", &set_prototype_of));
+            var proto: c.napi_value = null;
+            var base_proto: c.napi_value = null;
+            try env.check(c.napi_get_named_property(env.raw, ctor, "prototype", &proto));
+            try env.check(c.napi_get_named_property(env.raw, base_ctor, "prototype", &base_proto));
+            try env.check(c.napi_call_function(env.raw, object_ctor, set_prototype_of, 2, &[_]c.napi_value{ proto, base_proto }, null));
+            try env.check(c.napi_call_function(env.raw, object_ctor, set_prototype_of, 2, &[_]c.napi_value{ ctor, base_ctor }, null));
+        }
+
         /// Returns the native instance behind a JS object, or throws a
-        /// `TypeError` if the object is not an instance of this class.
+        /// `TypeError` if the object is not an instance of this class (or of
+        /// a class derived from it).
         pub fn unwrap(env: Env, value: c.napi_value) Error!*T {
-            var matches = false;
-            const t = try env.typeOf(value);
-            if (t == .object) try env.check(c.napi_check_object_type_tag(env.raw, value, &type_tag, &matches));
-            if (!matches) return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
-            var raw: ?*anyopaque = null;
-            try env.check(c.napi_unwrap(env.raw, value, &raw));
-            return @ptrCast(@alignCast(raw.?));
+            var tagged = false;
+            if (try env.typeOf(value) == .object) {
+                try env.check(c.napi_check_object_type_tag(env.raw, value, &box_tag, &tagged));
+            }
+            if (tagged) {
+                var raw: ?*anyopaque = null;
+                try env.check(c.napi_unwrap(env.raw, value, &raw));
+                const header: *Header = @ptrCast(@alignCast(raw.?));
+                var current: ?*const ClassInfo = header.info;
+                var address = @intFromPtr(header) + header.info.value_offset;
+                while (current) |class_info| : (current = class_info.parent) {
+                    if (class_info == &info) return @ptrFromInt(address);
+                    address += class_info.parent_offset;
+                }
+            }
+            return env.throw(.type_error, "expected an instance of " ++ js_name, .{});
         }
 
         /// Moves a native value into a new JS instance of the class.
@@ -161,106 +328,209 @@ pub fn Class(comptime T: type) type {
             var ctor: c.napi_value = null;
             try env.check(c.napi_get_reference_value(env.raw, ref, &ctor));
 
-            const ptr = try config.allocator.create(T);
-            ptr.* = value;
-            data.pending_native = ptr;
+            const box = try config.allocator.create(Box);
+            box.* = .{ .header = .{ .info = &info }, .value = value };
+            data.pending_native = box;
             var instance: c.napi_value = null;
             const status = c.napi_new_instance(env.raw, ctor, 0, null, &instance);
             if (data.pending_native != null) {
                 // The constructor never adopted the value.
                 data.pending_native = null;
-                destroy(ptr);
+                destroy(env, box);
             }
             try env.check(status);
             return instance;
         }
 
-        fn destroy(ptr: *T) void {
-            if (@hasDecl(T, "deinit")) ptr.deinit();
-            config.allocator.destroy(ptr);
+        /// The JS object that wraps `ptr`, for returning an existing
+        /// instance (e.g. `return self;` for chaining).
+        pub fn existing(env: Env, ptr: *const T) Error!c.napi_value {
+            const data = try env.instanceData();
+            if (data.instances.get(@intFromPtr(ptr))) |ref| {
+                var result: c.napi_value = null;
+                try env.check(c.napi_get_reference_value(env.raw, ref, &result));
+                if (result != null) return result;
+            }
+            return env.throw(.@"error", "the returned *" ++ js_name ++ " is not a live JS instance; return the struct by value to create one", .{});
         }
 
-        fn finalize(_: c.napi_env, raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
-            destroy(@ptrCast(@alignCast(raw.?)));
+        /// Every address under which this box can be looked up: the value
+        /// itself and each embedded base.
+        fn forEachAddress(box: *Box, context: anytype, comptime visit: fn (@TypeOf(context), usize) void) void {
+            var current: ?*const ClassInfo = &info;
+            var address = @intFromPtr(&box.value);
+            while (current) |class_info| : (current = class_info.parent) {
+                visit(context, address);
+                address += class_info.parent_offset;
+            }
         }
 
-        fn construct(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+        fn destroy(env: Env, box: *Box) void {
+            deinitValue(T, env, &box.value);
+            config.allocator.destroy(box);
+        }
+
+        /// Runs the most derived `deinit` there is: a class without one
+        /// falls back to its base's.
+        fn deinitValue(comptime O: type, env: Env, ptr: *O) void {
+            if (@hasDecl(O, "deinit")) {
+                if (@typeInfo(@TypeOf(O.deinit)).@"fn".param_types.len == 2) ptr.deinit(env) else ptr.deinit();
+            } else if (baseOf(O)) |B| {
+                deinitValue(B, env, &@field(ptr, baseFieldName(O, B)));
+            }
+        }
+
+        fn finalize(raw_env: c.napi_env, raw: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void {
             const env: Env = .{ .raw = raw_env };
-            return constructInner(env, info) catch |err| {
+            const box: *Box = @ptrCast(@alignCast(raw.?));
+            const data: *@import("env.zig").InstanceData = @ptrCast(@alignCast(hint.?));
+            const self_ref = data.instances.get(@intFromPtr(&box.value));
+            forEachAddress(box, data, struct {
+                fn remove(d: *@import("env.zig").InstanceData, address: usize) void {
+                    _ = d.instances.remove(address);
+                }
+            }.remove);
+            if (self_ref) |ref| _ = c.napi_delete_reference(raw_env, ref);
+            destroy(env, box);
+        }
+
+        fn construct(raw_env: c.napi_env, cb_info: c.napi_callback_info) callconv(.c) c.napi_value {
+            const env: Env = .{ .raw = raw_env };
+            return constructInner(env, cb_info) catch |err| {
                 env.throwZigError(err);
                 return null;
             };
         }
 
-        fn constructInner(env: Env, info: c.napi_callback_info) anyerror!c.napi_value {
+        fn constructInner(env: Env, cb_info: c.napi_callback_info) anyerror!c.napi_value {
             var new_target: c.napi_value = null;
-            try env.check(c.napi_get_new_target(env.raw, info, &new_target));
+            try env.check(c.napi_get_new_target(env.raw, cb_info, &new_target));
             if (new_target == null) {
                 return env.throw(.type_error, "Class constructor " ++ js_name ++ " cannot be invoked without 'new'", .{});
             }
 
             const data = try env.instanceData();
-            const ptr: *T = if (data.pending_native) |pending| blk: {
+            const box: *Box = if (data.pending_native) |pending| blk: {
                 data.pending_native = null;
                 break :blk @ptrCast(@alignCast(pending));
             } else blk: {
                 var arena: ArenaAllocator = .init(config.allocator);
                 defer arena.deinit();
-                const value: T = try initValue(env, info, arena.allocator());
-                const ptr = try config.allocator.create(T);
-                ptr.* = value;
-                break :blk ptr;
+                const value: T = try initValue(env, cb_info, arena.allocator());
+                const box = try config.allocator.create(Box);
+                box.* = .{ .header = .{ .info = &info }, .value = value };
+                break :blk box;
             };
-            errdefer destroy(ptr);
+            var adopted = false;
+            errdefer if (!adopted) destroy(env, box);
 
             var this: c.napi_value = null;
-            try env.check(c.napi_get_cb_info(env.raw, info, null, null, &this, null));
-            try env.check(c.napi_wrap(env.raw, this, ptr, &finalize, null, null));
-            try env.check(c.napi_type_tag_object(env.raw, this, &type_tag));
+            try env.check(c.napi_get_cb_info(env.raw, cb_info, null, null, &this, null));
+
+            // Reserve the lookup entries first so that nothing can fail
+            // after the JS object owns the box.
+            var count: u32 = 0;
+            forEachAddress(box, &count, struct {
+                fn add(n: *u32, _: usize) void {
+                    n.* += 1;
+                }
+            }.add);
+            try data.instances.ensureUnusedCapacity(config.allocator, count);
+            var self_ref: c.napi_ref = null;
+            try env.check(c.napi_create_reference(env.raw, this, 0, &self_ref));
+            errdefer if (!adopted) {
+                _ = c.napi_delete_reference(env.raw, self_ref);
+            };
+            try env.check(c.napi_type_tag_object(env.raw, this, &box_tag));
+            try env.check(c.napi_wrap(env.raw, this, &box.header, &finalize, data, null));
+            adopted = true;
+
+            const Registrar = struct { data: *@import("env.zig").InstanceData, ref: c.napi_ref };
+            forEachAddress(box, Registrar{ .data = data, .ref = self_ref }, struct {
+                fn add(r: Registrar, address: usize) void {
+                    r.data.instances.putAssumeCapacity(address, r.ref);
+                }
+            }.add);
             return this;
         }
 
-        fn initValue(env: Env, info: c.napi_callback_info, arena: std.mem.Allocator) anyerror!T {
+        fn initValue(env: Env, cb_info: c.napi_callback_info, arena: std.mem.Allocator) anyerror!T {
             if (@hasDecl(T, "init")) {
                 if (function.Payload(@TypeOf(T.init)) != T) {
                     @compileError("napi: " ++ @typeName(T) ++ ".init must return " ++ @typeName(T) ++ " or !" ++ @typeName(T));
                 }
-                return function.invoke(T.init, null, env, info, arena);
+                return function.invoke(T.init, null, env, cb_info, arena);
             }
             // No `init`: `new T({ field: value, ... })`.
             var argv: [1]c.napi_value = undefined;
             var argc: usize = 1;
-            try env.check(c.napi_get_cb_info(env.raw, info, &argc, &argv, null, null));
+            try env.check(c.napi_get_cb_info(env.raw, cb_info, &argc, &argv, null, null));
             const source = if (try env.typeOf(argv[0]) == .undefined) try env.createObject() else argv[0];
             return convert.objectFromJs(T, env, source, arena);
         }
+    };
+}
 
-        fn Accessor(comptime field: []const u8) type {
-            return struct {
-                fn get(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
-                    const env: Env = .{ .raw = raw_env };
-                    var this: c.napi_value = null;
-                    if (c.napi_get_cb_info(raw_env, info, null, null, &this, null) != .ok) return null;
-                    const self = unwrap(env, this) catch return null;
-                    return convert.toJs(env, @field(self, field)) catch |err| {
-                        env.throwZigError(err);
-                        return null;
-                    };
-                }
-
-                fn set(raw_env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
-                    const env: Env = .{ .raw = raw_env };
-                    var this: c.napi_value = null;
-                    var argv: [1]c.napi_value = undefined;
-                    var argc: usize = 1;
-                    if (c.napi_get_cb_info(raw_env, info, &argc, &argv, &this, null) != .ok) return null;
-                    const self = unwrap(env, this) catch return null;
-                    // Only pointer-free field types get a setter, so no
-                    // allocation can happen here.
-                    @field(self, field) = convert.fromJs(@FieldType(T, field), env, argv[0], config.allocator) catch return null;
-                    return null;
-                }
+fn FieldAccessor(comptime O: type, comptime field: []const u8) type {
+    return struct {
+        fn get(raw_env: c.napi_env, cb_info: c.napi_callback_info) callconv(.c) c.napi_value {
+            const env: Env = .{ .raw = raw_env };
+            var this: c.napi_value = null;
+            if (c.napi_get_cb_info(raw_env, cb_info, null, null, &this, null) != .ok) return null;
+            const self = Class(O).unwrap(env, this) catch return null;
+            return convert.toJs(env, @field(self, field)) catch |err| {
+                env.throwZigError(err);
+                return null;
             };
+        }
+
+        fn set(raw_env: c.napi_env, cb_info: c.napi_callback_info) callconv(.c) c.napi_value {
+            const env: Env = .{ .raw = raw_env };
+            var this: c.napi_value = null;
+            var argv: [1]c.napi_value = undefined;
+            var argc: usize = 1;
+            if (c.napi_get_cb_info(raw_env, cb_info, &argc, &argv, &this, null) != .ok) return null;
+            const self = Class(O).unwrap(env, this) catch return null;
+            // Only pointer-free field types get a setter, so no
+            // allocation can happen here.
+            @field(self, field) = convert.fromJs(@FieldType(O, field), env, argv[0], config.allocator) catch return null;
+            return null;
+        }
+    };
+}
+
+/// A strong reference to a class instance: keeps the JS object (and so the
+/// native struct) alive while Zig holds on to it, e.g. in a field of another
+/// class. Release it with `deinit(env)` - a class `deinit` may take a
+/// `napi.Env` for exactly this purpose.
+pub fn Reference(comptime T: type) type {
+    return struct {
+        ptr: *T,
+        ref: c.napi_ref,
+
+        const Self = @This();
+        pub const napi_ts = .{ .type = T };
+
+        pub fn fromNapi(env: Env, raw: c.napi_value, _: std.mem.Allocator) Error!Self {
+            const ptr = try Class(T).unwrap(env, raw);
+            var ref: c.napi_ref = null;
+            try env.check(c.napi_create_reference(env.raw, raw, 1, &ref));
+            return .{ .ptr = ptr, .ref = ref };
+        }
+
+        /// The JS object.
+        pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
+            var result: c.napi_value = null;
+            try env.check(c.napi_get_reference_value(env.raw, self.ref, &result));
+            return result;
+        }
+
+        pub fn deinit(self: Self, env: Env) void {
+            _ = c.napi_delete_reference(env.raw, self.ref);
+        }
+
+        pub fn napiAbandon(self: Self, env: Env) void {
+            self.deinit(env);
         }
     };
 }

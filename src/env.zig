@@ -146,6 +146,26 @@ pub const Env = struct {
         return result;
     }
 
+    /// Runs `hook(context)` when this env is torn down (process exit or
+    /// worker thread termination). Use it to stop threads and release
+    /// resources that outlive individual calls. `context` must be a pointer.
+    pub fn addCleanupHook(env: Env, context: anytype, comptime hook: fn (@TypeOf(context)) void) Error!void {
+        try env.check(c.napi_add_env_cleanup_hook(env.raw, &CleanupHook(@TypeOf(context), hook).run, @ptrCast(@constCast(context))));
+    }
+
+    /// Unregisters a hook added with the same `context` and `hook`.
+    pub fn removeCleanupHook(env: Env, context: anytype, comptime hook: fn (@TypeOf(context)) void) void {
+        _ = c.napi_remove_env_cleanup_hook(env.raw, &CleanupHook(@TypeOf(context), hook).run, @ptrCast(@constCast(context)));
+    }
+
+    fn CleanupHook(comptime Context: type, comptime hook: fn (Context) void) type {
+        return struct {
+            fn run(arg: ?*anyopaque) callconv(.c) void {
+                hook(@ptrCast(@alignCast(arg.?)));
+            }
+        };
+    }
+
     /// Per-env state owned by napi-zig (class constructors etc.). Created on
     /// first use and destroyed with the env, so addons stay safe when loaded
     /// into several envs (worker threads).
@@ -166,6 +186,9 @@ pub const InstanceData = struct {
     /// the class constructor adopts it instead of calling `init`.
     pending_native: ?*anyopaque = null,
     constructors: std.ArrayList(Constructor) = .empty,
+    /// Native instance address -> weak reference to its JS object, so that a
+    /// `*T` returned from Zig maps back to the object that owns it.
+    instances: std.AutoHashMapUnmanaged(usize, c.napi_ref) = .empty,
 
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref };
 
@@ -180,6 +203,7 @@ pub const InstanceData = struct {
         const data: *InstanceData = @ptrCast(@alignCast(raw.?));
         for (data.constructors.items) |entry| _ = c.napi_delete_reference(raw_env, entry.ref);
         data.constructors.deinit(config.allocator);
+        data.instances.deinit(config.allocator);
         config.allocator.destroy(data);
     }
 };

@@ -82,3 +82,23 @@ export const doubled: Promise<number> = addon.doubleLater(Promise.resolve(1))
 export const settled: Promise<number> = addon.resolvedWith(1)
 // @ts-expect-error Map key type is checked
 addon.invertMap(new Map([[1, 1]]))
+
+// 0.3 additions
+const temperature = new addon.Temperature(20)
+temperature.fahrenheit = temperature.fahrenheit + 1
+export const freezing: boolean = temperature.isFreezing
+export const chained: addon.Temperature = temperature.warm(1).warm(2)
+const dog = new addon.Dog('Rex')
+export const animal: addon.Animal = dog
+export const dogName: string = dog.name
+export const legs: number = addon.legCount(dog)
+export const kingdom: string = addon.Dog.kingdom()
+export const held: addon.Dog = new addon.Leash(dog, 1).dog
+export const fibs: number[] = [...addon.fibonacci(5)]
+export const wordsIter: IterableIterator<string> = addon.upperWords('a b')
+export const spun: Promise<number> = addon.spin(10, new AbortController().signal)
+addon.spin(10)
+// @ts-expect-error computed property without a setter
+temperature.isFreezing = true
+// @ts-expect-error an Animal is not a Dog
+new addon.Leash(new addon.Animal('cat', 4), 1)

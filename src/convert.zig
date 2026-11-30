@@ -453,6 +453,7 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
                 .slice => return sliceToJs(env, value),
                 .one => switch (@typeInfo(p.child)) {
                     .array => return sliceToJs(env, value),
+                    .@"struct" => if (comptime class.isClass(p.child)) return class.Class(p.child).existing(env, value),
                     else => {},
                 },
                 else => {},

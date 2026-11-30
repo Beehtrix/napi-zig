@@ -108,7 +108,7 @@ pub fn invoke(
                 args[i] = convert.fromJs(P, env, argv[js_index], arena) catch |err| {
                     // The function will not run: give back what earlier
                     // arguments acquired (e.g. thread-safe functions).
-                    inline for (0..i) |done| abandon(args[done]);
+                    inline for (0..i) |done| abandon(env, args[done]);
                     return err;
                 };
                 js_index += 1;
@@ -122,8 +122,8 @@ pub fn invoke(
 
 /// Releases a converted argument that owns a resource, when the call is
 /// aborted before the user function could take ownership of it.
-fn abandon(arg: anytype) void {
-    if (comptime convert.hasHook(@TypeOf(arg), "napiAbandon")) arg.napiAbandon();
+fn abandon(env: Env, arg: anytype) void {
+    if (comptime convert.hasHook(@TypeOf(arg), "napiAbandon")) arg.napiAbandon(env);
 }
 
 /// Wraps a free function (or, with `Self`, a method) as a `napi_callback`.

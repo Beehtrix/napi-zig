@@ -58,7 +58,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         /// Called by the binding layer when a later argument fails to
         /// convert, so the exported function never sees this handle.
-        pub fn napiAbandon(self: Self) void {
+        pub fn napiAbandon(self: Self, _: Env) void {
             self.release();
         }
 

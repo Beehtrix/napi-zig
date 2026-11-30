@@ -37,8 +37,12 @@ pub const Promise = @import("promise.zig").Promise;
 pub const Deferred = @import("promise.zig").Deferred;
 
 pub const Async = @import("async.zig").Async;
+pub const AbortSignal = @import("async.zig").AbortSignal;
+pub const CancelToken = @import("async.zig").CancelToken;
+pub const Iterator = @import("iterator.zig").Iterator;
 pub const ThreadsafeFunction = @import("tsfn.zig").ThreadsafeFunction;
 pub const Class = @import("class.zig").Class;
+pub const Reference = @import("class.zig").Reference;
 
 pub const module = @import("module.zig").module;
 
