@@ -138,15 +138,28 @@ describe('Async(T) with napi.Poll', () => {
       const woken = Array.from({ length: 8 }, () => addon.selfWakeAsync(10))
       addon.latchOpen(6, 1)
       await Promise.all([...waiting, ...woken])
-      await turn()
-      return addon.liveAllocations()
     }
-    // (The first rounds allocate what is reused afterwards: the wakers.)
+    // The fewest live blocks over a few turns: under emnapi, thread-safe
+    // function calls from wasm threads allocate (through the module's
+    // malloc) and free a little later.
+    const settled = async () => {
+      let fewest = addon.liveAllocations()
+      for (let i = 0; i < 20; i++) {
+        await turn()
+        fewest = Math.min(fewest, addon.liveAllocations())
+      }
+      return fewest
+    }
+    // (The first rounds allocate what is reused afterwards: the wakers and,
+    // on threaded wasm, the pool's threads - started on demand, so first
+    // make it start all of them.)
+    await Promise.all(Array.from({ length: 16 }, () => addon.fibAsync(20)))
     await batch()
-    const settledAt = await batch()
+    await batch()
+    const baseline = await settled()
     for (let i = 0; i < 3; i++) {
-      const now = await batch()
-      assert.ok(now <= settledAt, `live allocations grew from ${settledAt} to ${now}`)
+      await batch()
+      await eventually(() => addon.liveAllocations() <= baseline, `live allocations grew from ${baseline} to ${addon.liveAllocations()}`)
     }
   })
 
