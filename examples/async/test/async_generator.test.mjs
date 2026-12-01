@@ -55,6 +55,19 @@ describe('throw() on napi.AsyncIterator (1.12)', () => {
 })
 
 describe('async generator classes (napi_iterator = .async)', () => {
+  test('the prototype inherits %AsyncIteratorPrototype% (1.13)', () => {
+    const asyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())))
+    // (Found through a ReadableStream's async iterator, which every runtime
+    // the suite runs in has.)
+    assert.equal(typeof ReadableStream.prototype[Symbol.asyncIterator], 'function')
+    assert.equal(Object.getPrototypeOf(Inbox.prototype), asyncIteratorPrototype)
+    const inbox = new Inbox()
+    assert.ok(asyncIteratorPrototype.isPrototypeOf(inbox))
+    // Its own [Symbol.asyncIterator] still answers `this`.
+    assert.equal(inbox[Symbol.asyncIterator](), inbox)
+    inbox.end()
+  })
+
   test('instances are async iterators', async () => {
     const inbox = new Inbox()
     assert.equal(inbox[Symbol.asyncIterator](), inbox)

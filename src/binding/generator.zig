@@ -380,12 +380,53 @@ fn iteratorPrototype(env: Env) Error!Value {
     return get_prototype_of.call(object, .{array_iterator_prototype});
 }
 
-/// Links a sync generator class's prototype to `%IteratorPrototype%`, so
-/// instances get the iterator helpers.
+/// `%AsyncIteratorPrototype%`, found without running a script (1.13): the
+/// WHATWG streams standard makes it the prototype of the prototype of a
+/// `ReadableStream`'s async iterator, which Node.js, Bun, Deno, Chromium
+/// and Firefox implement. Null where the host lacks that iterator (older
+/// WebKit) or what is found does not look like it (not `Object.prototype`,
+/// with a `[Symbol.asyncIterator]` method).
+fn asyncIteratorPrototype(env: Env) Error!?Value {
+    const global: Value = .{ .env = env, .raw = try env.getGlobal() };
+    const stream_class = try global.get("ReadableStream");
+    if (try stream_class.typeOf() != .function) return null;
+    var stream: c.napi_value = null;
+    try env.check(c.napi_new_instance(env.raw, stream_class.raw, 0, null, &stream));
+    const stream_value: Value = .{ .env = env, .raw = stream };
+    const symbol = try global.get("Symbol");
+    const async_iterator_symbol = try symbol.get("asyncIterator");
+    var method: c.napi_value = null;
+    try env.check(c.napi_get_property(env.raw, stream, async_iterator_symbol.raw, &method));
+    if (try env.typeOf(method) != .function) return null;
+    const iterator = try (Value{ .env = env, .raw = method }).call(stream_value, .{});
+    const object = try global.get("Object");
+    const get_prototype_of = try object.get("getPrototypeOf");
+    const found = try get_prototype_of.call(object, .{try get_prototype_of.call(object, .{iterator})});
+    if (try found.typeOf() != .object) return null;
+    var is_object_prototype = false;
+    try env.check(c.napi_strict_equals(env.raw, found.raw, (try object.get("prototype")).raw, &is_object_prototype));
+    if (is_object_prototype) return null;
+    var own_method: c.napi_value = null;
+    try env.check(c.napi_get_property(env.raw, found.raw, async_iterator_symbol.raw, &own_method));
+    if (try env.typeOf(own_method) != .function) return null;
+    return found;
+}
+
+/// Links a generator class's prototype to `%IteratorPrototype%`, so
+/// instances get the iterator helpers - or an async one's to
+/// `%AsyncIteratorPrototype%` where it can be found (1.13; best effort:
+/// otherwise it inherits nothing, as in 1.12).
 pub fn linkPrototype(comptime T: type, env: Env, ctor: c.napi_value) Error!void {
-    if (flavorOf(T) != .sync) return;
+    const flavor = flavorOf(T) orelse return;
+    const parent = switch (flavor) {
+        .sync => try iteratorPrototype(env),
+        .async => (asyncIteratorPrototype(env) catch blk: {
+            _ = env.takeException();
+            break :blk null;
+        }) orelse return,
+    };
     const global: Value = .{ .env = env, .raw = try env.getGlobal() };
     const object = try global.get("Object");
     const prototype = try (Value{ .env = env, .raw = ctor }).get("prototype");
-    _ = try (try object.get("setPrototypeOf")).call(object, .{ prototype, try iteratorPrototype(env) });
+    _ = try (try object.get("setPrototypeOf")).call(object, .{ prototype, parent });
 }
