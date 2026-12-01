@@ -217,7 +217,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply) CallError!void {
             if (inline_args and reply == null) {
                 if (!env_mod.live.enter(self.env_serial)) return error.Closing;
-                defer env_mod.live.leave();
+                defer env_mod.live.leave(self.env_serial);
                 return switch (c.napi_call_threadsafe_function(self.raw, packInline(args), mode)) {
                     .ok => {},
                     .closing => error.Closing,
@@ -235,7 +235,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             packet.reply = reply;
             packet.args_taken = 0;
             if (!env_mod.live.enter(self.env_serial)) return error.Closing;
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(self.env_serial);
             switch (c.napi_call_threadsafe_function(self.raw, packet, mode)) {
                 .ok => {},
                 .closing => return error.Closing,
@@ -247,7 +247,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         /// Declares that one more thread uses the function.
         pub fn acquire(self: Self) CallError!void {
             if (!env_mod.live.enter(self.env_serial)) return error.Closing;
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(self.env_serial);
             if (c.napi_acquire_threadsafe_function(self.raw) != .ok) return error.Closing;
         }
 
@@ -257,14 +257,14 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         /// function went with the env.
         pub fn release(self: Self) void {
             if (!env_mod.live.enter(self.env_serial)) return;
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .release);
         }
 
         /// Releases the function and makes further `call`s fail with `Closing`.
         pub fn abort(self: Self) void {
             if (!env_mod.live.enter(self.env_serial)) return;
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .abort);
         }
 

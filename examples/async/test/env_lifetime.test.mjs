@@ -8,13 +8,30 @@ import { addon, addonPath, runtime, wasm, wasmLoaderPath } from '../load.mjs'
 // memory: nothing the worker holds can reach this thread's instance.
 const sharedMemory = wasm ? 'a WebAssembly addon has no memory shared between workers' : false
 
-/// Runs `code` in a worker with `addon` loaded; resolves with its first
-/// message, then with its exit once `terminate` (if set) has ended it.
-function inWorker(code, { terminate = false } = {}) {
-  return new Promise((resolve, reject) => {
+const turn = () => new Promise((resolve) => setTimeout(resolve, 1))
+
+/// Checks that napi-zig's allocator holds what it held at `before`. Bun
+/// runs every file of a suite in one process, where other files' objects
+/// may still be finalized meanwhile: there the count may only fall.
+function assertNoLeak(before) {
+  const now = addon.liveAllocations()
+  if (runtime === 'bun') assert.ok(now <= before, `live allocations grew from ${before} to ${now}`)
+  else assert.equal(now, before)
+}
+
+/// Runs `code` in a worker with `addon` loaded, which has made its per-env
+/// value (`envHit`) first. Resolves with the worker's first message once
+/// it has exited - by itself, or `terminate`d after that message - and its
+/// env is torn down: the end of a teardown releases the per-env values
+/// (napi.InstanceData), after late calls were stopped. (Node.js and Bun
+/// have done so when `exit` is emitted; Deno may finish a little later.)
+async function inWorker(code, { terminate = false } = {}) {
+  const deinits = addon.envStateDeinits()
+  const message = await new Promise((resolve, reject) => {
     const worker = new Worker(
       `const { parentPort, workerData } = require('node:worker_threads')
        const addon = workerData.wasmLoaderPath ? require(workerData.wasmLoaderPath)(workerData.addonPath) : require(workerData.addonPath)
+       addon.envHit()
        ${code}`,
       { eval: true, workerData: { addonPath, wasmLoaderPath } },
     )
@@ -26,6 +43,12 @@ function inWorker(code, { terminate = false } = {}) {
     worker.once('error', reject)
     worker.once('exit', () => resolve(message))
   })
+  // (A wasm worker's value is in its own instance.)
+  if (!wasm) {
+    for (let attempt = 0; attempt < 5000 && addon.envStateDeinits() === deinits; attempt++) await turn()
+    assert.equal(addon.envStateDeinits(), deinits + 1, 'the worker\'s env was torn down')
+  }
+  return message
 }
 
 describe('handles that outlive their env (#35)', () => {
@@ -39,7 +62,7 @@ describe('handles that outlive their env (#35)', () => {
       // its release queue are gone.
       assert.deepEqual(addon.useHeldLate(), { released: 1, call: null, cancel: null })
     }
-    assert.equal(addon.liveAllocations(), before)
+    assertNoLeak(before)
   })
 
   test('a thread-safe function used after its worker was terminated fails with Closing', { skip: sharedMemory }, async () => {
@@ -49,7 +72,7 @@ describe('handles that outlive their env (#35)', () => {
       await inWorker(`addon.holdCallback(() => {}); parentPort.postMessage('held')`, { terminate: true })
       assert.deepEqual(addon.useHeldLate(), { released: 0, call: 'Closing', cancel: null })
     }
-    assert.equal(addon.liveAllocations(), before)
+    assertNoLeak(before)
   })
 
   test('a ReadableStreamReader cancelled after its worker was terminated fails with Closing', { skip: sharedMemory }, async () => {
@@ -61,7 +84,10 @@ describe('handles that outlive their env (#35)', () => {
       )
       assert.deepEqual(addon.useHeldLate(), { released: 0, call: null, cancel: 'Closing' })
     }
-    assert.equal(addon.liveAllocations(), before)
+    // Deno does not finalize a thread-safe function at env teardown, and
+    // the reader's state is freed by its finalizers: it stays (one block a
+    // reader) rather than being freed while a finalizer could still run.
+    assertNoLeak(before + (runtime === 'deno' ? 3 : 0))
   })
 
   test('a worker\'s Captured is not handed back to JS in another env', { skip: sharedMemory }, async () => {
@@ -82,15 +108,18 @@ describe('handles that outlive their env (#35)', () => {
     // released, back on the worker's thread).
     assert.throws(() => addon.takeHeld(), /napi\.Captured: the value belongs to another JavaScript environment/)
     assert.equal(addon.takeHeld(), null)
-    // Released from another thread while its env lives: likewise.
-    addon.holdCaptured('mine')
-    assert.equal(addon.takeHeld(), 'mine')
-    const sent = await inWorker(`addon.holdCaptured('theirs'); parentPort.postMessage('held')`)
-    assert.equal(sent, 'held')
-    assert.throws(() => addon.takeHeld(), /belongs to another JavaScript environment/)
     const exited = new Promise((resolve) => worker.once('exit', resolve))
     worker.postMessage('done')
     await exited
+    // This env's own value comes back as itself.
+    addon.holdCaptured('mine')
+    assert.equal(addon.takeHeld(), 'mine')
+    // An exited worker's: the error, and its memory is freed.
+    const before = addon.liveAllocations()
+    const sent = await inWorker(`addon.holdCaptured('theirs'); parentPort.postMessage('held')`)
+    assert.equal(sent, 'held')
+    assert.throws(() => addon.takeHeld(), /belongs to another JavaScript environment/)
+    assertNoLeak(before)
   })
 })
 
@@ -117,11 +146,13 @@ describe('napi.InstanceData(T)', () => {
     assert.equal(addon.envCount(0), count + 2)
   })
 
-  test('each worker has its own value', async () => {
+  // (Bun may crash tearing down a worker's threaded wasm instance.)
+  const workerInstances = wasm && runtime === 'bun' ? 'no threaded wasm instances in workers under Bun' : false
+
+  test('each worker has its own value', { skip: workerInstances }, async () => {
     const [mine] = addon.envHit()
-    const theirs = await Promise.all([1, 2].map(() => inWorker(
-      `addon.envHit(); parentPort.postMessage(addon.envHit())`,
-    )))
+    const theirs = []
+    for (let i = 0; i < 2; i++) theirs.push(await inWorker(`parentPort.postMessage(addon.envHit())`))
     for (const [label, hits] of theirs) {
       assert.match(label, /^env \d+$/)
       assert.equal(hits, 2)
@@ -135,13 +166,12 @@ describe('napi.InstanceData(T)', () => {
     assert.equal(addon.envHit()[0], mine)
   })
 
-  test('is released when its worker exits', { skip: sharedMemory }, async () => {
+  test('is released when its worker exits or is terminated', { skip: sharedMemory }, async () => {
     const before = addon.liveAllocations()
-    const deinits = addon.envStateDeinits()
-    await inWorker(`addon.envHit(); addon.envCount(1); parentPort.postMessage('done')`)
-    await inWorker(`addon.envHit(); setInterval(() => {}, 1000); parentPort.postMessage('done')`, { terminate: true })
-    assert.equal(addon.envStateDeinits(), deinits + 2)
-    assert.equal(addon.liveAllocations(), before)
+    // (inWorker checks that each worker's value was released.)
+    await inWorker(`addon.envCount(1); parentPort.postMessage('done')`)
+    await inWorker(`setInterval(() => {}, 1000); parentPort.postMessage('done')`, { terminate: true })
+    assertNoLeak(before)
   })
 
   test('a raw napi_set_instance_data is caught in a safe build', { skip: runtime !== 'node' ? 'spawns node' : !addon.runtimeSafety() && 'not a safe build' }, () => {

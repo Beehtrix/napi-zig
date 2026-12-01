@@ -106,7 +106,7 @@ pub const Hub = struct {
         if (hub.posted.swap(true, .seq_cst)) return;
         // (The env may be tearing down right now, on its own thread.)
         if (env_mod.live.enter(hub.serial)) {
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(hub.serial);
             if (c.napi_call_threadsafe_function(hub.tsfn, hub, .nonblocking) == .ok) return;
         }
         // (The env is shutting down: nothing will run any more.)

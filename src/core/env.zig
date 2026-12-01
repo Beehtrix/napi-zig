@@ -333,84 +333,91 @@ var next_serial: std.atomic.Value(u32) = .init(1);
 /// Which envs are alive, by `InstanceData.serial` (#35). A handle that
 /// another thread may use after its env is gone (`napi.Captured`, a
 /// `ThreadsafeFunction`, a `Waker`) makes its Node-API call between
-/// `enter(serial)` and `leave()`: the env's teardown `retire`s its serial
-/// before the host frees the env's thread-safe functions, and waits for
-/// the calls in flight, so a late call becomes a no-op instead of a use of
-/// freed memory. A serial is never reused, so a new env at the address of
-/// an old one is not mistaken for it.
+/// `enter(serial)` and `leave(serial)`: the env's teardown `retire`s its
+/// serial before the host frees the env's thread-safe functions and waits
+/// for that env's calls in flight, so a late call becomes a no-op instead
+/// of a use of freed memory. A serial is never reused, so a new env at the
+/// address of an old one is not mistaken for it.
 ///
-/// The lock is a readers-writer spin lock: calls from many threads (and to
-/// many envs) do not wait for each other, only for a teardown, which
-/// waits for the calls in flight. Nothing waits while holding it, except
-/// for the host's own short lock inside `napi_call_threadsafe_function`
-/// (every thread-safe function napi-zig creates has an unbounded queue,
-/// so a blocking call does not block on a full queue).
+/// The spin lock only guards the list, never a Node-API call: a call in
+/// flight holds a count on its env's entry, which a teardown waits for
+/// (only its own env's), and an `enter` during a teardown fails at once,
+/// even on the thread of a call in flight - nothing waits in a cycle.
 pub const live = struct {
-    /// Bit 31: a teardown holds the lock or waits for it; the rest: how
-    /// many calls hold it.
-    var state: std.atomic.Value(u32) = .init(0);
-    const writer: u32 = 1 << 31;
-    /// The serials of the envs alive (a handful: the main thread and
-    /// the workers').
-    var serials: std.ArrayList(u32) = .empty;
+    var locked: std.atomic.Value(bool) = .init(false);
+    /// The envs alive (a handful: the main thread and the workers'), and
+    /// those whose teardown waits for calls in flight.
+    var entries: std.ArrayList(Entry) = .empty;
+
+    const Entry = struct {
+        serial: u32,
+        /// Calls between `enter` and `leave`.
+        calls: u32 = 0,
+        /// The env is being torn down: `enter` fails.
+        retired: bool = false,
+    };
+
+    fn lock() void {
+        while (locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlock() void {
+        locked.store(false, .release);
+    }
+
+    /// Locked.
+    fn find(serial: u32) ?*Entry {
+        for (entries.items) |*entry| if (entry.serial == serial) return entry;
+        return null;
+    }
 
     /// Whether the env `serial` is alive; if so, it stays alive until
-    /// `leave()`. Any thread; must not be nested.
+    /// `leave(serial)`. Any thread.
     pub fn enter(serial: u32) bool {
-        var s = state.load(.monotonic);
-        while (true) {
-            if (s & writer != 0) {
-                std.atomic.spinLoopHint();
-                s = state.load(.monotonic);
-                continue;
-            }
-            s = state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) orelse break;
-        }
-        for (serials.items) |item| if (item == serial) return true;
-        leave();
-        return false;
+        lock();
+        defer unlock();
+        const entry = find(serial) orelse return false;
+        if (entry.retired) return false;
+        entry.calls += 1;
+        return true;
     }
 
     /// Ends what `enter` began (only after it returned true).
-    pub fn leave() void {
-        _ = state.fetchSub(1, .release);
-    }
-
-    fn lockExclusive() void {
-        while (true) {
-            const s = state.load(.monotonic);
-            if (s & writer == 0 and state.cmpxchgWeak(s, s | writer, .acquire, .monotonic) == null) break;
-            std.atomic.spinLoopHint();
-        }
-        // New calls wait now; let the ones in flight finish.
-        while (state.load(.acquire) != writer) std.atomic.spinLoopHint();
-    }
-
-    fn unlockExclusive() void {
-        state.store(0, .release);
+    pub fn leave(serial: u32) void {
+        lock();
+        defer unlock();
+        find(serial).?.calls -= 1;
     }
 
     fn add(serial: u32) error{OutOfMemory}!void {
-        lockExclusive();
-        defer unlockExclusive();
-        try serials.append(config.allocator, serial);
+        lock();
+        defer unlock();
+        try entries.append(config.allocator, .{ .serial = serial });
     }
 
-    /// The env `serial` is going away. Idempotent.
+    /// The env `serial` is going away: from now on `enter` fails, and once
+    /// the calls in flight are over, this returns. Idempotent.
     pub fn retire(serial: u32) void {
-        lockExclusive();
-        defer unlockExclusive();
-        for (serials.items, 0..) |item, i| if (item == serial) {
-            _ = serials.swapRemove(i);
+        lock();
+        const entry = find(serial) orelse return unlock();
+        entry.retired = true;
+        while (find(serial).?.calls != 0) {
+            unlock();
+            std.atomic.spinLoopHint();
+            lock();
+        }
+        for (entries.items, 0..) |item, i| if (item.serial == serial) {
+            _ = entries.swapRemove(i);
             break;
         };
-        if (serials.items.len == 0) serials.clearAndFree(config.allocator);
+        if (entries.items.len == 0) entries.clearAndFree(config.allocator);
+        unlock();
     }
 
     /// Whether the env `serial` is alive (a snapshot).
     pub fn isAlive(serial: u32) bool {
         if (!enter(serial)) return false;
-        leave();
+        leave(serial);
         return true;
     }
 
@@ -552,3 +559,31 @@ pub const InstanceData = struct {
         config.allocator.destroy(data);
     }
 };
+
+test "live: a retired env's calls fail, a teardown waits for the calls in flight" {
+    const serial = next_serial.fetchAdd(1, .monotonic);
+    try live.add(serial);
+    try std.testing.expect(live.isAlive(serial));
+    try std.testing.expect(live.enter(serial));
+    // A teardown on another thread waits for the call in flight.
+    const Teardown = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(t: *@This(), s: u32) void {
+            live.retire(s);
+            t.done.store(true, .release);
+        }
+    };
+    var teardown: Teardown = .{};
+    const thread = try std.Thread.spawn(.{}, Teardown.run, .{ &teardown, serial });
+    // (Once the teardown has begun, a new call fails at once - even on the
+    // thread of the call in flight.)
+    while (live.isAlive(serial)) std.atomic.spinLoopHint();
+    try std.testing.expect(!live.enter(serial));
+    try std.testing.expect(!teardown.done.load(.acquire));
+    live.leave(serial);
+    thread.join();
+    try std.testing.expect(teardown.done.load(.acquire));
+    try std.testing.expect(!live.isAlive(serial));
+    live.retire(serial);
+    try std.testing.expect(!live.isAlive(0));
+}

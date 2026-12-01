@@ -140,6 +140,7 @@ test "c.zig only declares symbols that Node.js exports" {
 }
 
 test {
+    _ = @import("core/env.zig");
     _ = @import("core/naming.zig");
     _ = @import("typegen/typegen.zig");
     _ = @import("async/threadsafe_function.zig");

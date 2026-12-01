@@ -111,7 +111,7 @@ pub const Captured = struct {
     pub fn deinit(self: Captured) void {
         const box = self.box;
         if (env_mod.live.enter(box.serial)) {
-            defer env_mod.live.leave();
+            defer env_mod.live.leave(box.serial);
             if (c.napi_call_threadsafe_function(box.release, box, .nonblocking) == .ok) return;
         }
         // The env is going away, and its references with it.
