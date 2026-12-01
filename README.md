@@ -7,6 +7,10 @@ thường, framework lo phần binding, sinh file TypeScript `.d.ts` và đóng 
 structs; the framework derives the bindings, the TypeScript declarations and
 the npm packaging. [English summary below](#english).*
 
+📖 **Tài liệu / Documentation: <https://hunghg255.github.io/napi-zig/>**
+(hướng dẫn cho người mới, tham chiếu API, chuyển từ napi-rs - a guide for
+newcomers, the API reference, migrating from napi-rs).
+
 ```zig
 const std = @import("std");
 const napi = @import("napi");
@@ -958,6 +962,8 @@ cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal,
 python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/sys/sys.zig
 ```
 
+Trang tài liệu nằm trong `website/` (VitePress): `cd website && npm ci && npm run docs:dev`.
+
 Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết quy ước commit/PR và cách thêm tính năng.
 
 ## Độ ổn định
@@ -1143,6 +1149,9 @@ Tiếp theo:
 <a name="english"></a>
 
 ## English
+
+The documentation site, with a step-by-step guide, is at
+<https://hunghg255.github.io/napi-zig/>.
 
 napi-zig turns a plain Zig file into a Node.js addon. `napi.module(@This())`
 reflects over the root file's `pub` declarations at comptime:

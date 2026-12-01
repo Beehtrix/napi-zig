@@ -1,0 +1,134 @@
+# Buffers & typed arrays
+
+Binary data is where native code pays off. napi-zig hands Zig a **zero-copy
+slice** of a JS buffer with a single Node-API call, so a function over a
+64 KiB buffer is all loop. Examples come from
+[`examples/buffer`](https://github.com/hunghg255/napi-zig/blob/main/examples/buffer/src/lib.zig).
+
+| Zig | JS | As a parameter | As a result |
+| --- | --- | --- | --- |
+| `napi.Buffer` | `Buffer` | zero-copy view (`.data: []u8`) | copied |
+| `napi.ArrayBuffer` | `ArrayBuffer` | zero-copy view | copied |
+| `napi.TypedArray(T)` | `Float64Array`, `Uint32Array`, ... (by `T`) | zero-copy view (`.data: []T`) | copied |
+| `napi.OwnedBuffer` | `Buffer` | - | **zero-copy**: JS takes the allocation, freed on GC |
+| `napi.Bytes` | `Uint8Array` | copied into the call's arena (accepts a string, typed array or `ArrayBuffer`) | a `Uint8Array` |
+
+## Reading and writing in place
+
+Parameters are views of the JS memory: writes are visible to JS.
+
+```zig
+/// Mutates the caller's buffer in place (zero-copy view).
+pub fn fillBuffer(target: napi.Buffer, value: u8) void {
+    @memset(target.data, value);
+}
+
+/// Negates a typed array in place.
+pub fn negateInPlace(values: napi.TypedArray(f64)) void {
+    for (values.data) |*v| v.* = -v.*;
+}
+
+pub fn sumFloat64(values: napi.TypedArray(f64)) f64 {
+    var total: f64 = 0;
+    for (values.data) |v| total += v;
+    return total;
+}
+```
+
+```js
+const values = new Float64Array([1, -2])
+addon.negateInPlace(values)               // values is now [-1, 2]
+addon.sumFloat64(values)                  // 1
+addon.sumFloat64(new Float32Array(1))     // TypeError: expected a Float64Array
+```
+
+A view is only valid during the call: do not keep `.data` after returning
+(copy it, or use `napi.Bytes`, if you need it later - for example in an
+[`Async`](/guide/async) task or a stream).
+
+## Returning binary data
+
+Returning a `Buffer` or `TypedArray` copies the slice into a new JS object,
+so the slice can come from the call's arena:
+
+```zig
+pub fn xorBuffer(alloc: std.mem.Allocator, input: napi.Buffer, key: u8) !napi.Buffer {
+    const out = try alloc.dupe(u8, input.data);
+    for (out) |*byte| byte.* ^= key;
+    return .{ .data = out };
+}
+
+pub fn range(alloc: std.mem.Allocator, n: u32) !napi.TypedArray(u32) {
+    const data = try alloc.alloc(u32, n);
+    for (data, 0..) |*slot, i| slot.* = @intCast(i);
+    return .{ .data = data };
+}
+```
+
+For large results, `napi.OwnedBuffer` hands the allocation itself to JS -
+no copy - and frees it with the given allocator when the `Buffer` is
+collected. It must come from a long-lived allocator, never the arena:
+
+```zig
+/// Hands the allocation to JS without copying; it is freed when the Buffer
+/// is garbage collected.
+pub fn zeroCopyBuffer(len: u32, fill: u8) !napi.OwnedBuffer {
+    const data = try napi.allocator.alloc(u8, len);
+    @memset(data, fill);
+    return .{ .data = data, .allocator = napi.allocator };
+}
+```
+
+## Fast loops: use `@Vector`
+
+Zig 0.17.1 does not auto-vectorize a plain scalar loop the way clang and
+rustc do. For hot loops over large buffers, write the SIMD yourself - it is
+ten lines, and in the [benchmarks](/benchmarks) about 6.5x faster than the
+scalar loop and 1.5x faster than auto-vectorized C:
+
+```zig
+/// Sums the bytes of a buffer with explicit SIMD.
+pub fn sumBytes(input: napi.Buffer) u32 {
+    const lanes = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Bytes = @Vector(lanes, u8);
+    const Sums = @Vector(lanes, u32);
+
+    const data = input.data;
+    var sums: Sums = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= data.len) : (i += lanes) {
+        const block: Bytes = data[i..][0..lanes].*;
+        sums +%= @as(Sums, block);
+    }
+    var total: u32 = @reduce(.Add, sums);
+    for (data[i..]) |byte| total +%= byte; // the tail, shorter than one vector
+    return total;
+}
+```
+
+## Strings without copies
+
+`napi.ExternalString(u8)` (Latin-1) and `napi.ExternalString(u16)`
+(UTF-16) return a string that shares memory with the engine where the host
+supports it (Node-API 10: Node.js >= 22.14, with `.napi_version = 10` in
+`addAddon` or dynamic host binding), and copies otherwise. The data is
+freed with the given allocator:
+
+```zig
+pub fn latin1String(length: u32, byte: u8) !napi.ExternalString(u8) {
+    const data = try napi.allocator.alloc(u8, length);
+    @memset(data, byte);
+    return .{ .data = data, .allocator = napi.allocator };
+}
+```
+
+`napi.ExternalString(u8).supported()` tells whether this host shares or
+copies.
+
+## On WebAssembly
+
+Under emnapi, native code gets a **copy** of a JS buffer's contents in wasm
+memory. napi-zig copies what a call wrote back into the JS buffer when the
+call returns, but a pointer kept past the call sees no later JS writes. In a
+browser, `napi.Buffer` results need a `Buffer` polyfill; typed arrays work
+as they are. See [WebAssembly](/guide/webassembly).
