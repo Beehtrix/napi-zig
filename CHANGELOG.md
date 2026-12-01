@@ -5,6 +5,53 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.12.0]
+
+### Added
+
+- **Generator classes** (experimental): `pub const napi_iterator = .sync;`
+  in a class struct makes its instances iterators. The struct's `next`,
+  `ret` and `throw` are hooks behind `next(value)`, `return(value)` and
+  `throw(error)`, and the class gets `[Symbol.iterator]()` returning
+  `this`; its prototype inherits `%IteratorPrototype%`
+  (`Iterator.prototype`), so `for...of`, spreading and the iterator
+  helpers work on instances. Hooks are called like methods with at most
+  one JS argument, converted before anything changes; `throw` may answer
+  with an item, the end, an error or `napi.Outcome(.threw)`. Once done the
+  hooks are not called again; without a `ret` / `throw` hook those calls
+  close the generator (`throw` throws the value back). Results without a
+  value are `{ done: true }`, as napi-rs's generators answer.
+  `napi_iterator = .async` makes instances async iterators: the same
+  calls return promises and the hooks run on the thread pool, one step at
+  a time in request order, through the `napi.AsyncIterator` engine (`next`
+  may take a `napi.Waker` and return `napi.Poll`); the instance is held
+  while a step runs. The `.d.ts` declares the protocol members and
+  `implements Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>`. Generator
+  classes cannot take part in `napi_extends` (JS subclasses work).
+- **`throw()` on `napi.AsyncIterator`** (experimental): a `throw` hook in
+  `Iter` receives the value (converted on the JS thread, e.g. a
+  `napi.Captured`) as a step after the requests before it, and answers
+  with an item, the end, an error or `napi.Outcome(.threw)` to reject with
+  the value itself; without the hook the iteration ends and the promise
+  rejects with the value itself.
+
+### Changed
+
+- `napi.ReadableStream` is stable (unchanged since 1.11, after a release
+  of green CI).
+- `return(value)` on a `napi.AsyncIterator` resolves `{ value, done: true }`
+  with the value it was given (`undefined` before, whatever was passed).
+  A `pub fn throw` in an `AsyncIterator`'s `Iter` is now its throw hook.
+- The napi-rs compatibility suite passes 243 tests (from 214), with none
+  left to port (from 30): all of `generator.spec` (24), two of
+  `hidden-property` (the third asserts napi-rs's internal property, N/A),
+  `CssStyleSheet` / `CssRuleList` (a `napi.WeakRef` to the parent
+  instance), `extendsJavascriptError`, and `async-exit` (a minimal `fetch`
+  over `std.Io.net` against the test's local HTTP server).
+  `async-generator-gc` (skipped upstream except on macOS arm64) passes when
+  run, so it is no longer marked as not ported; `type-tag`'s manual-wrap
+  test exercises napi-rs's `wrap_and_tag` and is N/A.
+
 ## [1.11.0]
 
 ### Added
