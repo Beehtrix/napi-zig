@@ -124,7 +124,7 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
 ## Gaps, by value
 
 Closed in napi-zig 1.11 (with tests in the regular suites; 5 more copied
-tests pass, and 54 more are classified test by test):
+tests pass, and 52 more are N/A once read test by test):
 
 - **Creating a JS `ReadableStream` from Zig** (3): `napi.ReadableStream(Iter)`,
   an async iterator's producer pulled by a stream the host constructs

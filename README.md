@@ -973,7 +973,7 @@ mức ổn định. Bộ test của napi-rs qua từ 209 lên 214 test (các tes
 `createReadableStream*`, `Option<T>` của strict, tham chiếu khi nạp addon hai
 lần); các file strict, multi-env, async-task-settle được phân loại từng test
 (phần lớn kiểm tra nội bộ hay câu báo lỗi của napi-rs), nên số test chưa port
-giảm từ 87 còn 31.
+giảm từ 87 còn 30.
 
 Đã xong trong 1.10: union có tag tuỳ chọn và field phẳng (`napi_union`);
 `napi_members` cho object thường (đổi tên, writable/enumerable/configurable);
@@ -1210,7 +1210,7 @@ tests now pass 214 (from 209: `createReadableStream*`, strict's
 `Option<T>`, references across two loads of the addon); the strict,
 multi-env and async-task-settle files are classified test by test (most
 assert napi-rs internals or error texts), so the tests not ported went
-from 87 to 31. Done in 1.10: tagged unions with a custom tag and flattened
+from 87 to 30. Done in 1.10: tagged unions with a custom tag and flattened
 payload fields (`napi_union`); `napi_members` for plain objects (renames,
 writable / enumerable / configurable); async rejections with the caller's
 stack; classes and properties defined at run time from bound functions
