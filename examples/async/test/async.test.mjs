@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon } from '../load.mjs'
+import { addon, runtime } from '../load.mjs'
 
 describe('Async(T)', () => {
   test('returns a promise resolved from a worker thread', async () => {
@@ -45,6 +45,40 @@ describe('Async(T)', () => {
       assert.equal(err.message, 'NothingToShout')
       return true
     })
+  })
+
+  test('a rejection made as the task settles has the stack of the call (1.10)', async () => {
+    function startShouting() {
+      return addon.shoutAsync('x', 0)
+    }
+    const err = await startShouting().then(() => assert.fail('should reject'), (e) => e)
+    assert.equal(err.message, 'NothingToShout')
+    assert.equal(err.code, 'NothingToShout')
+    assert.match(err.stack, /async\.test\.mjs:\d+/)
+    // (JavaScriptCore inlines the function, or drops its frame in a tail call.)
+    if (runtime !== 'bun') assert.match(err.stack, /startShouting/)
+    assert.match(err.stack, /^Error: NothingToShout\n {4}at /)
+  })
+
+  test('a rejection thrown by JS keeps its own stack (1.10)', async () => {
+    function makeReason() {
+      return new RangeError('mine')
+    }
+    const reason = makeReason()
+    const before = reason.stack
+    function startSpinning() {
+      return addon.spin(2 ** 40, AbortSignal.abort(reason))
+    }
+    const controller = new AbortController()
+    const running = (function startRunning() {
+      return addon.spin(2 ** 40, controller.signal)
+    })()
+    controller.abort(reason)
+    for (const promise of [startSpinning(), running]) {
+      const err = await promise.then(() => assert.fail('should reject'), (e) => e)
+      assert.equal(err, reason)
+      assert.equal(err.stack, before)
+    }
   })
 
   test('errors before the task is spawned throw synchronously', () => {

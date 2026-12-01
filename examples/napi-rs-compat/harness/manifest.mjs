@@ -25,7 +25,6 @@ export const manifest = {
     "PromiseRaw callback survives GC of the thenable return value": { status: 'na', reason: "same: the thenable's `then` receives a Promise.resolve reaction, not the native callback" },
     "object": { status: 'na', reason: "asserts napi-rs's conversion error texts and codes ('Object property ... type mismatch', 'StringExpected')" },
     "Result": { status: 'na', reason: "napi::Error semantics: cloning errors off the JS thread, cause reconstruction, JsError wrappers" },
-    "Async error with stack trace": { status: 'gap', reason: "a rejected napi.Async carries no JS stack of the call site (the error is created when the task settles)" },
     "should throw if object type is not matched": { status: 'na', reason: "asserts napi-rs's conversion error texts ('into rust type `String`', 'Missing field')" },
     "serde-json": { status: 'na', reason: "serde / serde_json" },
     "serde-json-ref": { status: 'na', reason: "serde / serde_json" },

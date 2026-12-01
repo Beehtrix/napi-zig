@@ -43,3 +43,11 @@ pub const wasm_threads = is_wasm and !builtin.single_threaded;
 ///
 ///     pub const napi_wasm_pool_size: usize = 8;
 pub const wasm_pool_size: usize = if (@hasDecl(root, "napi_wasm_pool_size")) root.napi_wasm_pool_size else 4;
+
+/// Whether a rejected `napi.Async` promise whose error has no stack frames
+/// of its own gets those of the call that started the task (1.10). On by
+/// default; turn it off in the addon root file to save the capture (a few
+/// microseconds per task):
+///
+///     pub const napi_async_stack_traces = false;
+pub const async_stack_traces: bool = if (@hasDecl(root, "napi_async_stack_traces")) root.napi_async_stack_traces else true;
