@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
-import { DEFAULT_GLIBC, binaryName, findTarget, hostTargetId, zigTriple } from './targets.mjs'
+import { DEFAULT_GLIBC, androidLibcFile, androidNdk, binaryName, findTarget, hostTargetId, zigTriple } from './targets.mjs'
 import { createUniversal } from './macho.mjs'
 import { run, zigExe } from './exec.mjs'
 import { wasmLoaderFiles } from './wasm.mjs'
@@ -79,7 +79,16 @@ export function build(options) {
     // pick up another target's output.
     const prefix = mkdtempSync(join(project.dir, '.zig-cache-napi-'))
     try {
-      const args = ['build', '--prefix', prefix, ...zigBuildArgs(target, options)]
+      const args = ['build', '--prefix', prefix]
+      if (target.ndk) {
+        // Zig has no Android libc of its own: point it at the NDK's.
+        const ndk = androidNdk()
+        if (!ndk) throw new Error(`${target.id} needs the Android NDK: set ANDROID_NDK_HOME to its directory`)
+        const libc = join(prefix, 'android-libc.txt')
+        writeFileSync(libc, androidLibcFile(ndk, target))
+        args.push('--libc', libc)
+      }
+      args.push(...zigBuildArgs(target, options))
       console.log(`napi-zig: building ${project.addonName} for ${target.id}`)
       run(zigExe(), args, { cwd: project.dir })
 

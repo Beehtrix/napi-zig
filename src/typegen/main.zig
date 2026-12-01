@@ -24,6 +24,23 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("napi-zig: no type model found in {s}\n", .{args[2]});
         return error.ModelNotFound;
     };
+    // Without `napi.module(@This())` the addon would build but export no
+    // entry point, and Node.js would only say "Module did not
+    // self-register" (#24).
+    if (!typegen.registersModule(object)) {
+        const root = if (args.len >= 4) args[3] else "the addon's root file";
+        std.debug.print(
+            \\error: napi-zig: {s} does not register the addon: add
+            \\
+            \\    comptime {{
+            \\        napi.module(@This());
+            \\    }}
+            \\
+            \\to it (otherwise the addon exports nothing, and Node.js fails to load it with "Module did not self-register")
+            \\
+        , .{root});
+        std.process.exit(1);
+    }
     const decls = try typegen.decode(arena, json);
 
     var source_info: ?typegen.SourceInfo = null;

@@ -7,6 +7,7 @@ export const shout: Promise<string> = addon.shoutAsync('a', 2)
 export const stats: Promise<Range> = addon.statsAsync([1, 2])
 export const spun: Promise<number> = addon.spin(10, new AbortController().signal)
 addon.spin(10)
+export const spinningNow: number = addon.spinning()
 // An aborted task's result is released, never converted (1.13).
 export const owned: Promise<Owned> = addon.ownedAsync(8, new AbortController().signal)
 export const ownedSize: Promise<number> = owned.then((o) => addon.blobSize(o.blob) + o.bytes.length + (o.spare ? addon.blobSize(o.spare) : 0))
@@ -24,6 +25,21 @@ export const awaited: Promise<number> = addon.sumAnswers(3, async (i: number) =>
 export const rewritten: Promise<string> = addon.rewriteAsync('a', (s: string) => s.toUpperCase())
 addon.reportFrom(true, (err: Error | null, n: number) => void [err, n])
 addon.echoLater({ any: 'value' }, (value: unknown) => void value)
+// Handles used after their env is gone, and napi.InstanceData(T) (#35).
+addon.holdCaptured({ any: 'value' })
+addon.holdCallback((n: number, text: string) => void [n, text])
+addon.holdStreamReader(new ReadableStream<string>())
+export const late: addon.LateUse = addon.useHeldLate()
+export const lateCall: string | null | undefined = late.call
+export const heldBack: unknown = addon.takeHeld()
+export const envHit: [string, number] = addon.envHit()
+addon.envReset('label')
+export const envTaken: number | null = addon.envTake()
+export const envCounted: number = addon.envCount(1)
+// @ts-expect-error envCount takes a number
+addon.envCount('1')
+// @ts-expect-error a reader of strings
+addon.holdStreamReader(new ReadableStream<Uint8Array>())
 // @ts-expect-error the answer must be a number
 addon.sumAnswers(3, (i: number) => String(i))
 
@@ -115,6 +131,7 @@ export const message: Promise<IteratorResult<string, number | undefined>> = inbo
 export const dropped: Promise<IteratorResult<string, number | undefined>> = inbox.return('why')
 export const survived: Promise<IteratorResult<string, number | undefined>> = inbox.throw(new Error('x'))
 export const selfIterator: addon.Inbox = inbox[Symbol.asyncIterator]()
+export const inboxParked: boolean = inbox.parked()
 export async function readInbox(): Promise<string[]> {
   const seen: string[] = []
   for await (const m of new addon.Inbox()) seen.push(m)

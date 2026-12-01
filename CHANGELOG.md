@@ -5,6 +5,199 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.14.0]
+
+### Added
+
+- **`napi.InstanceData(T)`** (experimental; #35): a value of the addon's
+  own per env - the main thread, each worker; on WebAssembly each
+  instance - so that an addon never needs `napi_set_instance_data`.
+  `get(env)`, `set(env, value)` (replaces, running the old value's
+  `deinit`), `getOrInit(env)` (`T.init(env)` / `T.init()`, else the
+  field defaults) and `take(env)`; each `T` has a slot of its own.
+  `T.deinit(self)` or `deinit(self, env)` runs once at env teardown,
+  newest value first, after other threads' late calls into the env have
+  been stopped and before napi-zig frees its own state.
+
+- **More CLI targets** (#34): `linux-arm-gnueabihf` (32-bit ARM, glibc),
+  `linux-riscv64-gnu`, `win32-ia32` (32-bit Windows, for Node.js 22 and
+  older), `freebsd-x64` and `android-arm64` (experimental). Each gets the
+  npm `os` / `cpu` / `libc` fields Node.js reports (`arm`, `riscv64`,
+  `ia32`, `freebsd`, `android`), `napi-zig targets` lists them with a note
+  where one applies, and `build` / `artifacts` handle them like the others.
+  Zig ships no Android libc, so `android-arm64` (API level 24, for
+  Termux's Node.js) takes Bionic from the Android NDK named by
+  `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT` / `ANDROID_NDK_LATEST_HOME` /
+  `ANDROID_NDK`) through a `zig build --libc` file the CLI writes. The
+  generated `index.js` looks for `linux-arm-gnueabihf` on 32-bit ARM
+  Linux (projects made before should copy that line from a new project);
+  a CLI test runs it as every native target. CI cross-compiles the
+  examples for all of them, `riscv64-linux-gnu`, `x86_64-freebsd` and
+  `aarch64-linux-android` (with the runner's NDK) included.
+
+### Changed
+
+- **A foreign `napi_set_instance_data` is caught** (#35). napi-zig keeps
+  its per-env state with `napi_set_instance_data`; an addon (or a C
+  library it links) that called it replaced that state, and classes,
+  `Captured` values and wakers misbehaved. Debug and ReleaseSafe builds
+  now panic with an explanation when the env's instance data is not
+  napi-zig's (a magic number checked on lookup); the declaration in
+  `napi-sys` says not to call it, and `napi.InstanceData(T)` is the
+  replacement.
+
+- **CI runs the 32-bit and arm64 builds, not only compiles them** (#32).
+  The test job adds `ubuntu-24.04-arm` and `windows-11-arm` (the whole
+  suite, as `aarch64-linux-gnu` and `aarch64-windows-gnu`). A new
+  `run-32-bit` job runs `zig build test-node test-node-dynamic` for
+  `x86-windows-gnu` under a 32-bit Node.js 22 on `windows-latest`, and
+  `zig build test-node` for `arm-linux-gnueabihf` under the official
+  `linux-armv7l` Node.js through QEMU user mode (binfmt_misc, so the
+  suites' child processes run through it too, and with
+  `--max-old-space-size=1024` in `NODE_OPTIONS`, without which a 32-bit
+  V8 under QEMU runs out of heap at start-up). The two Windows ones are marked
+  `continue-on-error` until they have a record. riscv64, FreeBSD and
+  Android are still only cross-compiled: GitHub has no such runners, and
+  Node.js has no official riscv64 or Android binaries. CONTRIBUTING.md
+  shows how to run the suites under QEMU locally.
+- **The CI workflow of new projects** (#26) no longer uses the retired
+  `macos-13` runner: every binary is still cross-compiled on the Linux
+  runner, and the `darwin-x64` one is now tested with an x64 Node.js on
+  `macos-latest` (Apple silicon, through Rosetta 2). Node.js 24 joins 20
+  and 22 in the test matrix, and the workflow gets a top-level
+  `permissions: contents: read` and a `timeout-minutes` on every job.
+  Existing projects can copy `.github/workflows/ci.yml` from a new one.
+- **CI** (#25): the test matrix adds Node.js 24 on Linux, macOS and
+  Windows (next to 22, and 20 on Linux). Bun and Deno are pinned
+  (`BUN_VERSION` 1.4.5, `DENO_VERSION` 2.9.6 in `ci.yml`) instead of
+  `latest` / `v2.x`, so a runtime release can no longer turn CI red by
+  itself; a weekly **Runtimes (latest)** workflow runs the suites against
+  the newest releases to show when to bump them (CONTRIBUTING.md, "Runtime
+  versions"), and Dependabot keeps the actions up to date. Every job of
+  the CI, docs and release workflows has a `timeout-minutes`; the three
+  workflows already had a top-level `permissions: contents: read` (from
+  1.12.1).
+- **`napi-zig publish` is resumable** (#33). Before uploading anything it
+  asks the registry (`npm view <name>@<version>`, against the package's
+  `publishConfig.registry` if it has one) which packages are already
+  there, and skips them, so after a partial failure - a network error, a
+  rate limit after some platform packages went out - running it again
+  publishes the rest instead of failing on the first one. The main
+  package still goes last, and only after every platform package
+  published or was found; once everything is there, `publish` says so and
+  does nothing. A "not found" (E404) means not published; any other
+  failure of `npm view` stops before anything is uploaded. `--dry-run`
+  checks the registry the same way.
+
+- **An integer that is not safe is a `RangeError`** (#19). An integer
+  parameter given a `number` beyond `Number.MAX_SAFE_INTEGER` (`2 ** 53`
+  for an `i64`) threw `TypeError: expected an integer`, although the
+  value is an integer. It now throws a `RangeError`: `9007199254740992 is
+  not a safe integer; pass a bigint` where the type could hold it (a
+  64-bit integer, which also takes a `bigint`), else `... does not fit in
+  i32` like any other value out of range. A fraction, `NaN` or an
+  infinity is still a `TypeError` (`expected an integer, got 1.5`).
+- **A 0-terminated string refuses an embedded NUL** (#21). A JS string
+  with a `\0` inside, converted to a `[:0]const u8`, reached Zig whole but
+  0-terminated, so any C API it was handed to read it only up to the NUL.
+  It now throws `TypeError: string contains a NUL character`. `[]const
+  u8` keeps taking the whole string.
+- **`.d.ts`: 64-bit integer parameters are `number | bigint`** (#23).
+  `i64`, `u64`, `isize` and `usize` parameters (and nullable ones) have
+  always taken a `bigint` as well as a safe-integer `number`, but the
+  declarations said `number`, so TypeScript refused `addU64(5n, 6)`.
+  Function, method and constructor parameters now say `number | bigint`;
+  results, fields and nested values stay `number`.
+
+### Fixed
+
+- **Handles used after their worker was gone reached freed memory**
+  (#35). A `napi.Captured` released - or a `ThreadsafeFunction` called,
+  acquired or released, a `ReadableStreamReader` cancelled, a task's
+  `napi.Waker` woken while its env tore down - from a native thread after
+  the worker that owned it had exited or been terminated called
+  `napi_call_threadsafe_function` on a thread-safe function the host had
+  freed: Node.js aborted in `uv_mutex_lock` (reproduced with a worker
+  that hands a `Captured`, a callback or a stream reader to a global and
+  exits, then a thread that releases it). napi-zig now tracks which envs
+  are alive by their serial: a teardown retires its env (in a cleanup
+  hook, and in the instance data finalizer) before the host frees its
+  thread-safe functions and waits for that env's calls in flight; a late
+  `Captured.deinit` then only frees napi-zig's memory, a call (or
+  `acquire`, or a reader's `cancel`) fails with `error.Closing`,
+  `release` / `abort` do nothing and a wake does not post. A
+  `Captured` handed back to JS in another env than its own now throws an
+  `Error` instead of reading a reference of another env.
+
+- **`napi-zig artifacts` ignored `--out-dir` and kept stale packages**
+  (#27). It looked for the binaries next to `package.json` only, so after
+  `napi-zig build --out-dir dist` every one was reported as not built; it
+  now takes `--out-dir` (relative to the project, or absolute) as `build`
+  does. A package under `npm/` for a target that is no longer in
+  `napi.targets` (nor passed with `--target`) used to stay there and be
+  published with the rest: `artifacts` now warns about it, `artifacts
+  --clean` removes it together with its `optionalDependencies` entry, and
+  `publish` refuses to run while one is there. Unknown `--target` ids
+  fail before anything is written.
+- **Timing-dependent async tests** (#28). Tests in `examples/async` that
+  slept a few milliseconds and hoped the thread pool had got somewhere
+  (`async_generator`, `threadsafe_return`, `cancel`) now wait for the
+  state they need: `Inbox.parked()` (a step is parked), `spinning()` (a
+  `spin` task is running) and the pool gate's run count, through
+  `eventually(...)` / `collectUntil(...)` helpers with a generous deadline
+  in the example's `load.mjs`. The late answer of the `askTimeout` test is
+  held back until the wait has timed out instead of racing a 200 ms timer,
+  and the pool-gate test now checks that every job parked (24 runs).
+
+- **`napi.Record` read inherited keys** (#16). Converting an object to a
+  `napi.Record(T)` listed its keys with `napi_get_property_names`, which
+  walks the prototype chain, so `Object.create({ inherited: 1 })` gave a
+  record with an `inherited` entry (and a value there that did not convert
+  failed the call). Only the object's own enumerable string keys are read
+  now, as documented - what `Object.keys` lists.
+- **`.d.ts`: optional function types took `null` into their result**
+  (#17). `?napi.Function(fn (i32) i32)` was declared `(arg0: number) =>
+  number | null`, which TypeScript reads as a function returning
+  `number | null`, so passing `null` failed under `tsc --strict`; the same
+  held for arrays of optional functions and for `napi.Typed` function
+  types. A function type that is a member of a union is now
+  parenthesized: `((arg0: number) => number) | null`.
+- **Tuples did not check the array's length** (#18). A JS array
+  converted to a tuple (`struct { A, B }`) ignored extra elements, and a
+  missing one came through as `undefined` and failed with an unrelated
+  type error. Like a `[N]T`, a tuple now takes an array of exactly its
+  length, else `TypeError: expected an array of length 2, got length 3`.
+- **`f32` parameters overflowed to `Infinity`** (#20). A finite number
+  beyond the range of `f32` (`1e39`) became `Infinity` without a word.
+  It now throws `RangeError: 1e39 does not fit in f32`, as an integer
+  out of range does; NaN and the infinities still pass unchanged (also
+  for `f16`).
+- **`napi.Date` methods failed obscurely on an Invalid Date** (#22). A
+  `new Date(NaN)` argument reached Zig with `ms` NaN, and `seconds()`
+  then hit illegal behaviour (a panic naming a float-to-int conversion,
+  undefined in release builds). An Invalid Date is now refused where it
+  is converted, with `RangeError: invalid date` (also for `?napi.Date`;
+  nested values name their path), so a `Date` from JS always has a time.
+  `Date.isValid()` and `Date.max_ms` are new, for dates made in Zig.
+- **Converting a large array kept a handle per element** (#36). An array
+  or slice converted to or from JS created a handle (or two) per element
+  in the call's single handle scope, and the engine kept each handle's
+  value - a boxed number, say - until the call returned: converting 4M
+  numbers in took 26 bytes an element beyond the copy. Arrays longer than
+  1024 elements are now converted a chunk of 1024 at a time, each in a
+  handle scope of its own (from JS, when the element type holds no
+  handles itself), so the memory stays flat: 8 bytes an element, the
+  copy. Short arrays are unchanged; `zig build bench-handles` measures
+  it, and `bench` has 1M-element rows.
+- **A root file without `napi.module(@This())` built an addon Node.js
+  could not load** (#24), with nothing but `Module did not
+  self-register` to go on. The `.d.ts` step now stops the build: `error:
+  napi-zig: src/lib.zig does not register the addon: add comptime {
+  napi.module(@This()); }`. (`napi.module` leaves a marker in the object
+  file the declarations are read from; an addon built with `.dts = null`
+  is not checked.) `Addon.dts_step` is the step that writes the
+  declarations.
+
 ## [1.13.0]
 
 ### Fixed

@@ -51,7 +51,7 @@ dependency, so `npx napi-zig ...` uses that version.
 ```
 napi-zig new <name> [--napi-path <dir>] [--napi-url <url>]
 napi-zig build [--target <id>]... [--all] [--debug] [--optimize <m>] [--glibc <ver>] [--dynamic-host] [-- <zig build args>]
-napi-zig artifacts [--target <id>]...
+napi-zig artifacts [--target <id>]... [--out-dir <dir>] [--clean]
 napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
 napi-zig targets
 ```
@@ -60,8 +60,8 @@ napi-zig targets
 | --- | --- |
 | `new` | scaffolds a project: `src/lib.zig`, `build.zig`, the `index.js` loader, `browser.mjs`, tests, a GitHub Actions workflow |
 | `build` | runs `zig build` and writes `<name>.<target>.node` (+ `index.d.ts`) next to `package.json`; defaults to the host platform, optimized (`fast`) |
-| `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies` |
-| `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing |
+| `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies`; takes the binaries from `--out-dir` if `build` wrote them there; reports packages of targets no longer in `napi.targets`, and `--clean` removes them |
+| `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing. A package whose version is already on the registry (`npm view`) is skipped, so after a partial failure - a network error, a rate limit - running it again publishes the rest; the main package goes out only once every platform package is there |
 | `targets` | lists the target ids |
 
 Configuration lives in `package.json`:
@@ -84,6 +84,11 @@ Configuration lives in `package.json`:
 | `darwin-x64`, `darwin-arm64` | `x86_64` / `aarch64-macos` | |
 | `darwin-universal` | both of the above | merged into one fat Mach-O file (no `lipo` needed, any host) |
 | `win32-x64`, `win32-arm64` | `x86_64` / `aarch64-windows-gnu` | |
+| `linux-arm-gnueabihf` | `arm-linux-gnueabihf` | 32-bit ARM with hardware float (Raspberry Pi OS 32-bit, Node.js `linux-armv7l`); glibc >= 2.28 |
+| `linux-riscv64-gnu` | `riscv64-linux-gnu` | glibc >= 2.28; Node.js from distributions or unofficial builds |
+| `win32-ia32` | `x86-windows-gnu` | 32-bit Windows: Node.js 22 and older |
+| `freebsd-x64` | `x86_64-freebsd` | |
+| `android-arm64` | `aarch64-linux-android.24` | Termux's Node.js; needs the Android NDK (below) |
 | `wasm32-wasi` | `wasm32-wasi` | any platform, through emnapi ([WebAssembly](/guide/webassembly)) |
 | `wasm32-wasi-threads` | `wasm32-wasi` + atomics | as above, with threads |
 
@@ -107,6 +112,11 @@ installs only the matching one from `optionalDependencies`.
 
 - `NAPI_ZIG_ZIG`: the `zig` executable to use (default: `zig` on `PATH`).
 - `NAPI_ZIG_NPM`: the `npm` executable `publish` uses.
+- `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`, `ANDROID_NDK_LATEST_HOME`,
+  `ANDROID_NDK`): the Android NDK for `android-arm64`. Zig ships no
+  Android libc, so the build points `zig build --libc` at the NDK's
+  sysroot (API level 24). GitHub's Ubuntu runners have an NDK and set
+  `ANDROID_NDK_LATEST_HOME`.
 
 ## CI
 
@@ -115,8 +125,11 @@ good default:
 
 1. **build**: one `ubuntu-latest` job runs `npx napi-zig build --all` and
    uploads every binary and `index.d.ts`;
-2. **test**: the binaries are tested on Linux (x64 and arm64), macOS (arm64
-   and x64) and Windows, with Node.js 20 and 22;
+2. **test**: the binaries are tested on Linux (x64 and arm64), macOS and
+   Windows, with Node.js 20, 22 and 24; the `darwin-x64` binary (built,
+   like every other, on the Linux runner) runs under an x64 Node.js on an
+   Apple silicon runner, through Rosetta 2 - GitHub is retiring its Intel
+   macOS runners;
 3. **publish** (on a `v*` tag): `napi-zig artifacts` and
    `napi-zig publish --provenance`, with an npm token in the `NPM_TOKEN`
    secret.

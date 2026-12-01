@@ -47,8 +47,9 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const c = @import("napi-sys");
 const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
-const Env = @import("../core/env.zig").Env;
-const Error = @import("../core/env.zig").Error;
+const env_mod = @import("../core/env.zig");
+const Env = env_mod.Env;
+const Error = env_mod.Error;
 const Value = @import("../core/value.zig").Value;
 const waker_mod = @import("waker.zig");
 const Waker = waker_mod.Waker;
@@ -78,6 +79,10 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         raw: c.napi_threadsafe_function,
         /// The thread the function was received on (the JS thread).
         js_thread: std.Thread.Id,
+        /// The serial of its env: once the env is gone (a worker that
+        /// exited), the host has freed the function, and a call, `acquire`
+        /// or `release` must not reach it (#35).
+        env_serial: u32,
 
         const Self = @This();
         pub const Args = std.meta.ArgsTuple(Signature);
@@ -102,10 +107,11 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             if (try env.typeOf(raw) != .function) return env.throw(.type_error, "expected a function", .{});
+            const serial = (try env.instanceData()).serial;
             const name = try env.createString("napi-zig:tsfn");
             var result: c.napi_threadsafe_function = null;
             try env.check(c.napi_create_threadsafe_function(env.raw, raw, null, name, 0, 1, null, null, null, &callJs, &result));
-            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId(), .env_serial = serial };
         }
 
         /// A thread-safe function for `js_fn` whose `finalize(data)` runs
@@ -118,11 +124,12 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             data: ?*anyopaque,
             finalize: *const fn (env: c.napi_env, data: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void,
         ) Error!Self {
+            const serial = (try env.instanceData()).serial;
             const name = try env.createString("napi-zig:tsfn");
             var result: c.napi_threadsafe_function = null;
             try env.check(c.napi_create_threadsafe_function(env.raw, js_fn, null, name, 0, 1, data, finalize, null, &callJs, &result));
             _ = c.napi_unref_threadsafe_function(env.raw, result);
-            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId(), .env_serial = serial };
         }
 
         /// A `Pending` for a value JS already returned (JS thread): settled
@@ -209,6 +216,8 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply) CallError!void {
             if (inline_args and reply == null) {
+                if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+                defer env_mod.live.leave(self.env_serial);
                 return switch (c.napi_call_threadsafe_function(self.raw, packInline(args), mode)) {
                     .ok => {},
                     .closing => error.Closing,
@@ -225,6 +234,8 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             packet.args = try clone(Args, packet.arena.allocator(), args);
             packet.reply = reply;
             packet.args_taken = 0;
+            if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+            defer env_mod.live.leave(self.env_serial);
             switch (c.napi_call_threadsafe_function(self.raw, packet, mode)) {
                 .ok => {},
                 .closing => return error.Closing,
@@ -235,17 +246,25 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         /// Declares that one more thread uses the function.
         pub fn acquire(self: Self) CallError!void {
+            if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+            defer env_mod.live.leave(self.env_serial);
             if (c.napi_acquire_threadsafe_function(self.raw) != .ok) return error.Closing;
         }
 
         /// Declares that the calling thread is done with the function. When
-        /// every user has released it, the function is destroyed.
+        /// every user has released it, the function is destroyed. After
+        /// its env is gone (a worker that exited) it is a no-op: the
+        /// function went with the env.
         pub fn release(self: Self) void {
+            if (!env_mod.live.enter(self.env_serial)) return;
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .release);
         }
 
         /// Releases the function and makes further `call`s fail with `Closing`.
         pub fn abort(self: Self) void {
+            if (!env_mod.live.enter(self.env_serial)) return;
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .abort);
         }
 

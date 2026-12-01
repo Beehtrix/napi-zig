@@ -96,7 +96,13 @@ pub fn statsAsync(values: []const f64) !napi.Async(Range) {
     return .spawn(statsWork, .{values});
 }
 
+/// `spin` work functions running right now (tests wait for one to start
+/// instead of sleeping).
+var spinning_now = std.atomic.Value(u32).init(0);
+
 fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
+    _ = spinning_now.fetchAdd(1, .monotonic);
+    defer _ = spinning_now.fetchSub(1, .monotonic);
     var i: u64 = 0;
     while (i < iterations) : (i += 1) {
         if (i % 1024 == 0 and token.isCancelled()) return error.Cancelled;
@@ -108,6 +114,11 @@ fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
 /// A long computation that can be cancelled with an `AbortSignal`.
 pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
     return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
+}
+
+/// How many `spin` tasks are running on the pool right now.
+pub fn spinning() u32 {
+    return spinning_now.load(.monotonic);
 }
 
 // --- results of aborted tasks (1.13) -----------------------------------------------
@@ -341,6 +352,168 @@ pub fn echoLater(value: napi.Captured, echo: Echo) !void {
     errdefer echo.release();
     errdefer value.deinit();
     try napi.spawnDetached(echoThread, .{ value, echo });
+}
+
+// --- handles that outlive their env (#35) --------------------------------------
+
+/// What a worker hands over before it exits, for another thread to use
+/// and release afterwards (process-wide).
+var late_held: struct {
+    mutex: std.Io.Mutex = .init,
+    captured: ?napi.Captured = null,
+    callback: ?Progress = null,
+    reader: ?HeldReader = null,
+} = .{};
+
+const HeldReader = napi.ReadableStreamReader([]const u8);
+
+/// Keeps `value` - captured in the calling env - for `useHeldLate`.
+pub fn holdCaptured(value: napi.Captured) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.captured) |old| old.deinit();
+    late_held.captured = value;
+}
+
+/// Hands the held value back to JS - in the calling env.
+pub fn takeHeld() ?napi.Captured {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    defer late_held.captured = null;
+    return late_held.captured;
+}
+
+/// Keeps `callback` (a thread-safe function, which keeps the calling env's
+/// event loop alive) for `useHeldLate`.
+pub fn holdCallback(callback: Progress) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.callback) |old| old.release();
+    late_held.callback = callback;
+}
+
+/// Keeps a reader of `stream` for `useHeldLate`.
+pub fn holdStreamReader(stream: HeldReader) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.reader) |old| old.deinit();
+    late_held.reader = stream;
+}
+
+/// What `useHeldLate` found.
+pub const LateUse = struct {
+    /// Captured values released.
+    released: u32 = 0,
+    /// How a call of the held callback ended: "ok" or the error's name.
+    call: ?[]const u8 = null,
+    /// How a cancel of the held reader ended.
+    cancel: ?[]const u8 = null,
+};
+
+fn useHeldThread(result: *LateUse) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.captured) |value| {
+        value.deinit();
+        result.released += 1;
+    }
+    late_held.captured = null;
+    if (late_held.callback) |callback| {
+        result.call = if (callback.call(.{ 1, "late" })) "ok" else |err| @errorName(err);
+        callback.release();
+    }
+    late_held.callback = null;
+    if (late_held.reader) |reader| {
+        result.cancel = if (reader.cancel("late")) |pending| blk: {
+            pending.deinit();
+            break :blk "ok";
+        } else |err| @errorName(err);
+        reader.deinit();
+    }
+    late_held.reader = null;
+}
+
+/// Uses and releases what was held, on a thread of its own (joined): the
+/// env they belong to may be gone by now.
+pub fn useHeldLate() !LateUse {
+    var result: LateUse = .{};
+    const thread = try std.Thread.spawn(napi.thread_config, useHeldThread, .{&result});
+    thread.join();
+    return result;
+}
+
+// --- a value of the addon's own per env (napi.InstanceData) -------------------
+
+var per_env_deinits = std.atomic.Value(u32).init(0);
+var next_env_label = std.atomic.Value(u32).init(1);
+
+/// Made on first use in each env (its `init`), released with it.
+const EnvState = struct {
+    hits: u32 = 0,
+    /// Allocated, so that the leak check sees a missing `deinit`.
+    label: []u8,
+
+    pub fn init() !EnvState {
+        const n = next_env_label.fetchAdd(1, .monotonic);
+        return .{ .label = try std.fmt.allocPrint(napi.allocator, "env {d}", .{n}) };
+    }
+
+    pub fn deinit(self: *EnvState, env: napi.Env) void {
+        _ = env;
+        napi.allocator.free(self.label);
+        _ = per_env_deinits.fetchAdd(1, .monotonic);
+    }
+};
+
+/// A second per-env value, made from its defaults: each type has a slot.
+const EnvCounter = struct {
+    count: i32 = 0,
+};
+
+/// Counts a hit in the calling env; returns its label and hits so far.
+pub fn envHit(env: napi.Env) !struct { []const u8, u32 } {
+    const state = try napi.InstanceData(EnvState).getOrInit(env);
+    state.hits += 1;
+    return .{ state.label, state.hits };
+}
+
+/// Replaces the calling env's state (the old one's `deinit` runs).
+pub fn envReset(env: napi.Env, label: []const u8) !void {
+    _ = try napi.InstanceData(EnvState).set(env, .{ .label = try napi.allocator.dupe(u8, label) });
+}
+
+/// Takes the calling env's state away (null if it has none): its hits.
+pub fn envTake(env: napi.Env) ?u32 {
+    var state = napi.InstanceData(EnvState).take(env) orelse return null;
+    defer state.deinit(env);
+    return state.hits;
+}
+
+/// Adds `by` to the calling env's counter.
+pub fn envCount(env: napi.Env, by: i32) !i32 {
+    const counter = try napi.InstanceData(EnvCounter).getOrInit(env);
+    counter.count += by;
+    return counter.count;
+}
+
+/// How many `EnvState` values have been released (process-wide).
+pub fn envStateDeinits() u32 {
+    return per_env_deinits.load(.monotonic);
+}
+
+/// Whether this build checks for misuse (Debug, ReleaseSafe).
+pub fn runtimeSafety() bool {
+    return std.debug.runtime_safety;
+}
+
+var foreign_instance_data: u64 = 0;
+
+/// What napi-zig must not be done to: the env's instance data replaced by
+/// a raw `napi_set_instance_data`. Then uses the env's state.
+pub fn clobberInstanceData(env: napi.Env) !void {
+    _ = try napi.InstanceData(EnvCounter).getOrInit(env);
+    _ = napi.c.napi_set_instance_data(env.raw, &foreign_instance_data, null, null);
+    _ = try napi.InstanceData(EnvCounter).getOrInit(env);
 }
 
 // --- pool jobs that wait without a thread (1.8) --------------------------------
@@ -1699,6 +1872,8 @@ pub const Inbox = struct {
     _waker: ?napi.Waker = null,
     /// Steps that ran (atomic: read on the JS thread while one runs).
     _steps: std.atomic.Value(u32) = .init(0),
+    /// Whether the latest `next` step is parked, waiting for a message.
+    _parked: bool = false,
     /// `throw()` with an error is survived this many times.
     _tolerance: u32,
 
@@ -1721,9 +1896,11 @@ pub const Inbox = struct {
         _ = self._steps.fetchAdd(1, .monotonic);
         self._mutex.lockUncancelable(io);
         defer self._mutex.unlock(io);
+        self._parked = false;
         if (self._messages.items.len == 0) {
             if (self._ended) return .{ .ready = null };
             self._waker = waker;
+            self._parked = true;
             return .pending;
         }
         const message = self._messages.orderedRemove(0);
@@ -1776,6 +1953,14 @@ pub const Inbox = struct {
 
     pub fn steps(self: *const Inbox) u32 {
         return self._steps.load(.monotonic);
+    }
+
+    /// Whether a `next` step is parked, waiting for a message (tests wait
+    /// for this instead of sleeping).
+    pub fn parked(self: *Inbox) bool {
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        return self._parked;
     }
 };
 

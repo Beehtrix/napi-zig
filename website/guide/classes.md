@@ -60,7 +60,7 @@ pub const Counter = struct {
 ```ts
 /** A counter with a name. Structs with pub fns become JS classes. */
 export declare class Counter {
-  constructor(start: number, name?: string | null)
+  constructor(start: number | bigint, name?: string | null)
   /** Current value; readable and writable from JS. */
   value: number
   step: number
@@ -70,7 +70,7 @@ export declare class Counter {
   describe(): string
   isGreater(other: Counter): boolean
   /** Static factory: returns a new JS instance. */
-  static withStep(start: number, step: number): Counter
+  static withStep(start: number | bigint, step: number | bigint): Counter
 }
 ```
 

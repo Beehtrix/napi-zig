@@ -12,6 +12,16 @@ functions named below - is internal.
 
 ## Stable
 
+1.14: `napi.InstanceData(T)`, a per-env value of the addon's own, is
+[experimental](#experimental) for a release. Its fix (#35) changes
+behaviour that was already stable: a `napi.Captured`, a
+`ThreadsafeFunction` (and so a `ReadableStreamReader`) or a task's
+`napi.Waker` used after its env is gone - a worker that exited or was
+terminated - no longer reaches the host's freed memory (Node.js aborted in
+`napi_call_threadsafe_function`): `deinit` / `release` only free
+napi-zig's memory, a call fails with `error.Closing`, a wake does
+nothing; and a `Captured` handed back to JS in another env throws.
+
 1.13 promotes `throw()` on `napi.AsyncIterator` (1.12), which does not
 change in 1.13. Generator classes stay [experimental](#experimental) for
 another release: 1.13 changes the async flavour (its prototype now
@@ -130,8 +140,9 @@ WebAssembly targets (`wasm32-wasi` through emnapi, and
 
 The table in [ARCHITECTURE.md](../ARCHITECTURE.md#type-mapping) is the
 contract: the JS/TypeScript type each Zig type maps to, including the error
-behaviour (`TypeError` for wrong types, `RangeError` for out-of-range
-numbers, `err.code` = Zig error name for error unions). From 1.13 the
+behaviour (`TypeError` for wrong types and non-integers, `RangeError` for
+out-of-range numbers, integers beyond the safe range included (#19),
+`err.code` = Zig error name for error unions). From 1.13 the
 message of a `TypeError` or `RangeError` thrown while converting a value
 nested in an argument starts with the path to it - `lines[1].at.x:
 expected number, got string`: `[i]` for an element of an array, slice or
@@ -154,14 +165,14 @@ the failure path pays for it.
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | field `data`; zero-copy as input, copied as output |
 | `napi.OwnedBuffer` | fields `data`, `allocator`; zero-copy output |
 | `napi.BigInt(i64 \| u64)` | field `value` |
-| `napi.Date` | field `ms`; `seconds()`, `fromSeconds()` |
-| `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)` |
+| `napi.Date` | field `ms`; `seconds()`, `fromSeconds()`, `isValid()`, `max_ms`. An Invalid Date (`new Date(NaN)`) is refused as an argument with `RangeError: invalid date` - also for `?napi.Date`, where only `null` / `undefined` are null - so a `Date` from JS is always valid; `seconds()` needs a valid date (`isValid()`: not NaN, at most `max_ms` = 8.64e15 from the epoch), which one made in Zig need not be (#22) |
+| `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)`. A `Record` reads the object's own enumerable string keys - what `Object.keys` lists, not inherited ones (#16) |
 | `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()`. `call` is a compile error when converting `R` may allocate - strings, slices, `napi.Record`, `napi.Map`, `napi.Bytes`, and (from 1.12.1) any type with its own `fromNapi` that does not declare `napi_no_arena = true`; use `callAlloc` there |
 | `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters, and a `napi.Waker` with a `napi.Poll(T)` result (below). A result the signal kept from being converted (it aborted after the work function returned) is released (from 1.13; leaked before): `napiAbandon` of `napi.External`, `napi.OwnedBuffer`, `napi.ExternalString`, iterators and streams (their `deinit`), the `deinit` of a class instance returned by value, through optionals, arrays, slices, plain structs, tuples and unions; a hook type of your own may declare `pub fn napiAbandon(self, env: napi.Env) void` (an [experimental](#experimental) hook) |
 | `napi.Poll` for `napi.Async` | A work function may take a `napi.Waker` (injected, like the allocator and `napi.CancelToken`) and return `napi.Poll(T)` / `!napi.Poll(T)`: `.pending` gives its pool thread back and the work function runs again (same arguments, same arena) after `waker.wake()` - from any thread; a wake during the run is not lost, spurious wakes are harmless. A parked task keeps the process alive; aborting its `cancelOn` signal rejects it at once with `signal.reason`, without running it again. The waker may be called at any time while the process lives, even after the task settled (a late wake is ignored), so it can stay registered. Misuse (`Poll` without a `Waker`, the reverse, `napi.Async(napi.Poll(T))`) is a compile error. (1.7; stable from 1.8) |
 | `napi.AbortSignal`, `napi.CancelToken` | `isAborted()`; `isCancelled()` |
 | `napi.Promise(T)`, `napi.Deferred(T)` | `then(ctx, on_resolved, on_rejected)`; `init(env)`, `promise()`, `resolve`, `reject`, `rejectValue` |
-| `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` (results of calls: below) |
+| `napi.ThreadsafeFunction(fn (...) void)` | `call`, `callBlocking`, `acquire`, `release`, `abort`, `ref`, `unref` (results of calls: below). Once its env is gone (a worker that exited or was terminated) `call` / `callBlocking` / `start` / `acquire` fail with `error.Closing` and `release` / `abort` do nothing (1.14; before, they reached memory the host had freed) |
 | `napi.Reference(T)` | fields `ptr`, `ref`; `deinit(env)` |
 | `napi.Iterator(Iter)` | field `state`; `Iter.next(*Iter[, Allocator]) ?Item` or `!?Item`, optional `Iter.deinit` |
 | `napi.AsyncIterator(Iter)` | fields `state`, `read_ahead` (1.3, default 0); same `Iter` contract as `Iterator`, but `next` runs on the thread pool and JS receives an `AsyncIterableIterator<Item>` (`for await`, `Readable.from`, `ReadableStream.from`). Calls are serialized; `return()` ends the iteration (`throw()`: below, 1.12); `deinit` runs on the JS thread (from 1.3). With `read_ahead = n` the producer runs up to `n` items ahead of the consumer and pauses when the buffer is full. (1.2; `next` may also wait without a thread, see `napi.Poll` below) |
@@ -180,7 +191,7 @@ the failure path pays for it.
 | `napi.spawnDetached(f, args)`, `napi.thread_config` | Portable fire-and-forget threads; spawn options for threads you join yourself (1.1) |
 | `napi.spawnOnPool(env, func, args)` | A fire-and-forget job on the `Async` pool (libuv natively, napi-zig's pool on threaded wasm). (1.3) |
 | `napi.fromJs`, `napi.toJs`, `napi.jsName`, `napi.allocator` | Manual conversion, the name mapping, the internal allocator |
-| `napi.Outcome(T)`, `napi.Captured` | `Outcome(T)`: `union(enum) { returned: T, threw: Captured }`, `unwrap()` (`error.JsException`, releasing the value), `deinit()`; as a result (of a function or a `napi.Async` task) `.returned` converts as `T` and `.threw` is thrown again, so a promise rejects with the very value JS threw; `.d.ts`: `T`. `Captured`: any JS value held by a reference (primitives too, below Node-API 10), `capture(env, value)`, `takePending(env)`, `value(env)`, `rethrow(env)`, `deinit()` from any thread while the env lives (released on the JS thread later), `deinitOnJsThread(env)`; as a parameter it captures the argument (`unknown`); handed to JS (returned, passed to a JS function) it is released. (1.8; stable from 1.9) |
+| `napi.Outcome(T)`, `napi.Captured` | `Outcome(T)`: `union(enum) { returned: T, threw: Captured }`, `unwrap()` (`error.JsException`, releasing the value), `deinit()`; as a result (of a function or a `napi.Async` task) `.returned` converts as `T` and `.threw` is thrown again, so a promise rejects with the very value JS threw; `.d.ts`: `T`. `Captured`: any JS value held by a reference (primitives too, below Node-API 10), `capture(env, value)`, `takePending(env)`, `value(env)`, `rethrow(env)`, `deinit()` from any thread (released on the JS thread later; once the env is gone - a worker that exited - it only frees napi-zig's memory, from 1.14: before, it reached memory the host had freed), `deinitOnJsThread(env)`; `value` / handing it to JS in another env than its own throws an `Error` (1.14); as a parameter it captures the argument (`unknown`); handed to JS (returned, passed to a JS function) it is released. (1.8; stable from 1.9) |
 | `napi.External(T)` | Fields `ptr`, `raw`; `init(value)`, `create(value)`, `deinit(env)` (a value never handed to JS), `tag`; as a result a Node-API external owning the value, type-tagged with `T` and, from 1.13, the addon (a hash of `addAddon`'s `.name`, so another napi-zig addon's handles are refused even for a type of the same name) (finalizer: `T.deinit`, which may take an `Env`); as a parameter only an external with `T`'s tag (`TypeError` `expected an External(T)` otherwise). `.d.ts`: `ExternalObject<'T'>`, declared at the top of the file when used. (1.8; stable from 1.9) |
 | `napi.Waker` for `napi.spawnOnPool` | A job that takes a `napi.Waker` and returns `napi.Poll(void)` / `!napi.Poll(void)` parks instead of holding a pool thread, like an `Async` work function; a parked job keeps the process alive. (1.8; stable from 1.9) |
 | `napi.createFunction(env, name, func)` | A JS function made at run time from a Zig function, converted like an export (1.8) |
@@ -201,11 +212,11 @@ the failure path pays for it.
 | API | Notes |
 | --- | --- |
 | `napi.addAddon(b, options)` | Options: `name`, `root_source_file`, `target`, `optimize`, `napi`, `imports`, `dts`, `napi_version`, `host_binding`, `link_libc`, `strip` |
-| `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`; `install(b)`, `installTo(b, step, dir)` |
+| `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`, `dts_step` (the run step that writes the declarations; it also stops the build, with the fix, when the root file does not call `napi.module(@This())`, #24); `install(b)`, `installTo(b, step, dir)` |
 | `HostBinding` | `.import` (default): the functions are imported by name and bound by the loader. On Windows they are delay-loaded (1.4; stable from 1.5): the addon imports nothing from its host, and each function is resolved on first use from the executable (`node.exe`, `bun.exe`, `deno.exe`, `electron.exe`, ...) or `node.dll` / `libnode.dll`, so import-bound addons load in Bun, Deno, Electron and renamed hosts; a function the host lacks fails when called, naming it. `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in both modes on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. From 1.2 CI also loads the dynamically bound addon inside a real Electron (main, renderer and utility process) on all three systems, and from 1.5 the import-bound one too (delay-loaded from `electron.exe` on Windows). |
 | Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix. The declarations describe the addon **as built for `target`** (from 1.2 the type model is computed for the target, not the build machine), so target-specific root files and target-dependent signatures are supported. |
-| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
+| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; experimental: `riscv64-linux-gnu`, `x86_64-freebsd`, `aarch64-linux-android` (with the NDK's libc through `zig build --libc`); `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
 
 ### CLI (`@hunghg255/napi-zig-cli`)
 
@@ -233,7 +244,7 @@ import (`export default`, top-level await) and exports `load(options)`
 (1.8); `napi.wasm` (`initialMemory`, `maxMemory`) in
 `package.json` - from 1.7 an override that is no longer needed: the
 loaders read the bounds from the module; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
-environment variables.
+environment variables (and, for `android-arm64`, `ANDROID_NDK_HOME`).
 
 ### WebAssembly
 
@@ -273,15 +284,17 @@ browser entries the CLI generates for them.
 | API | Why |
 | --- | --- |
 | Generator classes: `pub const napi_iterator = .sync` / `.async` (1.12) | In a class struct. Its `next`, `ret` and `throw` are hooks, not methods; the class gets `next(value?)`, `return(value?)`, `throw(e?)` and `[Symbol.iterator]()` (`.async`: `[Symbol.asyncIterator]()`) returning `this`; a sync class's prototype inherits `%IteratorPrototype%` (`Iterator.prototype`, so the iterator helpers work where the runtime has them); an async class's inherits `%AsyncIteratorPrototype%` (1.13), found without running a script as the prototype of the prototype of a `ReadableStream`'s async iterator, where the host has one (Node.js, Bun, Deno, Chromium, Firefox; otherwise it inherits nothing, as in 1.12). `.sync`: each hook is called like a method (`self: *T` first; `napi.Env`, `Allocator`, `napi.This` injected) with at most one JS argument, converted before the hook runs (a value that does not convert throws and changes nothing); `next` returns `?Item` / `!?Item` (null: done), `throw` `?Item` or `napi.Outcome(?Item)` (`.threw` rethrows), `ret` `void` or an optional final value. Results: `{ value, done: false }`, `{ value, done: true }` when `ret` gives a value, else `{ done: true }` (no `value` key, as napi-rs). Once done (null, `return()`, a failing hook, a `throw` that ends it) `next()` answers `{ done: true }` without calling the hook, `return(v)` `{ value: v, done: true }`, `throw(e)` throws `e`; without a `ret` / `throw` hook those calls just close the generator. A yielded value that does not convert throws and leaves it open. `.async`: the same calls return promises; the hooks run on the thread pool one step at a time, in request order, like `napi.AsyncIterator`'s `next` (`self: *T`, then optional `Allocator`, `napi.Waker` for `next` with a `napi.Poll(?Item)` result, and one value converted on the JS thread - not `napi.Value`; `napi.Captured` holds any JS value); results always have `value` (`undefined` when there is none). The instance is held while a step runs; its other methods may run on the JS thread meanwhile (share state through atomics or a lock). `napi_extends` with a generator class (either side) is a compile error (a derived class's instance box has another layout, which the generator's state - a done flag, or an async step's engine - would have to be found through, and a class that extends another cannot also inherit `%IteratorPrototype%`); JS subclasses work. `.d.ts`: the protocol members, and `implements Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>` unless `ret` takes something other than its final value. |
+| `napi.InstanceData(T)` (1.14) | A value of the addon's own per env (the main thread, each worker; on WebAssembly each instance), so that an addon never calls `napi_set_instance_data`, where napi-zig keeps its own per-env state (a call would replace it: classes, `Captured`, wakers and more break; a safe build panics with an explanation when the env's instance data is not napi-zig's). `get(env) ?*T`, `set(env, value) !*T` (replaces and `deinit`s the old value; the pointer stays the same), `getOrInit(env) !*T` (`T.init(env)` or `T.init()` if `T` has an `init`, which may fail, else `T{}`), `take(env) ?T` (removed, not `deinit`ed); JS thread. Each `T` has a slot of its own. At env teardown `T.deinit(self: *T)` or `deinit(self: *T, env)`, if declared, runs once, newest value first, after late calls from other threads have been stopped and before napi-zig frees its own state (so it may still delete references or release handles; JS cannot run). New API: its shape may still change. |
 | `AddonOptions.delay_load` | A testing aid: the Windows delay-load path on other platforms. |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
-| `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). |
+| `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). An addon built with napi-zig must not call `napi_set_instance_data` (napi-zig's per-env state lives there; use `napi.InstanceData(T)`). |
 | `napi.Class(T)` (`define`, `defineIn`, `unwrap`, `wrapNew`, `existing`) | Escape hatch for manual class handling (`defineIn(env, Root)` is the naming-aware `define`, 1.3); the automatic path is the stable one. |
 | `napi.typegen` (`describe`, `render`, `declarations`, `SourceInfo`) | The generated `.d.ts` *content* for stable features is stable; this Zig API for producing it is not. |
 | `napi.convert` (`canConvert`, `problem`, `isSupported`, ...) | Introspection helpers used by the framework itself. |
 | `napiAbandon(self, env)` hook | Resource release for arguments of aborted calls and (1.13) for results of `napi.Async` tasks that a signal aborted before they were converted. |
 | Programmatic CLI API (`import { build } from '@hunghg255/napi-zig-cli'`) | Provided for build scripts; option names may be refined. |
 | `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
+| Target ids `linux-arm-gnueabihf`, `linux-riscv64-gnu`, `win32-ia32`, `freebsd-x64`, `android-arm64` (1.14) | New. `android-arm64` needs the Android NDK (`ANDROID_NDK_HOME`). CI runs the example suites as `arm-linux-gnueabihf` (under QEMU) and `x86-windows-gnu` binaries; the riscv64, FreeBSD and Android builds are only cross-compiled, not run. |
 
 ## Runtimes
 
@@ -289,7 +302,7 @@ napi-zig addons are Node-API addons; where Node-API is, they load.
 
 | Runtime | Status | What is tested | Known gaps |
 | --- | --- | --- | --- |
-| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22, and 20 on Linux | 18 is supported (Node-API 8) but not run in CI |
+| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22 and 24, and 20 on Linux; also on arm64 Linux and Windows, as 32-bit Windows binaries (32-bit Node.js 22) and as `arm-linux-gnueabihf` binaries (Node.js `linux-armv7l` under QEMU) | 18 is supported (Node-API 8) but not run in CI |
 | Electron | stable | the Electron example in the main process, a renderer and a utility process, with dynamic and (from 1.5) import host binding - delay-loaded from `electron.exe` on Windows; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
 | Bun | stable (from 1.4; experimental in 1.3) | `zig build test-bun`: every native example with both host bindings (plus the delay-loaded variant off Windows), both wasm examples and the native examples' suites built for wasm, through `bun test` (the same `node:test` suites); Linux, macOS, Windows | Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). Windows import binding works from 1.4 (delay-loaded); 1.3 needed dynamic host binding there. |
 | Deno 2 | stable (from 1.4; experimental in 1.3) | `zig build test-deno`, as for Bun, through `deno test`; Linux, macOS, Windows | Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). Windows import binding as for Bun. |
@@ -310,6 +323,6 @@ only for methods.
   targets.
 - Node.js 18.17 and later (Node-API version 8), for addons and the CLI
   (whose `engines` says the same; before 1.12.1 the CLI needed 20.15).
-  CI tests Node.js 22 on Linux, macOS and Windows and 20 on Linux; 18 is
-  not run in CI. Bun 1.4 and Deno 2 (stable
+  CI tests Node.js 22 and 24 on Linux, macOS and Windows and 20 on Linux;
+  18 is not run in CI. Bun 1.4 and Deno 2 (stable
   from napi-zig 1.4). emnapi 1.x for WebAssembly (stable from napi-zig 1.5).

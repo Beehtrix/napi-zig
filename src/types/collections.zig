@@ -20,15 +20,25 @@ pub fn Record(comptime T: type) type {
 
         pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Self {
             if (try env.typeOf(raw) != .object) return env.throw(.type_error, "expected an object", .{});
+            // Own enumerable string keys, as `Object.keys` lists them
+            // (napi_get_property_names would add inherited ones).
             var keys: c.napi_value = null;
-            try env.check(c.napi_get_property_names(env.raw, raw, &keys));
+            try env.check(c.napi_get_all_property_names(
+                env.raw,
+                raw,
+                .own_only,
+                c.napi_key_enumerable | c.napi_key_skip_symbols,
+                .numbers_to_strings,
+                &keys,
+            ));
             var len: u32 = 0;
             try env.check(c.napi_get_array_length(env.raw, keys, &len));
             const entries = try arena.alloc(Entry, len);
             for (entries, 0..) |*entry, i| {
                 var key: c.napi_value = null;
                 try env.check(c.napi_get_element(env.raw, keys, @intCast(i), &key));
-                // Index-like keys come back as numbers.
+                // (Index-like keys should already be strings; not every
+                // runtime converts them.)
                 try env.check(c.napi_coerce_to_string(env.raw, key, &key));
                 var value: c.napi_value = null;
                 try env.check(c.napi_get_property(env.raw, raw, key, &value));

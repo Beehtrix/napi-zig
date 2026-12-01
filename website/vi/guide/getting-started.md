@@ -30,7 +30,7 @@ target.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 npm install
 ```
 
@@ -122,7 +122,7 @@ export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 /** Structs with pub fns become JS classes. */
 export declare class Counter {
-  constructor(start?: number | null)
+  constructor(start?: number | bigint | null)
   value: number
   inc(): number
 }
@@ -180,12 +180,12 @@ khớp với máy người dùng.
 ```sh
 npx napi-zig artifacts          # npm/<target>/package.json (os, cpu, libc) + optionalDependencies
 npx napi-zig publish --dry-run  # kiểm tra; không upload gì
-npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng
+npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng; chạy lại để làm tiếp
 ```
 
 `npm run release` làm cả ba bước. Thực tế bạn để CI làm: workflow
 `.github/workflows/ci.yml` được sinh sẵn build mọi target trên một runner
-Linux, test binary trên Linux, macOS, Windows với Node.js 20 và 22, và
+Linux, test binary trên Linux, macOS, Windows với Node.js 20, 22 và 24, và
 publish khi bạn push tag `v*` (cần npm automation token trong secret
 `NPM_TOKEN` của repo; publish kèm `--provenance`).
 
@@ -200,7 +200,7 @@ CLI chỉ điều khiển `zig build`. Để thêm addon vào một project Zig 
 fetch package rồi gọi `addAddon` trong `build.zig`:
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 ```
 
 ```zig

@@ -44,13 +44,14 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `sys/sys.zig` | The Node-API C ABI, declared by hand: types, a table of function types (`sig`), and generated call wrappers (`tools/gen_c_wrappers.py`). No `@cImport`, so no C toolchain or header is needed. How a call reaches the host (`binding`: load-time import, delay loading on Windows, dynamic), `bindHost()`, the missing-function stubs. |
 | `sys/host.zig` | Finds the module of the running process that provides Node-API (executable, `node.dll`/`libnode.dll`, module scan; `dlsym` on POSIX), for dynamic binding and delay loading. |
 | **`src/core/`** | |
-| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data (class constructors, instance identity, the wake function of parked stream steps). |
+| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data (class constructors, instance identity, the wake function of parked stream steps, the addon's own values), checked to be napi-zig's in safe builds; `live`, which envs are alive by serial, so that other threads' late calls into a dead env become no-ops (1.14, #35). |
+| `core/instance_data.zig` | `InstanceData(T)` (1.14): a value of the addon's own per env, kept in a slot of napi-zig's instance data and released at teardown. |
 | `core/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref`, `This`. |
 | `core/config.zig` | Build options (`typegen`, `napi_version`, `dynamic_host`) and the root-overridable `allocator`. |
 | `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
 | `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
 | **`src/convert/`** | |
-| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. `atPath` (1.13): a nested conversion that failed prefixes the path to the value to its error. `discard` (1.13): releases what a value that will never reach JS owns. |
+| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. `atPath` (1.13): a nested conversion that failed prefixes the path to the value to its error. `discard` (1.13): releases what a value that will never reach JS owns. Arrays and slices longer than `handle_scope_chunk` (1024) elements are converted a chunk at a time, each chunk in a handle scope of its own (#36): into JS always, from JS when the element type holds no handles (`napi.Value`, `napi.Function` and other types with their own conversion keep theirs until the call returns). |
 | `convert/utf8.zig` | UTF-8 -> Latin-1 / UTF-16 transcoding (with validation) for `Env.createString`, which picks the form the engine copies fastest. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
 | `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
@@ -60,7 +61,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/iterator.zig` | `Iterator(Iter)`: a Zig iterator as a JS iterable. |
 | `types/symbol.zig`, `types/weak_ref.zig`, `types/external_string.zig` | `Symbol`; `WeakRef`; `ExternalString(u8 \| u16)` (Node-API 10, with a copying fallback). |
 | `types/external.zig` | `External(T)`: a heap value behind a Node-API external, type-tagged with `T` (1.8). |
-| `types/captured.zig` | `Captured` (any JS value held by a reference, sendable to other threads, released from any thread through a per-env queue) and `Outcome(T)` (returned or threw; rethrows as a result) (1.8). |
+| `types/captured.zig` | `Captured` (any JS value held by a reference, sendable to other threads, released from any thread through a per-env queue - a no-op but for napi-zig's memory once the env is gone) and `Outcome(T)` (returned or threw; rethrows as a result) (1.8). |
 | **`src/async/`** | |
 | `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. A task records the caller's stack as it starts and gives it to a frameless rejection (1.10). A result the signal kept from being converted is `discard`ed (1.13). |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
@@ -83,7 +84,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
 | `typegen/embed.zig` | Root of an object file compiled **for the target** that contains nothing but the model, as JSON between two markers. |
-| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations. |
+| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations; it fails the build when the root does not call `napi.module` (#24). |
 | **Roots** | |
 | `src/napi.zig` | The public API: re-exports of everything above. |
 | `src/wasm_threads_root.zig` | Root file placed in front of an addon in threaded wasm builds (installs the page allocator). |
@@ -168,7 +169,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
    (`typegen/embed.zig`: `napi` in typegen mode, nothing exported but one
    constant), and a host tool reads it straight out of the object's bytes.
    Nothing is linked or executed, and since only signatures are inspected,
-   no function body of the addon is analyzed.
+   no function body of the addon is analyzed. The same object tells
+   whether the root calls `napi.module(@This())`, which reflection cannot
+   see: in typegen mode `module` exports a second constant, a marker, and
+   the host tool stops the build with the fix when it is missing (#24) -
+   such an addon would export no entry point, and Node.js would say only
+   "Module did not self-register".
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads,
    and an image loaded twice in one thread has two sets of classes. Type
@@ -471,6 +477,35 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     `deinit`, and a walk through the containers that can hold those. The
     task knows a result exists (`produced`) because a polling work
     function may have only returned `.pending`.
+33. **Late calls into a gone env are no-ops (1.14, #35).** A
+    `Captured`, a `ThreadsafeFunction` or a task's `Waker` can sit on a
+    native thread when its worker exits, and the host frees the env's
+    thread-safe functions at teardown: `napi_call_threadsafe_function`
+    on one then reads freed memory (Node.js aborted in `uv_mutex_lock`).
+    Every such call now runs between `live.enter(serial)` and
+    `live.leave(serial)` (`core/env.zig`), and the env's teardown
+    `retire`s its serial first - in a cleanup hook (Node.js runs every
+    cleanup hook before it closes the handles that free thread-safe
+    functions) and in the instance data finalizer (for a host that does
+    not) - waiting for that env's calls in flight. The serial, unique for
+    the process (item 24), is the identity, not the `napi_env` address,
+    which a new worker may reuse. A spin lock guards only the list, never
+    a Node-API call: a call holds a count on its env's entry, a teardown
+    marks the entry and waits for the count, and an `enter` during a
+    teardown fails at once, so nothing can wait in a cycle (a rwlock that
+    blocked new readers behind a waiting teardown could, for a call made
+    inside another). What the calls did becomes `error.Closing`, a
+    `release` that does nothing, a `Captured` whose box is freed (its
+    reference went with the env), a wake that does not post. A host that
+    does not finalize a thread-safe function at teardown (Deno 2.9) keeps a
+    `ReadableStreamReader`'s state, which its finalizers free: leaked
+    rather than freed while a finalizer could still run. Using the
+    instance data slot for this needs it to be napi-zig's: an addon that
+    calls `napi_set_instance_data` replaces it, so the state carries a
+    magic number that safe builds check on every lookup, panicking with
+    the remedy (`napi.InstanceData(T)`, a list of typed slots in the same
+    state, released at teardown after the serial is retired and before
+    napi-zig's own state goes).
 
 ## Lifetimes
 
@@ -479,12 +514,13 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | Per-call arena (`Allocator` parameter, decoded strings/slices) | the return value has been converted; for `Async(T)`, until the promise settles (across every run of a work function that polls) |
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
-| `ThreadsafeFunction` | every holder has called `release()` |
+| `ThreadsafeFunction` | every holder has called `release()`, or its env is torn down (then a call fails with `Closing` and `release()` does nothing; 1.14, #35) |
 | `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle (an async iterator's parked step only while a `next()` waits for it) |
-| `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored) |
+| `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored - from the next release also one racing with the teardown) |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
-| `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread, while the env lives) |
+| `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread; once the env is gone its value went with it, and `deinit()` frees the rest - before #35 it had to be while the env lived). In another env it is not handed back: `value` throws |
+| `napi.InstanceData(T)` value (1.14) | its env is torn down (`T.deinit` then runs, newest value first), replaced with `set`, or `take`n |
 | `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
 | Generator class instance (1.12) | as any class instance; an async one's value is released when the instance is collected and no step is in flight (a step holds the instance) |
 | `napi.ReadableStream(Iter)` state (1.11) | as an `AsyncIterator`'s; the stream holds the iterator until it closes, errors or is cancelled, and a pull waiting for a step holds the stream |
@@ -496,23 +532,23 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 
 | Zig | JS / TypeScript |
 | --- | --- |
-| `i8..i32`, `u8..u32`, `f32`, `f64` | `number` |
-| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer; BigInt accepted as input) |
+| `i8..i32`, `u8..u32`, `f32`, `f64` | `number` (integers: checked, `TypeError` for a fraction, `RangeError` out of range; `f32`: a finite number beyond its range is a `RangeError`, NaN and the infinities pass) |
+| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer, else `RangeError`; BigInt accepted as input, so a parameter is `number \| bigint`) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool` / `void` | `boolean` / `undefined` (`void`) |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; as input, `[:0]const u8` refuses a string with a NUL inside: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (length checked) |
-| tuple `struct { A, B }` | `[A, B]` |
-| `?T` | `T \| null` (also accepts `undefined`) |
+| tuple `struct { A, B }` | `[A, B]` (length checked) |
+| `?T` | `T \| null` (also accepts `undefined`; a function type is parenthesized: `((arg0: A) => R) \| null`) |
 | plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |
 | `enum` | string union `'a' \| 'b'`; a non-exhaustive enum (`_`) adds `\| number`: its unnamed values cross as their integer, both ways (1.12.1) |
 | `union(enum)` | `{ type: 'a', value: A } \| ...`; with `napi_union = .{ .tag = "kind", .flatten = true }` (1.10) `{ kind: 'a', ...fields of A } \| ...` (payloads: plain structs or `void`) |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |
-| `napi.Date` | `Date` |
-| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` / `Map<K, V>` |
+| `napi.Date` | `Date` (an Invalid Date as input: `RangeError: invalid date`) |
+| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` (as input: the object's own enumerable string keys, as `Object.keys` lists them) / `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (as input: any thenable or value) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |

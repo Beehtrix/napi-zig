@@ -54,6 +54,11 @@ comptime {
 }
 ```
 
+Khối `comptime` cuối file là thứ đăng ký các export; thiếu nó, build dừng
+với lỗi chỉ rõ cách sửa (`... does not register the addon: add comptime {
+napi.module(@This()); }`) thay vì để Node.js chỉ báo "Module did not
+self-register".
+
 ```js
 const addon = require('./zig-out/my-addon.node')
 
@@ -71,7 +76,7 @@ await addon.fib(40)             // 102334155, không chặn event loop
 export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 export declare class Counter {
-  constructor(start: number)
+  constructor(start: number | bigint)
   value: number
   inc(): number
 }
@@ -93,7 +98,7 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 
 ## Bắt đầu
 
-Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20 và 22,
+Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20, 22 và 24,
 xem [docs/API.md](docs/API.md#supported-versions)).
 
 ### Dùng CLI (khuyến nghị)
@@ -101,7 +106,7 @@ xem [docs/API.md](docs/API.md#supported-versions)).
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -113,7 +118,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 ```
 
 `build.zig`:
@@ -147,15 +152,15 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 
 | Zig | JavaScript / TypeScript |
 | --- | --- |
-| `i8`..`i32`, `u8`..`u32`, `f32`, `f64` | `number` (kiểm tra số nguyên và khoảng giá trị) |
-| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer; nhận cả `bigint` đầu vào) |
+| `i8`..`i32`, `u8`..`u32`, `f32`, `f64` | `number` (kiểm tra số nguyên và khoảng giá trị; `f32`: số hữu hạn vượt khoảng của nó là `RangeError`, NaN và vô cực giữ nguyên) |
+| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer, nếu không: `RangeError`; nhận cả `bigint` đầu vào, nên tham số là `number \| bigint`) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool`, `void` | `boolean`, `undefined` |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; đầu vào `[:0]const u8` từ chối chuỗi chứa ký tự NUL: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (kiểm tra độ dài) |
-| tuple `struct { A, B }` | `[A, B]` |
-| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua) |
+| tuple `struct { A, B }` | `[A, B]` (kiểm tra độ dài) |
+| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua; kiểu hàm được đặt trong ngoặc: `((arg0: A) => R) \| null`) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
 | `enum` | union chuỗi: `'red' \| 'green'`; enum non-exhaustive (`_`) thêm `\| number`: giá trị không có tên là số (1.12.1) |
@@ -163,8 +168,8 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
 | `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
-| `napi.Date` | `Date` |
-| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>`, `Map<K, V>` |
+| `napi.Date` | `Date` (đầu vào là Invalid Date: `RangeError: invalid date`) |
+| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>` (chỉ đọc key chuỗi enumerable của chính object, như `Object.keys`; bỏ qua key kế thừa), `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool; `read_ahead` để đọc trước có giới hạn) |
@@ -815,6 +820,27 @@ tham số được báo kèm đường dẫn tới nó: `lines[1].at.x: expected
 string` (phần tử mảng/tuple `[i]`, field, `napi.Record` `.key`, `napi.Map`
 `["key"]`, tag và `value` của union). Không tốn gì khi chuyển đổi thành công.
 
+**Dữ liệu riêng theo từng env (1.14, thử nghiệm):**
+`napi.InstanceData(T)` giữ một giá trị `T` của addon cho mỗi env (thread
+chính, mỗi worker) - tạo khi dùng lần đầu, `T.deinit` chạy khi env tắt.
+napi-zig giữ trạng thái của chính nó bằng `napi_set_instance_data`, nên addon
+**không được** gọi hàm đó (kể cả `napi.c.napi_set_instance_data`): nó sẽ ghi
+đè trạng thái của napi-zig (class, `Captured`, waker... hỏng); bản build an
+toàn (Debug, ReleaseSafe) panic kèm giải thích khi phát hiện.
+
+```zig
+const Stats = struct {
+    calls: u32 = 0,
+    pub fn deinit(self: *Stats) void { ... }   // khi env (worker) tắt
+};
+
+pub fn hit(env: napi.Env) !u32 {
+    const stats = try napi.InstanceData(Stats).getOrInit(env);   // get, set, take
+    stats.calls += 1;
+    return stats.calls;
+}
+```
+
 Kiểu riêng có thể tự định nghĩa cách chuyển đổi bằng `fromNapi` / `toNapi` /
 `napi_ts` (xem [ARCHITECTURE.md](ARCHITECTURE.md)). Toàn bộ C ABI có ở `napi.c`.
 
@@ -825,7 +851,7 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
-| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 (và 20 trên Linux) |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 và 24 (và 20 trên Linux); cả trên arm64 (Linux, Windows), Windows 32-bit (Node.js 32-bit) và ARM 32-bit (`arm-linux-gnueabihf`, qua QEMU) |
 | Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
@@ -849,13 +875,15 @@ hoặc `node.dll`/`libnode.dll` - như delay-load hook của node-gyp - nên ch�
 ```sh
 napi-zig build --all        # build mọi target trong package.json "napi.targets"
 napi-zig artifacts          # tạo npm/<target>/package.json (os/cpu/libc) + optionalDependencies
+                            # (--out-dir: nơi build --out-dir ghi binary; --clean: xoá gói của target đã bỏ)
 napi-zig publish --dry-run  # kiểm tra; bỏ --dry-run để publish thật
 ```
 
 Bố cục giống các addon prebuilt phổ biến: gói chính chứa `index.js` (loader
 chọn binary theo nền tảng) và `index.d.ts`; mỗi nền tảng là một gói
 `<name>-<target>` trong `optionalDependencies`. `publish` đẩy các gói nền tảng
-trước, gói chính sau cùng.
+trước, gói chính sau cùng; gói nào đã có trên registry (`npm view`) thì bỏ
+qua, nên nếu publish dừng giữa chừng (lỗi mạng, rate limit) chỉ cần chạy lại.
 
 | Target | Ghi chú |
 | --- | --- |
@@ -864,6 +892,11 @@ trước, gói chính sau cùng.
 | `darwin-x64`, `darwin-arm64` | |
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
+| `linux-arm-gnueabihf` | ARM 32-bit (Raspberry Pi OS 32-bit, Node.js `linux-armv7l`) |
+| `linux-riscv64-gnu` | RISC-V 64-bit (Node.js từ bản phân phối hoặc bản build không chính thức) |
+| `win32-ia32` | Windows 32-bit: Node.js 22 trở xuống |
+| `freebsd-x64` | FreeBSD |
+| `android-arm64` | Node.js trên Termux; cần Android NDK (`ANDROID_NDK_HOME`) vì Zig không kèm libc của Android |
 | `wasm32-wasi` | chạy qua emnapi trên mọi nền tảng — xem [examples/wasm](examples/wasm/README.md). Ổn định (trong CLI từ 1.6) |
 | `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
@@ -891,7 +924,7 @@ gói `<name>-wasm32-wasi` (file `.wasm`, loader là `main`, phụ thuộc
 `@emnapi/core` và `@emnapi/runtime`; bản threads thêm worker và
 `@emnapi/wasi-threads`). Gói wasm không giới hạn `os`/`cpu` nên cài được ở
 mọi nơi, và `index.js` thử binary native của nền tảng trước, rồi
-`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên FreeBSD hay một CPU
+`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên một nền tảng hay CPU
 không có bản build. Từ 1.7 loader đọc giới hạn bộ nhớ của bản threads
 (`wasm_initial_memory` / `wasm_max_memory` trong `build.zig`) từ chính file
 `.wasm`, nên không cần khai báo lại; `"napi": { "wasm": { "initialMemory",
@@ -929,6 +962,10 @@ thao tác mỗi giây (trung vị):
 Chi phí gọi hàm cách C viết tay khoảng 25% (napi-zig kiểm tra kiểu/khoảng
 giá trị của mọi đối số) và nhanh hơn hoặc ngang napi-rs 3 ở hầu hết các
 workload (ngoại lệ: xem bench/README.md).
+
+Mảng lớn được chuyển đổi theo từng khối 1024 phần tử, mỗi khối trong một
+handle scope riêng, nên bộ nhớ handle không tăng theo độ dài mảng (#36;
+`zig build bench-handles` đo điều này).
 
 ## Kiến trúc và bố cục repo
 
@@ -1043,6 +1080,9 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 - `ThreadsafeFunction.callWait`/`Pending.wait` chặn thread gọi: đừng gọi trên thread JS, và
   một Promise không bao giờ settle sẽ giữ thread đó mãi (dùng `timedWait` hoặc `poll`).
   `napi.Captured` phải được trả về JS hoặc `deinit` (nếu không, giá trị bị giữ tới khi env tắt).
+  Dùng `napi.Captured`, `ThreadsafeFunction` hay waker của task sau khi env của nó đã tắt
+  (worker đã thoát) là an toàn (1.14, #35): `deinit`/`release` chỉ giải phóng bộ
+  nhớ của napi-zig, lời gọi trả `error.Closing`.
 - Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
   thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
   `new Worker(new URL(...))`, nên bản threads cần bundler có hỗ trợ). WASI trên trình duyệt chỉ
@@ -1057,6 +1097,11 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+1.14: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
+thay cho `napi_set_instance_data` (thử nghiệm); `napi.Captured`,
+`ThreadsafeFunction`, `ReadableStreamReader` và waker dùng sau khi worker đã
+thoát không còn chạm vào bộ nhớ đã giải phóng (#35).
 
 Đã xong trong 1.13: kết quả của task `napi.Async` bị abort sau khi hàm work
 chạy xong được giải phóng thay vì rò rỉ (#29); type tag của `napi.External`,
@@ -1264,15 +1309,20 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 npm install && npm run build && npm test
 ```
+
+The root file registers its exports with `comptime { napi.module(@This()); }`;
+without it the build stops with that fix (an addon that would only load as
+"Module did not self-register").
 
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
 platform-specific addons get correct types from any host - and cross-compiles
-to Linux (glibc/musl),
-macOS (including universal binaries) and Windows from any host, and to
+to Linux (glibc/musl; x64, arm64, 32-bit ARM, riscv64),
+macOS (including universal binaries), Windows (x64, arm64, 32-bit x86),
+FreeBSD and Android (with the NDK's libc) from any host, and to
 WebAssembly through emnapi (stable from 1.5; single-threaded, or threaded
 with a pool for `Async` and streams; the native examples' suites run on it
 under Node.js, Bun and Deno, and the wasm examples in Chromium, Firefox and
@@ -1285,15 +1335,21 @@ fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
 a minimal browser WASI; stable from 1.8, and `napi-zig artifacts` points
 `browser.mjs` at the flavour in `napi.targets`) selected by the package's `exports`
 for browsers while Node.js keeps the native-then-wasm loader - and
-publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
+publishes them (`napi-zig publish --dry-run` to rehearse; a publish that
+stopped halfway resumes when run again, skipping what is on the registry). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on
-almost every workload measured ([benchmarks](bench/README.md)).
+almost every workload measured ([benchmarks](bench/README.md)). Large
+arrays are converted 1024 elements at a time, each chunk in a handle scope
+of its own, so their handle memory stays flat (#36; `zig build
+bench-handles`).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build
-test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows. On
+test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows; the
+Node.js suites also run on arm64 Linux and Windows, as 32-bit Windows
+binaries and as 32-bit ARM binaries (under QEMU). On
 Windows, import binding is delay-loaded from 1.4: the addon imports nothing
 from `node.exe`, and each Node-API function is resolved on first use from
 the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
@@ -1332,13 +1388,23 @@ Deno defines every class method as writable whatever `napi_members` says,
 and `Symbol.for` keys cannot be named in the `.d.ts`; waiting for a
 thread-safe function's result blocks the calling thread (never wait on the
 JS thread; use `timedWait` or `poll` when the promise may never settle),
-and a `napi.Captured` must be handed back to JS or released;
+and a `napi.Captured` must be handed back to JS or released (from the
+next release it, a thread-safe function or a task's waker may also be used
+after its worker has exited: `deinit` / `release` then only free
+napi-zig's memory and calls fail with `error.Closing`, #35); an addon
+must not call `napi_set_instance_data`, where napi-zig keeps its per-env
+state - `napi.InstanceData(T)` (1.14, experimental) is a typed
+per-env slot of its own, released with the env;
 on WebAssembly single-threaded builds have no threads, buffer arguments
 are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.13: the result of a `napi.Async` task whose signal
+**Roadmap.** Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
+addon's own instead of `napi_set_instance_data` (experimental); a
+`napi.Captured`, thread-safe function, `ReadableStreamReader` or waker
+used after its worker has exited no longer touches freed memory (#35).
+Done in 1.13: the result of a `napi.Async` task whose signal
 aborts after the work ran is released instead of leaked (#29); the type
 tags of `napi.External`, iterators, streams and classes include the
 addon's name, so two napi-zig addons refuse each other's handles even for

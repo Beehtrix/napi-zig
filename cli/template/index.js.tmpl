@@ -19,6 +19,8 @@ function targetIds() {
   if (platform !== 'linux') return [`${platform}-${arch}`]
   const report = process.report && process.report.getReport()
   const glibc = report && report.header && report.header.glibcVersionRuntime
+  // (32-bit ARM names its float ABI: linux-arm-gnueabihf.)
+  if (arch === 'arm') return [`linux-arm-${glibc ? 'gnueabihf' : 'musleabihf'}`]
   return [`linux-${arch}-${glibc ? 'gnu' : 'musl'}`]
 }
 

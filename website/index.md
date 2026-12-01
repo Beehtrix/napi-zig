@@ -135,7 +135,7 @@ export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 /** Structs with pub fns become JS classes. */
 export declare class Counter {
-  constructor(start: number)
+  constructor(start: number | bigint)
   value: number
   inc(): number
 }

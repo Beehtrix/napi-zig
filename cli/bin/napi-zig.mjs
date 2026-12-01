@@ -31,15 +31,20 @@ Usage:
       file. wasm32-wasi and wasm32-wasi-threads write <name>.<target>.wasm
       plus the <name>.<target>.cjs that loads it through emnapi.
 
-  napi-zig artifacts [--target <id>]...
+  napi-zig artifacts [--target <id>]... [--out-dir <dir>] [--clean]
       Create npm/<target>/ packages for the built binaries and list them as
       optionalDependencies in package.json. A wasm target's package carries
       the .wasm and its loader and depends on emnapi; the generated index.js
       falls back to it where no native binary fits.
+        --out-dir <dir> where the binaries are (as given to build --out-dir)
+        --clean         remove npm/<target>/ packages of targets no longer in
+                        "napi.targets" (without it they are only reported)
 
   napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
       Verify the npm/<target>/ packages, then "npm publish" each of them and
-      finally the main package. --dry-run uploads nothing.
+      finally the main package. A package whose version is already on the
+      registry ("npm view") is skipped, so a publish that stopped halfway
+      can be run again. --dry-run uploads nothing.
 
   napi-zig targets
       List the supported targets.
@@ -66,6 +71,7 @@ function main() {
       access: { type: 'string' },
       provenance: { type: 'boolean' },
       'out-dir': { type: 'string' },
+      clean: { type: 'boolean' },
       cwd: { type: 'string' },
       'napi-path': { type: 'string' },
       'napi-url': { type: 'string' },
@@ -103,7 +109,7 @@ function main() {
       })
       break
     case 'artifacts':
-      artifacts({ cwd: values.cwd, targets: values.target })
+      artifacts({ cwd: values.cwd, targets: values.target, outDir: values['out-dir'], clean: values.clean })
       break
     case 'publish':
       publish({
@@ -118,8 +124,8 @@ function main() {
     case 'targets':
       for (const target of TARGETS) {
         const how = target.merge ? `(${target.merge.join(' + ')})` : target.zig
-        const notes = [target.id === hostTargetId() && 'host', target.wasm && 'any platform, through emnapi'].filter(Boolean)
-        console.log(`${target.id.padEnd(20)} ${how}${notes.length ? `  [${notes.join(', ')}]` : ''}`)
+        const notes = [target.id === hostTargetId() && 'host', target.wasm && 'any platform, through emnapi', target.note].filter(Boolean)
+        console.log(`${target.id.padEnd(20)} ${how.padEnd(26)}${notes.length ? ` [${notes.join(', ')}]` : ''}`.trimEnd())
       }
       break
     default:

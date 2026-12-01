@@ -81,6 +81,9 @@ pub const Addon = struct {
     /// Generated declarations, if enabled.
     dts_file: ?std.Build.LazyPath,
     dts_file_name: ?[]const u8,
+    /// The step that writes the declarations, if enabled. It also stops
+    /// the build when the root file does not call `napi.module(@This())`.
+    dts_step: ?*std.Build.Step.Run = null,
 
     /// Installs `<name>.node` (and the `.d.ts`) into the root of the install
     /// prefix (`zig-out/`) as part of the default install step.
@@ -251,6 +254,7 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         });
         const run = b.addRunArtifact(writer);
         addon.dts_file = run.addOutputFileArg(dts_name);
+        addon.dts_step = run;
         run.addFileArg(model.getEmittedBin());
         run.addFileArg(options.root_source_file);
     }
