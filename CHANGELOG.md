@@ -5,6 +5,35 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Added
+
+- **The browser build through real bundlers.** `zig build test-bundlers`
+  lays out the two wasm examples as the npm packages `napi-zig artifacts`
+  makes, builds apps that use them with Vite (and serves them with its
+  dev server), webpack, Rollup and esbuild - the versions pinned in
+  `tests/bundlers/package.json` - and checks in Playwright's browsers
+  that calls work: the `wasm32-wasi` package on a page, the
+  `wasm32-wasi-threads` one in a worker of a cross-origin isolated page,
+  with Async tasks on its pool and a thread-safe function. A new CI job
+  runs it in Chromium. Vite (with `worker: { format: 'es' }`) and webpack
+  take the browser entries as they are.
+
+- **esbuild and Rollup, threads included** (experimental). They copy
+  neither `new URL('./x.wasm', import.meta.url)` nor `new Worker(new
+  URL(...))`, and the browser entry instantiates on import (the threaded
+  one starting its workers at once), so there was no way to tell it where
+  those files went. A wasm package now also exports `./load` (`load()`
+  without an instance on import, in the new
+  `<name>.<target>.browser-load.mjs`; the browser entry re-exports it),
+  `./wasm` (the module, for an asset loader such as esbuild's `file`
+  loader or `@rollup/plugin-url`) and, threaded, `./worker` (what each
+  thread runs, to bundle as an entry point of its own); the threaded
+  `load()` takes `worker`, the URL of that bundle. Run `napi-zig
+  artifacts` again to get them. See "Bundlers" in `docs/API.md` and the
+  webassembly page of the guide.
+
 ## [1.14.0]
 
 ### Added

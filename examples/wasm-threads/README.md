@@ -78,3 +78,10 @@ for browsers and bundlers.
   plus the threads you spawn yourself (jobs started with `spawnOnPool`
   need none of their own);
 - no WASI is needed: pass a stub (`{ wasiImport: {}, initialize() {} }`).
+
+The `wasm32-wasi-threads` package `napi-zig artifacts` makes does all of
+this in its browser entry. `tests/bundlers/` builds apps that use it with
+Vite, webpack, Rollup and esbuild (`zig build test-bundlers`); with esbuild
+and Rollup, which bundle no workers by themselves, load it from
+`<package>/load` with the URL of `<package>/worker` bundled as an entry
+point of its own (see "WebAssembly" in [docs/API.md](../../docs/API.md)).
