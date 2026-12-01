@@ -304,8 +304,12 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 " (a type with its own fromNapi that never allocates can declare `pub const napi_no_arena = true;`)",
         },
         .{
-            .file = "generator_extends.zig",
-            .expected = "napi: generator_extends.Gen is a generator class (napi_iterator), which cannot extend another class",
+            .file = "generator_extends_flavour.zig",
+            .expected = "napi: generator_extends_flavour.Gen is a generator class (napi_iterator = .sync) but extends generator_extends_flavour.Base, a generator class of another flavour (.async)",
+        },
+        .{
+            .file = "generator_extends_item.zig",
+            .expected = "napi: generator_extends_item.Gen.next must yield u32 as generator_extends_item.Base, the generator class it extends",
         },
         .{
             .file = "unexported_class.zig",

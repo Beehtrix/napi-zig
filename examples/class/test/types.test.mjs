@@ -32,6 +32,17 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /export declare class Letters implements Iterator<string, undefined, undefined> \{/)
   assert.match(dts, /  throw\(e\?: unknown\): IteratorResult<string, undefined>\n/)
   assert.doesNotMatch(dts, /  ret\(/)
+  // Generator classes and napi_extends (1.15).
+  assert.match(dts, /export declare class Countdown extends Tape implements Iterator<number, number \| undefined, undefined> \{/)
+  assert.match(dts, /export declare class ScaledFib extends Fib \{\n  constructor\(factor: number, limit\?: number \| null\)\n  factor: number\n/)
+  assert.match(dts, /export declare class EvenFib extends Fib implements Iterator<number, undefined, undefined> \{/)
+  assert.match(dts, /export declare class TaggedFib extends ScaledFib \{/)
+  assert.match(dts, /export declare class Ticker extends Tape implements AsyncIterator<number, number \| undefined, number> \{/)
+  assert.match(dts, /export declare class NamedTicker extends Ticker \{/)
+  assert.match(dts, /export declare class DoubleTicker extends NamedTicker implements AsyncIterator<number, undefined, undefined> \{/)
+  assert.match(dts, /  next\(\): Promise<IteratorResult<number, undefined>>\n/)
+  // A plain class that extends a generator class inherits its members.
+  assert.doesNotMatch(dts.slice(dts.indexOf('class ScaledFib'), dts.indexOf('class EvenFib')), /next\(|Symbol\.iterator/)
 })
 
 test('index.d.ts type-checks real usage', async (t) => {
