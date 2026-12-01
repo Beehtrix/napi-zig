@@ -1770,6 +1770,175 @@ pub fn threadWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
     return .spawn(threadWakeWork, .{ runs, times });
 }
 
+// --- waiting for an event without wakers by hand (napi.Latch, napi.Channel, 1.15) ---
+
+/// A one-shot event JS (or another thread) opens with a value, awaited by
+/// any number of promises that hold no thread meanwhile: `napi.Latch`
+/// keeps the wakers.
+pub const Gate = struct {
+    _latch: napi.Latch(u32),
+
+    pub fn init() !Gate {
+        return .{ ._latch = try .init() };
+    }
+
+    pub fn deinit(self: *Gate) void {
+        // (Tasks that wait have handles of their own.)
+        self._latch.deinit();
+    }
+
+    /// Resolves with the value once the gate opens.
+    pub fn wait(self: *Gate) napi.Async(u32) {
+        return self._latch.task();
+    }
+
+    /// The same, from a pool thread that blocks until the gate opens -
+    /// or, with `timeout_ms`, rejects with `Timeout` after that long.
+    pub fn waitBlocking(self: *Gate, timeout_ms: ?u32) napi.Async(u32) {
+        return .spawn(gateBlockingWork, .{ self._latch.share(), timeout_ms });
+    }
+
+    /// Opens the gate; false if it was open already (the first value stays).
+    pub fn open(self: *Gate, value: u32) bool {
+        return self._latch.set(value);
+    }
+
+    /// Opens the gate from a thread of its own.
+    pub fn openFromThread(self: *Gate, value: u32) !void {
+        const latch = self._latch.share();
+        errdefer latch.deinit();
+        try napi.spawnDetached(openGateThread, .{ latch, value });
+    }
+
+    /// The value, once open.
+    pub fn current(self: *Gate) ?u32 {
+        return self._latch.get();
+    }
+
+    pub fn isOpen(self: *Gate) bool {
+        return self._latch.isSet();
+    }
+};
+
+fn gateBlockingWork(latch: napi.Latch(u32), timeout_ms: ?u32) !u32 {
+    // (The task owns the handle: it is released when the task ends.)
+    const ms = timeout_ms orelse return latch.wait();
+    return latch.timedWait(@as(u64, ms) * std.time.ns_per_ms);
+}
+
+fn openGateThread(latch: napi.Latch(u32), value: u32) void {
+    defer latch.deinit();
+    _ = latch.set(value);
+}
+
+/// What `ticks` sends: the label is formatted on the producing thread's
+/// stack, and the channel copies it.
+pub const Tick = struct { n: u32, label: []const u8 };
+const Ticks = napi.Channel(Tick);
+
+/// Ticks sent so far (what the tests watch the backpressure with).
+var ticks_sent = std.atomic.Value(u32).init(0);
+
+fn tickThread(out: Ticks, from: u32, count: u32, producer: u32) void {
+    defer out.deinit();
+    var buf: [32]u8 = undefined;
+    for (from..from + count) |i| {
+        const label = std.fmt.bufPrint(&buf, "p{d} tick {d}", .{ producer, i }) catch unreachable;
+        // Blocks while the channel is full; the reader is gone: stop.
+        out.sendWait(.{ .n = @intCast(i), .label = label }) catch return;
+        _ = ticks_sent.fetchAdd(1, .monotonic);
+    }
+}
+
+/// `count` ticks from each of `producers` threads (default 1), through a
+/// channel of `capacity` (default 2), read with `for await`. Each
+/// producer counts on from where the previous one stops.
+pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ticks.Receiver) {
+    const out: Ticks = try .init(capacity orelse 2);
+    // The last producer to finish ends the iteration.
+    defer out.deinit();
+    var receiver = try out.receiver();
+    errdefer receiver.deinit();
+    for (0..producers orelse 1) |p| {
+        const sender = out.share();
+        errdefer sender.deinit();
+        try napi.spawnDetached(tickThread, .{ sender, @as(u32, @intCast(p)) * count, count, @as(u32, @intCast(p)) });
+    }
+    return .{ .state = receiver };
+}
+
+/// How many ticks the producers have sent (and resets the count).
+pub fn ticksSent() u32 {
+    return ticks_sent.swap(0, .monotonic);
+}
+
+const Letters = napi.Channel([]const u8);
+
+/// Messages JS sends and reads back - with `for await`, as a stream or
+/// from a pool thread - through a channel of bounded capacity.
+pub const Mailbox = struct {
+    _channel: Letters,
+
+    pub fn init(capacity: ?u32) !Mailbox {
+        return .{ ._channel = try .init(capacity orelse 2) };
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        self._channel.deinit();
+    }
+
+    /// Sends now: throws `Full` when the mailbox is full, `Closed` once it
+    /// is closed or its reader is gone.
+    pub fn send(self: *Mailbox, text: []const u8) !void {
+        try self._channel.send(text);
+    }
+
+    /// Resolves once there was room for `text`; waits without a thread.
+    pub fn sendLater(self: *Mailbox, text: []const u8) napi.Async(void) {
+        // (`text` lives in the task's arena, across runs.)
+        return .spawn(sendLaterWork, .{ self._channel.share(), text });
+    }
+
+    /// No more messages: the reader ends once it has read the rest.
+    pub fn close(self: *Mailbox) void {
+        self._channel.close();
+    }
+
+    pub fn isClosed(self: *Mailbox) bool {
+        return self._channel.isClosed();
+    }
+
+    /// The mailbox's one reader (`AlreadyReceiving` the second time).
+    pub fn messages(self: *Mailbox) !napi.AsyncIterator(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// The reader as a `ReadableStream<string>`.
+    pub fn stream(self: *Mailbox) !napi.ReadableStream(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// Reads every message on a pool thread (blocking it), until the
+    /// mailbox is closed.
+    pub fn collect(self: *Mailbox) !napi.Async([]const []const u8) {
+        return .spawn(collectWork, .{try self._channel.receiver()});
+    }
+};
+
+fn sendLaterWork(waker: napi.Waker, out: Letters, text: []const u8) !napi.Poll(void) {
+    return switch (out.pollSend(waker, text)) {
+        .pending => .pending,
+        .ready => |sent| .{ .ready = try sent },
+    };
+}
+
+fn collectWork(alloc: std.mem.Allocator, receiver: Letters.Receiver) ![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    var r = receiver;
+    while (try r.nextWait(alloc)) |message| try all.append(alloc, message);
+    return all.items;
+}
+
 comptime {
     napi.module(@This());
 }

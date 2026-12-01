@@ -143,3 +143,22 @@ export async function readInbox(): Promise<string[]> {
 }
 // @ts-expect-error next takes a prefix string
 inbox.next(1)
+// napi.Latch and napi.Channel (1.15).
+const gate = new addon.Gate()
+export const gateValue: Promise<number> = gate.wait()
+export const gateBlocked: Promise<number> = gate.waitBlocking(10)
+export const gateOpened: boolean = gate.open(1)
+export const gateCurrent: number | null = gate.current()
+export async function readTicks(): Promise<addon.Tick[]> {
+  const seen: addon.Tick[] = []
+  for await (const tick of addon.ticks(3, 2, 1)) seen.push(tick)
+  return seen
+}
+const mailbox = new addon.Mailbox(2)
+mailbox.send('a')
+export const sentLater: Promise<void> = mailbox.sendLater('b')
+export const letters: AsyncIterableIterator<string> = mailbox.messages()
+export const letterStream: ReadableStream<string> = mailbox.stream()
+export const collected: Promise<string[]> = mailbox.collect()
+// @ts-expect-error a mailbox carries strings
+mailbox.send(1)

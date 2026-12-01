@@ -754,6 +754,16 @@ lại hàm. Waker gọi muộn (sau khi task xong) là vô hại, nên có thể
 ở nơi gọi. Ví dụ: `latchWait` trong `examples/async`, `gateWait` trong
 `examples/wasm-threads`.
 
+**Không cần tự giữ waker (1.15, thử nghiệm).** `napi.Latch(T)` là sự kiện một
+lần mang theo giá trị: `set` từ thread bất kỳ, `task()` là `napi.Async(T)` chờ
+nó mà không giữ thread, `poll(waker)` cho hàm work hay bước stream của bạn,
+`wait` / `timedWait` cho thread native. `napi.Channel(T)` là hàng đợi có giới
+hạn từ nhiều bên gửi (`send`, `sendWait` chặn khi đầy, `pollSend` chờ như một
+bước) tới một bên nhận; bên nhận chính là state của `napi.AsyncIterator`
+(`for await`), hết khi bên gửi cuối cùng `deinit` hoặc `close()`. Cả hai là
+handle đếm tham chiếu (`share()`, `deinit()`); ví dụ: `Gate`, `ticks`,
+`Mailbox` trong `examples/async`.
+
 **Promise từ phía Zig:** `napi.Promise(T)` làm tham số (nhận promise, thenable
 hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Deferred(T)`
 để tự `resolve`/`reject`. `env.addCleanupHook(ctx, fn)` chạy khi env/worker tắt.
@@ -1211,8 +1221,6 @@ Tiếp theo:
   qua thông tin class thay vì bố cục box).
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
-- Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
-  viết phần đăng ký waker.
 
 ---
 
@@ -1249,7 +1257,10 @@ reflects over the root file's `pub` declarations at comptime:
   `napi.Waker` (1.5; stable from 1.6), wait without holding a pool thread,
   as can an async iterator's `next` and a sink's `write` and `close`
   (1.6; stable from 1.7) and, from 1.7 (stable from 1.8), the work
-  function of a `napi.Async` task or (1.8) a `napi.spawnOnPool` job; a
+  function of a `napi.Async` task or (1.8) a `napi.spawnOnPool` job -
+  with the wakers kept for you by `napi.Latch(T)` (a one-shot event with
+  a value) and `napi.Channel(T)` (a bounded queue whose receiver is an
+  async iterator; both 1.15, experimental); a
   thread-safe function whose signature returns a value can be called and
   waited for (1.8: `callWait`, or `start` and then `wait` / `timedWait` /
   `poll` with a waker), awaiting a returned promise, with what JS threw
@@ -1491,8 +1502,7 @@ generator classes after a release of green CI; generator classes with
 `napi_extends` (finding the generator state through the class info
 rather than the box layout); bundler tests
 (Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
-esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
-need not write the waker bookkeeping.
+esbuild.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).

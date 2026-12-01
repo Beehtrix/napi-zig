@@ -7,6 +7,23 @@ what the version number covers.
 
 ## [Unreleased]
 
+### Added
+
+- **`napi.Latch(T)` and `napi.Channel(T)`** (experimental): waiting for an
+  event without registering wakers by hand. `Latch(T)` is a one-shot
+  event with a value, set from any thread and awaited by a step or task
+  that takes a `napi.Waker` (`poll`), a ready-made `Async(T)` (`task()`)
+  or a blocked thread (`wait`, `timedWait`). `Channel(T)` is a bounded
+  queue from any number of senders - `send` (`Full` when full),
+  `sendWait` (blocks), `pollSend` (a step that waits for room) - to one
+  receiver, which is the state of a `napi.AsyncIterator` or
+  `napi.ReadableStream` as it is (`for await` over it), or read by a
+  blocked thread (`nextWait`); values are deep-copied, and the iteration
+  ends when the last sender goes or on `close()`. Both are
+  reference-counted handles (`share`, `deinit`) that a task owns when
+  spawned with one. `Gate`, `ticks` and `Mailbox` in `examples/async`
+  show them, tested on Node.js, Bun, Deno and threaded WebAssembly.
+
 ### Fixed
 
 - **A wait on a thread-safe call whose env goes away ends** (#44).
