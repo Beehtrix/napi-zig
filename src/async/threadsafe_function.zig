@@ -170,7 +170,49 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             return .{ .reply = reply };
         }
 
+        /// Arguments made of a few bytes of plain values (numbers, bools,
+        /// enums) travel in the data pointer of the call itself, so that a
+        /// call allocates nothing (and frees nothing on the JS thread).
+        const inline_args = @sizeOf(Args) < @sizeOf(usize) and isInlineable(Args);
+
+        fn isInlineable(comptime T: type) bool {
+            return switch (@typeInfo(T)) {
+                .int, .float, .bool => true,
+                .@"enum" => !convert.hasHook(T, "toNapi"),
+                .@"struct" => |s| blk: {
+                    if (s.layout == .@"packed" or convert.hasHook(T, "napi_sendable") or
+                        convert.hasHook(T, "toNapi") or convert.hasHook(T, "fromNapi")) break :blk false;
+                    for (s.field_types) |F| if (!isInlineable(F)) break :blk false;
+                    break :blk true;
+                },
+                else => false,
+            };
+        }
+
+        /// The data pointer for inline arguments: their bytes above a low
+        /// bit that is always set (a null pointer would mean "no data").
+        fn packInline(args: Args) *anyopaque {
+            var bits: usize = 0;
+            @memcpy(std.mem.asBytes(&bits)[0..@sizeOf(Args)], std.mem.asBytes(&args));
+            return @ptrFromInt((bits << 8) | 1);
+        }
+
+        fn unpackInline(data: *anyopaque) Args {
+            const bits = @intFromPtr(data) >> 8;
+            var args: Args = undefined;
+            @memcpy(std.mem.asBytes(&args), std.mem.asBytes(&bits)[0..@sizeOf(Args)]);
+            return args;
+        }
+
         fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply) CallError!void {
+            if (inline_args and reply == null) {
+                return switch (c.napi_call_threadsafe_function(self.raw, packInline(args), mode)) {
+                    .ok => {},
+                    .closing => error.Closing,
+                    .queue_full => error.QueueFull,
+                    else => error.Unexpected,
+                };
+            }
             const packet = try config.allocator.create(Packet);
             packet.arena = .init(config.allocator);
             errdefer {
@@ -215,6 +257,17 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         }
 
         fn callJs(raw_env: c.napi_env, js_callback: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+            if (inline_args and @intFromPtr(data) & 1 != 0) {
+                if (raw_env == null or js_callback == null) return;
+                const env: Env = .{ .raw = raw_env };
+                const args = unpackInline(data.?);
+                var argv: [args.len]c.napi_value = undefined;
+                inline for (0..args.len) |i| argv[i] = convert.toJs(env, args[i]) catch return;
+                const recv = env.getUndefined() catch return;
+                // (A pending exception is reported as uncaught, as below.)
+                _ = c.napi_call_function(raw_env, recv, js_callback, argv.len, &argv, null);
+                return;
+            }
             const packet: *Packet = @ptrCast(@alignCast(data orelse return));
             const reply = packet.reply;
             defer {

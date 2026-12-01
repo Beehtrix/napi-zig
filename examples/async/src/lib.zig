@@ -235,6 +235,26 @@ pub fn rewriteAsync(text: []const u8, rewrite: Rewrite) !napi.Async(napi.Outcome
     return .spawn(rewriteWork, .{pending});
 }
 
+/// A few bytes of plain arguments: sent without allocating (the data
+/// pointer of the call carries them).
+pub const Direction = enum { up, down };
+const Pulse = napi.ThreadsafeFunction(fn (u16, i8, Direction) void);
+
+fn pulseThread(count: u16, pulse: Pulse) void {
+    defer pulse.release();
+    for (0..count) |i| {
+        const n: u16 = @intCast(i);
+        pulse.callBlocking(.{ n, @as(i8, @intCast(@as(i32, @intCast(i % 256)) - 128)), if (i % 2 == 0) .up else .down }) catch return;
+    }
+}
+
+/// Calls `pulse(i, (i % 256) - 128, i even ? 'up' : 'down')` for i in
+/// 0..count from another thread.
+pub fn pulses(count: u16, pulse: Pulse) !void {
+    errdefer pulse.release();
+    try napi.spawnDetached(pulseThread, .{ count, pulse });
+}
+
 const Report = napi.ThreadsafeFunction(fn (?anyerror, u32) void);
 
 fn reportThread(fail: bool, report: Report) void {
