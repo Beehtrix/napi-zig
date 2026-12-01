@@ -106,7 +106,7 @@ xem [docs/API.md](docs/API.md#supported-versions)).
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -118,7 +118,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 ```
 
 `build.zig`:
@@ -820,7 +820,7 @@ tham số được báo kèm đường dẫn tới nó: `lines[1].at.x: expected
 string` (phần tử mảng/tuple `[i]`, field, `napi.Record` `.key`, `napi.Map`
 `["key"]`, tag và `value` của union). Không tốn gì khi chuyển đổi thành công.
 
-**Dữ liệu riêng theo từng env (chưa phát hành, thử nghiệm):**
+**Dữ liệu riêng theo từng env (1.14, thử nghiệm):**
 `napi.InstanceData(T)` giữ một giá trị `T` của addon cho mỗi env (thread
 chính, mỗi worker) - tạo khi dùng lần đầu, `T.deinit` chạy khi env tắt.
 napi-zig giữ trạng thái của chính nó bằng `napi_set_instance_data`, nên addon
@@ -1081,7 +1081,7 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   một Promise không bao giờ settle sẽ giữ thread đó mãi (dùng `timedWait` hoặc `poll`).
   `napi.Captured` phải được trả về JS hoặc `deinit` (nếu không, giá trị bị giữ tới khi env tắt).
   Dùng `napi.Captured`, `ThreadsafeFunction` hay waker của task sau khi env của nó đã tắt
-  (worker đã thoát) là an toàn (chưa phát hành, #35): `deinit`/`release` chỉ giải phóng bộ
+  (worker đã thoát) là an toàn (1.14, #35): `deinit`/`release` chỉ giải phóng bộ
   nhớ của napi-zig, lời gọi trả `error.Closing`.
 - Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
   thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
@@ -1098,7 +1098,7 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 
 ## Lộ trình
 
-Chưa phát hành: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
+1.14: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
 thay cho `napi_set_instance_data` (thử nghiệm); `napi.Captured`,
 `ThreadsafeFunction`, `ReadableStreamReader` và waker dùng sau khi worker đã
 thoát không còn chạm vào bộ nhớ đã giải phóng (#35).
@@ -1309,7 +1309,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
 npm install && npm run build && npm test
 ```
 
@@ -1393,14 +1393,14 @@ next release it, a thread-safe function or a task's waker may also be used
 after its worker has exited: `deinit` / `release` then only free
 napi-zig's memory and calls fail with `error.Closing`, #35); an addon
 must not call `napi_set_instance_data`, where napi-zig keeps its per-env
-state - `napi.InstanceData(T)` (unreleased, experimental) is a typed
+state - `napi.InstanceData(T)` (1.14, experimental) is a typed
 per-env slot of its own, released with the env;
 on WebAssembly single-threaded builds have no threads, buffer arguments
 are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Unreleased: `napi.InstanceData(T)`, a per-env value of the
+**Roadmap.** Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
 addon's own instead of `napi_set_instance_data` (experimental); a
 `napi.Captured`, thread-safe function, `ReadableStreamReader` or waker
 used after its worker has exited no longer touches freed memory (#35).
