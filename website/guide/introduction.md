@@ -89,12 +89,13 @@ part **stable** (changes only in a major release) or **experimental** (may
 change in a minor release; pin the exact version if you depend on it).
 
 New features start as experimental and are promoted after one release of
-green CI on every system, runtime and browser. In 1.13:
+green CI on every system, runtime and browser. In 1.15:
 
 - **stable**: everything in this guide unless marked otherwise, including
-  `throw()` on `napi.AsyncIterator` (promoted in 1.13);
-- **experimental**: generator classes (`napi_iterator`, new in 1.12; 1.13
-  changes the async flavour's prototype), the raw `napi-sys` module, the
+  generator classes (`napi_iterator`, promoted in 1.15) and `throw()` on
+  `napi.AsyncIterator` (promoted in 1.13);
+- **experimental**: `napi_extends` with generator classes (new in 1.15),
+  `napi.InstanceData(T)` (new in 1.14), the raw `napi-sys` module, the
   `napi.typegen` / `napi.convert` Zig APIs, `napi.Class(T)` and the CLI's
   programmatic API.
 

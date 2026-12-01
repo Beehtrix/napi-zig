@@ -440,7 +440,7 @@ một phần tử (`?Item`: iterator chạy tiếp), `null` (kết thúc), lỗi
 có hook thì iterator kết thúc và Promise reject bằng đúng giá trị đó
 (`undefined`, symbol, ... cũng vậy). `return(v)` trả `{ value: v, done: true }`.
 
-### Generator class (1.12)
+### Generator class (1.12; ổn định từ 1.15)
 
 Một class mà instance chính là iterator: thêm `pub const napi_iterator =
 .sync;` (hoặc `.async`). `next`, `ret`, `throw` của struct là *hook*, không phải
@@ -496,11 +496,47 @@ chạy script; runtime không có thì không kế thừa gì). Trong lúc một
 instance được giữ sống, nhưng các method khác của nó có thể chạy đồng thời trên
 thread JS: phần dùng chung phải qua atomic hoặc khoá. `.d.ts`: class
 `implements Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>` (bỏ `implements` khi
-`ret` nhận kiểu khác giá trị cuối) với các member của giao thức. Generator class
-không dùng được với `napi_extends` (class con JS thì được): box của class dẫn
-xuất có bố cục khác, và một prototype chỉ có một cha nên không thể vừa kế thừa
-class gốc vừa kế thừa `Iterator.prototype`. Ví dụ: `Fib`,
+`ret` nhận kiểu khác giá trị cuối) với các member của giao thức. Ví dụ: `Fib`,
 `Letters` trong `examples/class`, `Inbox` trong `examples/async`.
+
+Từ 1.15 (thử nghiệm) generator class dùng được với `napi_extends` ở cả hai phía:
+
+```zig
+/// Class thường kế thừa generator class: thừa hưởng giao thức của Fib.
+pub const ScaledFib = struct {
+    pub const napi_extends = Fib;
+    fib: Fib,
+    factor: u32,
+    pub fn scaled(self: *const ScaledFib) u64 { return self.fib.current * self.factor; }
+};
+
+/// Generator class kế thừa class thường: có next/return/throw riêng.
+pub const Countdown = struct {
+    pub const napi_extends = Tape;
+    pub const napi_iterator = .sync;
+    tape: Tape,
+    left: u32,
+    pub fn next(self: *Countdown) ?u32 { ... }
+};
+```
+
+- Class thường kế thừa generator class: hook của class gốc chạy trên phần
+  class gốc được nhúng, prototype đi qua prototype của class gốc tới
+  `Iterator.prototype` (có iterator helper).
+- Generator class kế thừa class thường: `next`/`return`/`throw` và
+  `[Symbol.iterator]` nằm trên prototype của nó, còn cha của prototype là
+  prototype của class gốc (một prototype chỉ có một cha, và `instanceof` class
+  gốc phải đúng): `for...of`, `for await`, spread chạy được; iterator helper thì
+  không (dùng `Iterator.from(x)`).
+- Generator class kế thừa generator class cùng loại (`.sync` với `.sync`,
+  `.async` với `.async`, có thể qua class thường ở giữa): hook của class con
+  thay hook của class gốc và phải giữ nguyên kiểu (cùng kiểu phần tử, không có
+  hoặc cùng kiểu giá trị cuối, cùng kiểu tham số) - sai thì báo lỗi lúc biên
+  dịch, vì `.d.ts` sẽ không type-check được.
+
+Mỗi generator class trong chuỗi có trạng thái riêng (bản async có engine
+riêng) trong instance. Ví dụ: `Countdown`, `ScaledFib`, `EvenFib`, `Ticker`,
+`DoubleTicker` trong `examples/class`.
 
 ### Stream: Sink và Duplex
 
@@ -1029,9 +1065,9 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (generator class `napi_iterator` của 1.12, vì 1.13 còn đổi bản
-async; `napi-sys`, API typegen). Từ 1.13 `throw()` của `napi.AsyncIterator` là
-ổn định; từ 1.12 `napi.ReadableStream` là ổn định; từ 1.11 `napi_union`, `napi_members` cho object thường, stack của nơi gọi
+**thử nghiệm** (`napi_extends` với generator class của 1.15; `napi-sys`, API
+typegen). Từ 1.15 generator class (`napi_iterator`) là ổn định; từ 1.13
+`throw()` của `napi.AsyncIterator` là ổn định; từ 1.12 `napi.ReadableStream` là ổn định; từ 1.11 `napi_union`, `napi_members` cho object thường, stack của nơi gọi
 trong lỗi `napi.Async`, `napi.defineClass` / `napi.defineProperties` /
 `napi.Property` / `napi.bind` và `napi_init` là ổn định; từ 1.10
 `napi.ReadableStreamReader`, namespace,
@@ -1097,6 +1133,10 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+1.15 (chưa phát hành): generator class lên mức ổn định; generator class dùng
+được với `napi_extends` ở cả hai phía (thử nghiệm: trạng thái generator được
+tìm qua thông tin class thay vì bố cục box).
 
 1.14: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
 thay cho `napi_set_instance_data` (thử nghiệm); `napi.Captured`,
@@ -1206,9 +1246,6 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa generator class lên mức ổn định sau một chu kỳ release CI xanh.
-- Generator class kế thừa nhau bằng `napi_extends` (cần tìm trạng thái generator
-  qua thông tin class thay vì bố cục box).
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
 - Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
@@ -1275,14 +1312,15 @@ reflects over the root file's `pub` declarations at comptime:
   ReadableStream`, so Node.js 20 too); an async iterator's `throw()`
   (1.12; stable from 1.13) goes to a `throw` hook (the value as a `napi.Captured`) or ends
   it, rejecting with the value itself,
-- **generator classes** (1.12): `pub const napi_iterator = .sync;` (or
+- **generator classes** (1.12; stable from 1.15): `pub const napi_iterator = .sync;` (or
   `.async`) makes a class's instances iterators (async iterators): the
   struct's `next` / `ret` / `throw` are hooks behind `next(value)`,
   `return(value)` and `throw(error)`, the prototype inherits
   `Iterator.prototype` (so the iterator helpers work; an async one's
   inherits `%AsyncIteratorPrototype%` from 1.13, where the host's
   `ReadableStream` leads to it), and an async generator's hooks run on
-  the thread pool, one step at a time, like an `AsyncIterator`'s,
+  the thread pool, one step at a time, like an `AsyncIterator`'s; from
+  1.15 (experimental) they extend and are extended with `napi_extends`,
 - structs marked `pub const napi_namespace = true;` (1.9) become nested
   objects (`export declare namespace` in the `.d.ts`; a namespace can also
   be a function),
@@ -1366,11 +1404,10 @@ own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 `i64`/`u64` results outside the safe-integer range throw (use
 `napi.BigInt`); generic classes exist only as exported instantiations (the
 shared interface is type-only and leaves out members it cannot generalize);
-`napi.Typed` is not checked against the value; a generator class cannot
-use `napi_extends` (a derived class's box has another layout, and a
-prototype has one parent: it could not inherit both its base and
-`Iterator.prototype`), and an async generator's other methods run on the JS
-thread while a step runs on the pool (share state through atomics or a
+`napi.Typed` is not checked against the value; a generator class that
+extends a plain class (1.15) has the protocol members but not the iterator
+helpers (a prototype has one parent: its base's), and an async generator's
+other methods run on the JS thread while a step runs on the pool (share state through atomics or a
 lock); a transform `Duplex`'s
 `next` must not wait for input its own writable side has yet to receive
 (use the concurrent mode); a blocking step (concurrent duplex,
@@ -1400,7 +1437,10 @@ are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
+**Roadmap.** In 1.15 (unreleased): generator classes are stable;
+generator classes work with `napi_extends` on either side (experimental:
+the generator state is found through the class info rather than the box
+layout). Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
 addon's own instead of `napi_set_instance_data` (experimental); a
 `napi.Captured`, thread-safe function, `ReadableStreamReader` or waker
 used after its worker has exited no longer touches freed memory (#35).
@@ -1486,10 +1526,7 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote
-generator classes after a release of green CI; generator classes with
-`napi_extends` (finding the generator state through the class info
-rather than the box layout); bundler tests
+`napi.Typed`, generic classes, static accessors. Next: bundler tests
 (Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
 esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
 need not write the waker bookkeeping.
