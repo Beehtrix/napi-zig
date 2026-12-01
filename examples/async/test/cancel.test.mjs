@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon } from '../load.mjs'
+import { addon, wasm } from '../load.mjs'
 
 describe('AbortSignal cancellation', () => {
   const FOREVER = 2 ** 40
@@ -81,10 +81,18 @@ describe('results of tasks aborted after their work ran', () => {
     const blobsBefore = addon.liveBlobs()
     await abortedRound()
     const allocationsBefore = addon.liveAllocations()
-    for (let round = 0; round < 5; round++) await abortedRound()
+    const rounds = 5
+    for (let round = 0; round < rounds; round++) await abortedRound()
     // Two blobs and one buffer per task: all released.
     assert.equal(addon.liveBlobs(), blobsBefore)
-    assert.equal(addon.liveAllocations(), allocationsBefore)
+    // A leak would be five blocks per task (two per blob, one buffer).
+    // Natively the count is back exactly where it was; on threaded
+    // WebAssembly memory kept for reuse comes and goes by a few dozen
+    // blocks between rounds, so there allow less than one block per
+    // aborted task (100 over the five rounds).
+    const grown = addon.liveAllocations() - allocationsBefore
+    if (wasm) assert.ok(grown < 20 * rounds, `live allocations grew by ${grown}`)
+    else assert.equal(grown, 0)
     assert.equal(addon.blobSize(kept.blob), 16) // (kept alive until here)
   })
 })
