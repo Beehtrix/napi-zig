@@ -246,26 +246,27 @@ fn invokeBound(
 ) anyerror!Payload(@TypeOf(func)) {
     const F = @TypeOf(func);
     var argv: [boundJsParamCount(F, Self, Bound)]c.napi_value = undefined;
-    var args = try decodeInto(func, Self, Bound, receiver, env, info, arena, &argv);
+    var args = try decodeInto(func, Self, Bound, receiver, env, info, arena, &argv, null);
     const result = @call(.auto, func, args);
     if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
 }
 
-/// The decoded arguments of a call to `func` (a method of `Self`, or a
-/// free function), without calling it: the receiver is checked and every
-/// JS argument converted first, so a caller that keeps state (a generator,
-/// 1.12) changes nothing when this fails. Release resources the arguments
-/// hold with `abandonArgs` if the function is then not called.
+/// The decoded arguments of a call to `func`, a method of `Self` called
+/// on `self` (the receiver, already unwrapped), without calling it: every
+/// JS argument is converted first, so a caller that keeps state (a
+/// generator, 1.12) changes nothing when this fails. Release resources the
+/// arguments hold with `abandonArgs` if the function is then not called.
 pub fn decodeArgs(
     comptime func: anytype,
-    comptime Self: ?type,
+    comptime Self: type,
     env: Env,
     info: c.napi_callback_info,
     arena: Allocator,
+    self: *Self,
 ) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
     var argv: [jsParamCount(@TypeOf(func), Self)]c.napi_value = undefined;
-    return decodeInto(func, Self, null, .method, env, info, arena, &argv);
+    return decodeInto(func, Self, null, .method, env, info, arena, &argv, self);
 }
 
 /// Gives back what decoded arguments acquired (see `decodeArgs`).
@@ -282,6 +283,8 @@ fn decodeInto(
     info: c.napi_callback_info,
     arena: Allocator,
     argv: *[boundJsParamCount(@TypeOf(func), Self, Bound)]c.napi_value,
+    /// The receiver, if the caller unwrapped it already.
+    known_self: if (Self) |S| ?*S else ?*anyopaque,
 ) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
     const F = @TypeOf(func);
     const fn_info = @typeInfo(F).@"fn";
@@ -303,7 +306,7 @@ fn decodeInto(
             .allocator => args[i] = arena,
             .this => args[i] = .{ .value = .{ .env = env, .raw = this } },
             .self => {
-                const ptr = try class.Class(Self.?).unwrapThis(receiver, env, this);
+                const ptr = known_self orelse try class.Class(Self.?).unwrapThis(receiver, env, this);
                 args[i] = if (P == Self.?) ptr.* else ptr;
             },
             .js => {

@@ -34,6 +34,36 @@ what the version number covers.
   artifacts` again to get them. See "Bundlers" in `docs/API.md` and the
   webassembly page of the guide.
 
+- **`napi_extends` with generator classes** (experimental): a generator
+  class (`napi_iterator = .sync` / `.async`) can extend a class and be
+  extended, which was a compile error. A plain class that extends a
+  generator class inherits its protocol (the base's hooks run on the
+  embedded base; the prototype chain reaches `Iterator.prototype` through
+  the base's; a `next` or `throw` method of its own is a compile error, as
+  it would replace the inherited member). A generator class that extends a plain class has `next`,
+  `return`, `throw` and `[Symbol.iterator]()` / `[Symbol.asyncIterator]()`
+  on its own prototype, whose parent is the base's prototype - a
+  prototype has one parent and `instanceof Base` must hold - so
+  `for...of` / `for await` work while the iterator helpers need
+  `Iterator.from(...)`. A generator class that extends another of the same
+  flavour (directly or through plain classes) runs its own hooks, which
+  keep the base's item, final value and argument types; mixing flavours
+  or changing those types is a compile error (the `.d.ts` would not
+  type-check). Each generator class in a chain keeps its own iteration
+  state (async: its own engine) in the instance, found through the class
+  info rather than the instance box layout; an instance whose chain has an
+  async generator class is released, with its most derived `deinit`, once
+  it is collected and none of its engines is in a step. Examples:
+  `Countdown`, `ScaledFib`, `EvenFib`, `TaggedFib`, `Ticker`,
+  `NamedTicker`, `DoubleTicker` in `examples/class`.
+
+### Changed
+
+- **Generator classes are stable** (`napi_iterator`, 1.12): 1.13 changed
+  the async flavour's prototype, 1.14 left them alone, and their suites
+  passed on every system, runtime and browser. Only `napi_extends` with
+  them (above) is experimental.
+
 ## [1.14.0]
 
 ### Added

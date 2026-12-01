@@ -424,7 +424,7 @@ addon.Voucher.issue().number // 1
 new addon.Voucher()          // TypeError: Voucher cannot be constructed with 'new': its instances come from the addon
 ```
 
-## Generator classes <Badge type="warning" text="experimental, 1.12" />
+## Generator classes
 
 `pub const napi_iterator = .sync;` (or `.async`) makes the instances
 iterators themselves. The struct's `next`, `ret` and `throw` are *hooks*
@@ -494,9 +494,117 @@ fib.next()                    // { done: true }
   inherits nothing).
 - The `.d.ts` declares `implements Iterator<Y, R, N>` /
   `AsyncIterator<Y, R, N>` and the protocol members.
-- A generator class cannot use `napi_extends` (JS subclasses work): a
-  derived class's instance has another layout, and a prototype that
-  extends a base cannot also inherit `Iterator.prototype`.
+- JS subclasses work (`class Child extends addon.Fib {}`), and so does
+  `napi_extends`, below.
+
+### Generator classes and `napi_extends` <Badge type="warning" text="experimental, 1.15" />
+
+A generator class can extend a class, be extended, or both, with
+`napi_extends` as for any class. From `examples/class`, whose `Fib` is the
+one above with an optional `limit` for `init`:
+
+```zig
+/// A plain class that extends a generator class: it inherits the protocol
+/// (`Fib`'s hooks run on its embedded `Fib`) and adds a method.
+pub const ScaledFib = struct {
+    pub const napi_extends = Fib;
+
+    fib: Fib,
+    factor: u32,
+
+    pub fn init(factor: u32, limit: ?u32) ScaledFib {
+        return .{ .fib = Fib.init(limit), .factor = factor };
+    }
+
+    pub fn scaled(self: *const ScaledFib) u64 {
+        return self.fib.current * self.factor;
+    }
+};
+
+/// A generator class that extends a plain class (`Tape`, with a label
+/// and a `reads` counter).
+pub const Countdown = struct {
+    pub const napi_extends = Tape;
+    pub const napi_iterator = .sync;
+
+    tape: Tape,
+    left: u32,
+
+    pub fn init(title: []const u8, from: u32) !Countdown {
+        return .{ .tape = try Tape.init(title), .left = from };
+    }
+
+    pub fn deinit(self: *Countdown) void {
+        self.tape.deinit();
+    }
+
+    pub fn next(self: *Countdown) ?u32 {
+        if (self.left == 0) return null;
+        self.tape.reads += 1;
+        defer self.left -= 1;
+        return self.left;
+    }
+};
+
+/// A generator class that extends another: its hooks replace `Fib`'s.
+pub const EvenFib = struct {
+    pub const napi_extends = Fib;
+    pub const napi_iterator = .sync;
+
+    fib: Fib,
+    skipped: u32 = 0,
+
+    pub fn init(limit: ?u32) EvenFib {
+        return .{ .fib = Fib.init(limit) };
+    }
+
+    pub fn next(self: *EvenFib) !?u64 {
+        while (try self.fib.next(null)) |n| {
+            if (n % 2 == 0) return n;
+            self.skipped += 1;
+        }
+        return null;
+    }
+};
+```
+
+```js
+const scaled = new addon.ScaledFib(3, 5)
+scaled instanceof addon.Fib            // true
+scaled.next(2)                         // { value: 2, done: false }
+scaled.scaled()                        // 6
+const countdown = new addon.Countdown('launch', 3)
+countdown instanceof addon.Tape        // true
+;[...countdown]                        // [3, 2, 1]
+countdown.reads                        // 3
+;[...new addon.EvenFib(10)]            // [2, 8, 34]
+```
+
+- **A plain class extending a generator class** inherits the protocol: the
+  base's hooks run on the embedded base, and the prototype chain reaches
+  `Iterator.prototype` through the base's, so the helpers work too. A
+  `next` or `throw` method of its own would replace the inherited member,
+  so it is a compile error: make the class a generator class instead.
+- **A generator class extending a plain class** has `next`, `return`,
+  `throw` and `[Symbol.iterator]()` on its own prototype, whose parent is
+  the base's prototype: a prototype has one parent, and `instanceof Base`
+  must hold. `for...of`, `for await` and spreading work; the iterator
+  helpers do not (wrap it: `Iterator.from(countdown).map(...)`).
+- **A generator class extending another** (directly or through plain
+  classes) runs its own hooks. Both must be of the same flavour (`.sync`
+  or `.async`), and the hooks keep the base's types - the same items, no
+  final value or the same one, the same argument type where both take one
+  - or the build fails: the `.d.ts` (`class EvenFib extends Fib implements
+  Iterator<...>`) would not type-check otherwise.
+- Each generator class in the chain keeps its own iteration state (and,
+  `.async`, its own engine) in the instance. That shows only where a host
+  lets a base's method run on a derived instance (Bun, Deno, WebAssembly -
+  V8 under Node.js throws `Illegal invocation`): `Fib.prototype.next.call(even)`
+  then steps the embedded `Fib` with `Fib`'s state, and an async base's
+  steps may run alongside the derived class's.
+- The most derived `deinit` runs once the instance is collected and no
+  async step uses it (see `Ticker`, `NamedTicker` and `DoubleTicker` in
+  `examples/class` for the async flavour).
 
 ## Classes defined at run time
 

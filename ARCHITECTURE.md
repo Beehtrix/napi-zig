@@ -76,7 +76,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `boundCallback(fn, Self, Bound)` (1.10): the same with a first parameter taken from the callback's data pointer. `validate` for named compile errors. |
-| `binding/generator.zig` | Generator classes (1.12, `napi_iterator`): the `next` / `return` / `throw` / `[Symbol.iterator]` members of a class whose instances are iterators - sync ones run the hooks on the JS thread with a done flag in the instance's box, async ones queue requests on an `async_iterator.Engine` that borrows the instance's value; linking the prototype to `%IteratorPrototype%`; checks and the signature typegen reads. |
+| `binding/generator.zig` | Generator classes (1.12, `napi_iterator`): the `next` / `return` / `throw` / `[Symbol.iterator]` members of a class whose instances are iterators - sync ones run the hooks on the JS thread with a done flag in the instance's box, async ones queue requests on an `async_iterator.Engine` that borrows the instance's value; with `napi_extends` (1.15) the state of each generator class of the chain, found through the class info; linking the prototype to `%IteratorPrototype%`; checks and the signature typegen reads. |
 | `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`); `napi_members` (1.8) re-keys members (well-known / `Symbol.for` symbols, other names) and sets their attributes. `Reference(T)`. |
 | `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl; a `napi_namespace` struct (1.9) is registered the same way into a nested object (or function); then the root's `napi_init(env, exports)`, if any (1.10). |
 | `binding/property.zig` | Run-time classes and properties (1.10): `Property` (method, accessor, value; string or symbol key; attributes), `defineClass`, `defineProperties`, and `bind` (data owned by the env, released by a cleanup hook) for functions bound to data - `function.zig`'s callbacks with a bound first parameter read from the Node-API data pointer. |
@@ -435,15 +435,16 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     step can settle it. Once the stream closes, errors or is cancelled the
     source drops its iterator, so `deinit` does not wait for the stream
     object to go.
-31. **A generator is a class with hooks, its state in the box (1.12).**
+31. **A generator is a class with hooks, its state in the box (1.12;
+    stable from 1.15).**
     `napi.Iterator` makes a fresh JS object around a Zig value; a generator
     class's instances must be the iterators themselves (so `instanceof`,
     other methods, JS subclasses and `Iterator.prototype`'s helpers all
     apply), so the protocol members go on the class prototype and the
     struct's `next` / `ret` / `throw` become hooks. The sync flavour keeps
-    a done flag in the instance's box (hence no `napi_extends`: a derived
-    box would have another layout) and converts a hook's argument before
-    anything changes, so a bad argument never advances or closes it. The
+    a done flag in the instance's box and converts a hook's argument
+    before anything changes, so a bad argument never advances or closes
+    it. The
     async flavour reuses the `AsyncIterator` engine rather than a second
     scheduler: requests (`next(value)`, `return(value)`, `throw(value)`)
     queue with their argument converted on the JS thread into an arena the
@@ -463,14 +464,27 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     standard makes it the prototype of the prototype of a
     `ReadableStream`'s async iterator, checked to look the part, and
     async generator classes still define `[Symbol.asyncIterator]`
-    themselves for hosts without it. Why not `napi_extends`: a generator
-    method finds its state from the value's address through the box of
-    the class that defined it, and an async generator's engine releases
-    the value through it too; a derived class's box has another layout
-    (the base's state would have to be found through the class info, at
-    the offset of the embedded base), and a generator that extends a class
-    could not also inherit `%IteratorPrototype%` - a prototype has one
-    parent. Not worth a second code path while JS subclasses work.
+    themselves for hosts without it. `napi_extends` (1.15; a compile
+    error before): an instance's box carries the state of every
+    generator class in its chain, nested the way the struct embeds its
+    bases, and a generator member finds its class's state from the box
+    header - in its own box layout when the instance is exactly of its
+    class, else through `ClassInfo.generators` of the instance's class,
+    which says where each generator base keeps it in that box (the
+    member already has the header: it unwraps `this`). An async
+    engine's owner is the box header, not the value: the box counts its
+    holds (the collected JS object, each engine still in a step), and
+    the last one runs the most derived `deinit`. A prototype has one
+    parent, and `instanceof Base` must hold, so only a generator class
+    with no base inherits `%IteratorPrototype%` directly: one that
+    extends a generator class reaches it through the base, one that
+    extends a plain class has the protocol members (on its own
+    prototype) but not the helpers. A generator class that extends
+    another replaces the base's protocol members, so the flavours must
+    match and the member types stay the base's (checked at compile
+    time: the `.d.ts` would not type-check otherwise); each class keeps
+    its own state, which only matters where a host lets a base's method
+    run on a derived instance (not V8, item 9).
 32. **A result nobody converts is released (1.13).** A task's result
     becomes JS only when it settles; when a signal aborts after the work
     function returned, the promise rejects with the reason and the result
@@ -525,7 +539,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread; once the env is gone its value went with it, and `deinit()` frees the rest - before #35 it had to be while the env lived). In another env it is not handed back: `value` throws |
 | `napi.InstanceData(T)` value (1.14) | its env is torn down (`T.deinit` then runs, newest value first), replaced with `set`, or `take`n |
 | `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
-| Generator class instance (1.12) | as any class instance; an async one's value is released when the instance is collected and no step is in flight (a step holds the instance) |
+| Generator class instance (1.12) | as any class instance; an async one's value - or that of a class extending an async generator class (1.15) - is released when the instance is collected and no step of any of its engines is in flight (a step holds the instance) |
 | `napi.ReadableStream(Iter)` state (1.11) | as an `AsyncIterator`'s; the stream holds the iterator until it closes, errors or is cancelled, and a pull waiting for a step holds the stream |
 | `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
 | `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)`; the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
