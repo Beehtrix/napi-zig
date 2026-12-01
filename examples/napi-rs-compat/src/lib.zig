@@ -3459,3 +3459,439 @@ fn debugList(alloc: Allocator, name: []const u8, items: anytype) ![]const u8 {
     try out.writer.writeAll("]");
     return out.written();
 }
+
+// --- generator classes (napi_iterator, 1.12) -------------------------------------
+//
+// napi-rs's `#[napi(iterator)]` / `#[napi(async_iterator)]` classes. Their
+// argument and yield conversion errors carry napi-rs's codes and texts
+// (with explicit lengths: some contain NUL bytes), done by hand with types
+// that have `fromNapi` / `toNapi` hooks.
+
+/// Throws an `Error` with `code` and a message of any bytes.
+fn throwExact(env: Env, code: []const u8, message: []const u8) error{PendingException} {
+    var err: c.napi_value = null;
+    const code_value = env.createString(code) catch return error.PendingException;
+    const message_value = env.createString(message) catch return error.PendingException;
+    if (c.napi_create_error(env.raw, code_value, message_value, &err) != .ok) return error.PendingException;
+    return env.throwValue(err);
+}
+
+/// napi-rs's name for a value's type in conversion errors.
+fn napiRsTypeName(env: Env, raw: c.napi_value) []const u8 {
+    return switch (env.typeOf(raw) catch return "Unknown") {
+        .undefined => "Undefined",
+        .null => "Null",
+        .boolean => "Boolean",
+        .number => "Number",
+        .string => "String",
+        .symbol => "Symbol",
+        .object => "Object",
+        .function => "Function",
+        .external => "External",
+        .bigint => "BigInt",
+        else => "Unknown",
+    };
+}
+
+/// napi-rs's `Option<i32>` generator argument.
+const I32Arg = struct {
+    value: ?i32,
+
+    pub const napi_ts = .{ .literal = "number" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) !I32Arg {
+        switch (try env.typeOf(raw)) {
+            .undefined, .null => return .{ .value = null },
+            .number => {
+                var n: i32 = 0;
+                try env.check(c.napi_get_value_int32(env.raw, raw, &n));
+                return .{ .value = n };
+            },
+            else => {
+                var buffer: [96]u8 = undefined;
+                const message = std.fmt.bufPrint(&buffer, "Failed to convert napi value {s} into rust type `i32`", .{napiRsTypeName(env, raw)}) catch unreachable;
+                return throwExact(env, "NumberExpected", message);
+            },
+        }
+    }
+};
+
+/// One step of napi-rs's example Fibonacci generators: `next(n)` restarts
+/// the sequence at `n`.
+fn fibStep(current: *u32, following: *u32, value: I32Arg) u32 {
+    if (value.value) |n| {
+        current.* = @bitCast(n);
+        following.* = @as(u32, @bitCast(n)) +% 1;
+    } else {
+        const next_value = following.*;
+        following.* = current.* +% next_value;
+        current.* = next_value;
+    }
+    return current.*;
+}
+
+pub const Fib = struct {
+    _current: u32 = 0,
+    _next: u32 = 1,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init() Fib {
+        return .{};
+    }
+
+    pub fn next(self: *Fib, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+pub const Fib2 = struct {
+    _current: u32,
+    _next: u32,
+
+    pub const napi_iterator = .sync;
+    pub const napi_constructor = false;
+
+    pub fn create(seed: u32) Fib2 {
+        return .{ ._current = seed, ._next = seed + 1 };
+    }
+
+    pub fn next(self: *Fib2, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+pub const Fib3 = struct {
+    current: u32,
+    next_num: u32,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(current: u32, next_num: u32) Fib3 {
+        return .{ .current = current, .next_num = next_num };
+    }
+
+    pub fn next(self: *Fib3, value: I32Arg) ?u32 {
+        return fibStep(&self.current, &self.next_num, value);
+    }
+};
+
+const FibNumber = struct { number: u32 };
+
+pub const Fib4 = struct {
+    current: u32,
+    next_item: u32,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(current: u32, next_item: u32) Fib4 {
+        return .{ .current = current, .next_item = next_item };
+    }
+
+    pub fn next(self: *Fib4, value: I32Arg) ?FibNumber {
+        return .{ .number = fibStep(&self.current, &self.next_item, value) };
+    }
+
+    pub fn toJSON(self: *const Fib4) [2]u32 {
+        return .{ self.current, self.next_item };
+    }
+};
+
+pub const AsyncFib = struct {
+    _current: u32 = 0,
+    _next: u32 = 1,
+
+    pub const napi_iterator = .async;
+
+    pub fn init() AsyncFib {
+        return .{};
+    }
+
+    pub fn next(self: *AsyncFib, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+/// How many `DelayedCounter` sleeps are pending at once (shared by the
+/// probe and the counters made with it).
+const SleepCounts = struct {
+    in_flight: std.atomic.Value(u32) = .init(0),
+    max_in_flight: std.atomic.Value(u32) = .init(0),
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn retain(self: *SleepCounts) *SleepCounts {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *SleepCounts) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) napi.allocator.destroy(self);
+    }
+
+    fn enter(self: *SleepCounts) void {
+        const now = self.in_flight.fetchAdd(1, .seq_cst) + 1;
+        _ = self.max_in_flight.fetchMax(now, .seq_cst);
+    }
+
+    fn exit(self: *SleepCounts) void {
+        _ = self.in_flight.fetchSub(1, .seq_cst);
+    }
+};
+
+/// Counts how many `DelayedCounter` sleeps are pending at the same time.
+pub const SleepOverlapProbe = struct {
+    _counts: *SleepCounts,
+
+    pub const napi_accessors = .{ .max_in_flight = .{ .get = getMaxInFlight } };
+
+    pub fn init() !SleepOverlapProbe {
+        const counts = try napi.allocator.create(SleepCounts);
+        counts.* = .{};
+        return .{ ._counts = counts };
+    }
+
+    pub fn deinit(self: *SleepOverlapProbe) void {
+        self._counts.release();
+    }
+
+    fn getMaxInFlight(self: *const SleepOverlapProbe) u32 {
+        return self._counts.max_in_flight.load(.seq_cst);
+    }
+};
+
+/// napi-rs's `String` generator argument (`Option<String>`).
+const StringArg = struct {
+    value: ?[]const u8,
+
+    pub const napi_ts = .{ .literal = "string" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) !StringArg {
+        switch (try env.typeOf(raw)) {
+            .undefined, .null => return .{ .value = null },
+            .string => return .{ .value = try napi.fromJs([]const u8, env, raw, arena) },
+            else => {
+                const shown = try coerceToString(arena, .{ .env = env, .raw = raw });
+                const message = try std.fmt.allocPrint(arena, "Failed to convert JavaScript value `{s} {s} ` into rust type `String`", .{ napiRsTypeName(env, raw), shown });
+                return throwExact(env, "StringExpected", message);
+            },
+        }
+    }
+};
+
+/// Counts from 0 to `max - 1`, sleeping `delay_ms` before each value (on
+/// the thread pool).
+pub const DelayedCounter = struct {
+    _current: u32 = 0,
+    _max: u32,
+    _delay_ms: u32,
+    _probe: ?*SleepCounts = null,
+
+    pub const napi_iterator = .async;
+
+    pub fn init(max: u32, delay_ms: u32) DelayedCounter {
+        return .{ ._max = max, ._delay_ms = delay_ms };
+    }
+
+    /// Like the constructor, but every sleep is counted by `probe`.
+    pub fn withProbe(max: u32, delay_ms: u32, probe: *SleepOverlapProbe) DelayedCounter {
+        return .{ ._max = max, ._delay_ms = delay_ms, ._probe = probe._counts.retain() };
+    }
+
+    pub fn deinit(self: *DelayedCounter) void {
+        if (self._probe) |probe| probe.release();
+    }
+
+    pub fn next(self: *DelayedCounter) ?u32 {
+        const current = self._current;
+        self._current += 1;
+        if (self._probe) |probe| probe.enter();
+        sleepMs(self._delay_ms);
+        if (self._probe) |probe| probe.exit();
+        return if (current >= self._max) null else current;
+    }
+
+    pub fn ret(_: *DelayedCounter, _: StringArg) void {}
+};
+
+pub const AsyncDataSource = struct {
+    _data: [][]u8,
+    _index: usize = 0,
+    _delay_ms: u32,
+
+    pub const napi_iterator = .async;
+    pub const napi_constructor = false;
+
+    /// Yields each item with a simulated I/O delay.
+    pub fn fromData(data: []const []const u8, delay_ms: u32) !AsyncDataSource {
+        const copy = try napi.allocator.alloc([]u8, data.len);
+        for (copy, data, 0..) |*slot, item, i| {
+            slot.* = napi.allocator.dupe(u8, item) catch |err| {
+                for (copy[0..i]) |done| napi.allocator.free(done);
+                napi.allocator.free(copy);
+                return err;
+            };
+        }
+        return .{ ._data = copy, ._delay_ms = delay_ms };
+    }
+
+    pub fn deinit(self: *AsyncDataSource) void {
+        for (self._data) |item| napi.allocator.free(item);
+        napi.allocator.free(self._data);
+    }
+
+    pub fn next(self: *AsyncDataSource, alloc: Allocator) !?[]const u8 {
+        const item = if (self._index < self._data.len) try alloc.dupe(u8, self._data[self._index]) else null;
+        self._index += 1;
+        sleepMs(self._delay_ms);
+        return item;
+    }
+};
+
+/// napi-rs's `FallibleGeneratorArg`: a string whose conversion fails for
+/// some values, with napi-rs's codes and texts.
+const FallibleArg = struct {
+    mode: ?[]const u8,
+
+    pub const napi_ts = .{ .literal = "string" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) !FallibleArg {
+        const mode = (try StringArg.fromNapi(env, raw, arena)).value orelse return .{ .mode = null };
+        if (std.mem.eql(u8, mode, "empty")) return throwExact(env, "InvalidArg", "");
+        if (std.mem.eql(u8, mode, "nul")) return throwExact(env, "InvalidArg", "before\x00after");
+        if (std.mem.eql(u8, mode, "reason")) return throwExact(env, "InvalidArg", "exact-error-reason");
+        return .{ .mode = mode };
+    }
+
+    fn is(self: FallibleArg, mode: []const u8) bool {
+        return if (self.mode) |m| std.mem.eql(u8, m, mode) else false;
+    }
+};
+
+/// napi-rs's `FallibleGeneratorYield`: a number, or a conversion error.
+const FallibleYield = union(enum) {
+    ok: u32,
+    empty_err,
+    nul_err,
+
+    pub const napi_ts = .{ .literal = "number" };
+
+    pub fn toNapi(self: FallibleYield, env: Env) !c.napi_value {
+        return switch (self) {
+            .ok => |n| napi.toJs(env, n),
+            .empty_err => throwExact(env, "GenericFailure", ""),
+            .nul_err => throwExact(env, "GenericFailure", "yield\x00error"),
+        };
+    }
+};
+
+pub const FailingGenerator = struct {
+    _next_calls: u32 = 0,
+    _return_calls: u32 = 0,
+
+    pub const napi_iterator = .sync;
+    pub const napi_accessors = .{
+        .next_calls = .{ .get = getNextCalls },
+        .return_calls = .{ .get = getReturnCalls },
+    };
+
+    pub fn init() FailingGenerator {
+        return .{};
+    }
+
+    fn getNextCalls(self: *const FailingGenerator) u32 {
+        return self._next_calls;
+    }
+
+    fn getReturnCalls(self: *const FailingGenerator) u32 {
+        return self._return_calls;
+    }
+
+    pub fn next(self: *FailingGenerator, value: FallibleArg) ?FallibleYield {
+        self._next_calls += 1;
+        if (value.is("yield-empty")) return .empty_err;
+        if (value.is("yield-nul")) return .nul_err;
+        return .{ .ok = self._next_calls };
+    }
+
+    pub fn ret(self: *FailingGenerator, _: FallibleArg) void {
+        self._return_calls += 1;
+    }
+
+    /// napi-rs's `catch`: some strings yield, "pending" throws an error of
+    /// its own, anything else is thrown back.
+    pub fn throw(_: *FailingGenerator, env: Env, alloc: Allocator, value: Value) !?FallibleYield {
+        if (coerceToString(alloc, value)) |mode| {
+            if (std.mem.eql(u8, mode, "yield-nul")) return .nul_err;
+            if (std.mem.eql(u8, mode, "yield-empty")) return .empty_err;
+            if (std.mem.eql(u8, mode, "pending")) return throwCode(env, "PendingCatchCode", "pending-catch-error");
+        } else |_| _ = env.takeException();
+        return env.throwValue(value.raw);
+    }
+};
+
+pub const FailingAsyncGenerator = struct {
+    _next_calls: std.atomic.Value(u32) = .init(0),
+    _return_calls: std.atomic.Value(u32) = .init(0),
+
+    pub const napi_iterator = .async;
+    pub const napi_accessors = .{
+        .next_calls = .{ .get = getNextCalls },
+        .return_calls = .{ .get = getReturnCalls },
+    };
+
+    pub fn init() FailingAsyncGenerator {
+        return .{};
+    }
+
+    fn getNextCalls(self: *const FailingAsyncGenerator) u32 {
+        return self._next_calls.load(.monotonic);
+    }
+
+    fn getReturnCalls(self: *const FailingAsyncGenerator) u32 {
+        return self._return_calls.load(.monotonic);
+    }
+
+    pub fn next(self: *FailingAsyncGenerator, _: FallibleArg) ?u32 {
+        return self._next_calls.fetchAdd(1, .monotonic) + 1;
+    }
+
+    pub fn ret(self: *FailingAsyncGenerator, _: FallibleArg) void {
+        _ = self._return_calls.fetchAdd(1, .monotonic);
+    }
+};
+
+/// napi-rs's reproduction of its issue #3119 (an async generator under GC).
+pub const CounterRepro = struct {
+    _current: u32 = 0,
+    _max: u32,
+
+    pub const napi_iterator = .async;
+    pub const napi_members = .{ .iterate = .{ .symbol = .async_iterator } };
+
+    pub fn init(max: u32) CounterRepro {
+        return .{ ._max = max };
+    }
+
+    pub fn next(self: *CounterRepro) ?u32 {
+        const current = self._current;
+        self._current += 1;
+        return if (current >= self._max) null else current;
+    }
+
+    /// napi-rs's `[Symbol.asyncIterator]()` returns an object of its own
+    /// with enumerable `next` / `return` / `throw` (the instance's, bound to
+    /// it); napi-zig's returns the instance, so this one is by hand.
+    pub fn iterate(_: *CounterRepro, this: napi.This) !Value {
+        const env = this.value.env;
+        const iterator = try newObject(env);
+        inline for (.{ "next", "return", "throw" }) |name| {
+            const method = try this.value.get(name);
+            try iterator.set(name, try (try method.get("bind")).call(method, .{this.value}));
+        }
+        const self_fn = try (try global(env, "Function")).call(null, .{@as([]const u8, "return this")});
+        var symbol: c.napi_value = null;
+        try env.check(c.napi_get_named_property(env.raw, (try global(env, "Symbol")).raw, "asyncIterator", &symbol));
+        try env.check(c.napi_set_property(env.raw, iterator.raw, symbol, self_fn.raw));
+        return iterator;
+    }
+};
