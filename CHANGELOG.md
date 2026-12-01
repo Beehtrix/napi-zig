@@ -14,7 +14,8 @@ what the version number covers.
   extended, which was a compile error. A plain class that extends a
   generator class inherits its protocol (the base's hooks run on the
   embedded base; the prototype chain reaches `Iterator.prototype` through
-  the base's). A generator class that extends a plain class has `next`,
+  the base's; a `next` or `throw` method of its own is a compile error, as
+  it would replace the inherited member). A generator class that extends a plain class has `next`,
   `return`, `throw` and `[Symbol.iterator]()` / `[Symbol.asyncIterator]()`
   on its own prototype, whose parent is the base's prototype - a
   prototype has one parent and `instanceof Base` must hold - so

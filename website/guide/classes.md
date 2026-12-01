@@ -582,7 +582,9 @@ countdown.reads                        // 3
 
 - **A plain class extending a generator class** inherits the protocol: the
   base's hooks run on the embedded base, and the prototype chain reaches
-  `Iterator.prototype` through the base's, so the helpers work too.
+  `Iterator.prototype` through the base's, so the helpers work too. A
+  `next` or `throw` method of its own would replace the inherited member,
+  so it is a compile error: make the class a generator class instead.
 - **A generator class extending a plain class** has `next`, `return`,
   `throw` and `[Symbol.iterator]()` on its own prototype, whose parent is
   the base's prototype: a prototype has one parent, and `instanceof Base`
