@@ -27,6 +27,11 @@ what the version number covers.
   missing one came through as `undefined` and failed with an unrelated
   type error. Like a `[N]T`, a tuple now takes an array of exactly its
   length, else `TypeError: expected an array of length 2, got length 3`.
+- **`f32` parameters overflowed to `Infinity`** (#20). A finite number
+  beyond the range of `f32` (`1e39`) became `Infinity` without a word.
+  It now throws `RangeError: 1e39 does not fit in f32`, as an integer
+  out of range does; NaN and the infinities still pass unchanged (also
+  for `f16`).
 
 ### Changed
 

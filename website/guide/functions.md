@@ -28,8 +28,10 @@ addon.sum(1)                  // TypeError (missing argument)
 ```
 
 Arguments are always checked: integer parameters reject non-integers and
-out-of-range values instead of truncating them, and the error says what
-was expected. (Examples on this page come from
+out-of-range values instead of truncating them, an `f32` parameter refuses
+a finite number beyond its range (`RangeError: 1e39 does not fit in f32`)
+instead of turning it into `Infinity`, and the error says what was
+expected. (Examples on this page come from
 [`examples/basic`](https://github.com/hunghg255/napi-zig/tree/main/examples/basic),
 whose tests check them.)
 

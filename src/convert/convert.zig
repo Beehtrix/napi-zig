@@ -484,7 +484,15 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
         .float => {
             var result: f64 = 0;
             if (c.napi_get_value_double(env.raw, value, &result) != .ok) return mismatch(env, value, "number");
-            return @floatCast(result);
+            const narrowed: T = @floatCast(result);
+            // A finite number too large for a narrower float would become
+            // an infinity; NaN and the infinities themselves pass (#20).
+            if (comptime @typeInfo(T).float.bits < 64) {
+                if (std.math.isInf(narrowed) and std.math.isFinite(result)) {
+                    return env.throw(.range_error, "{e} does not fit in " ++ @typeName(T), .{result});
+                }
+            }
+            return narrowed;
         },
         .optional => |o| {
             const t = try env.typeOf(value);

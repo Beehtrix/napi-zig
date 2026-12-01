@@ -36,6 +36,22 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.average([1, 'x']), TypeError)
   })
 
+  test('f32 refuses finite numbers beyond its range (#20)', () => {
+    assert.equal(addon.toF32(0.1), Math.fround(0.1))
+    const max = 3.4028234663852886e38
+    assert.equal(addon.toF32(max), max)
+    assert.equal(addon.toF32(-max), -max)
+    // (Rounds to the largest f32, not to Infinity.)
+    assert.equal(addon.toF32(3.4028235e38), max)
+    assert.throws(() => addon.toF32(1e39), { name: 'RangeError', message: '1e39 does not fit in f32' })
+    assert.throws(() => addon.toF32(-1e39), { name: 'RangeError', message: '-1e39 does not fit in f32' })
+    assert.throws(() => addon.toF32(Number.MAX_VALUE), { name: 'RangeError', message: /does not fit in f32$/ })
+    assert.equal(addon.toF32(Infinity), Infinity)
+    assert.equal(addon.toF32(-Infinity), -Infinity)
+    assert.ok(Number.isNaN(addon.toF32(NaN)))
+    assert.equal(addon.toF32(1e-50), 0)
+  })
+
   test('bool', () => {
     assert.equal(addon.negate(true), false)
     assert.throws(() => addon.negate(1), { name: 'TypeError', message: /expected boolean, got number/ })

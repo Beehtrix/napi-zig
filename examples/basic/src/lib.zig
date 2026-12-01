@@ -36,6 +36,11 @@ pub fn halveI64(value: i64) i64 {
     return @divTrunc(value, 2);
 }
 
+/// The nearest `f32`; a finite number beyond its range is a `RangeError`.
+pub fn toF32(value: f32) f32 {
+    return value;
+}
+
 pub fn factorial(n: u32) u128 {
     var result: u128 = 1;
     var i: u128 = 2;
