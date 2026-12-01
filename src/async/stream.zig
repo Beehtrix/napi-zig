@@ -118,7 +118,10 @@
 //! abandoned one is collected and `deinit` runs. While a step runs (or is
 //! parked), the side it will settle is held strongly: whoever waits on it
 //! (a reader, a writer, a pipeline) may be reachable only through the
-//! stream. So a concurrent duplex whose `next` or `write` waits - like a
+//! stream. The two sides of a duplex keep each other alive: a read
+//! waiting for a write's output, or a write waiting for a read, may be
+//! reachable only through the side that will make it progress.
+//! So a concurrent duplex whose `next` or `write` waits - like a
 //! socket with a read pending - stays alive until that call returns or is
 //! woken: end it with `close`, `cancel` or `abort` rather than dropping
 //! it. A blocking step also keeps its pool thread, so keep fewer of them
@@ -447,6 +450,14 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                 box.refs -= 1;
                 return err;
             };
+            // Each side keeps the other alive: a promise pending on one
+            // side may only be settled by a step the other side starts (a
+            // pull waiting for a write's output, a write waiting for its
+            // turn behind a read), so a side reachable only through such a
+            // promise must live as long as the other side can still start
+            // one. The two still go together once neither is reachable.
+            try env.check(c.napi_set_named_property(env.raw, sink, "__napiZigPeer", source));
+            try env.check(c.napi_set_named_property(env.raw, source, "__napiZigPeer", sink));
             const readable = try construct(env, global, "ReadableStream", source, readable_hwm);
 
             const pair = try env.createObject();
@@ -653,8 +664,11 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
                     w.discard();
                 }
             }
-            unroot(env, box, lane);
+            // The next step is started while this one's side is still held:
+            // starting it allocates, so it may collect, and its side may be
+            // reachable only through this one (see `root`).
             schedule(env, box);
+            if (!box.busy.contains(lane)) unroot(env, box, lane);
             box.release(env);
         }
 
@@ -732,6 +746,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         /// weakly again, so an abandoned one is collectable. (The abort
         /// step settles `napi_deferred`s, which are roots of their own.)
         fn root(env: Env, box: *Box, lane: Lane) void {
+            if (box.rooted.contains(lane)) return;
             const ref = rootOf(box, lane) orelse return;
             if (derefWeak(env, ref) == null) return;
             if (c.napi_reference_ref(env.raw, ref, null) == .ok) box.rooted.insert(lane);

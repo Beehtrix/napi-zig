@@ -7,6 +7,18 @@ what the version number covers.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A duplex could hang when one side was collected.** A promise pending
+  on one side of a `napi.Duplex` (a read waiting for a write's output, a
+  write waiting for its turn behind a read) is settled by a step started
+  from the other side, but only the side of the step in flight was held,
+  so a garbage collection in between could take the waiting side - and
+  everything awaiting it - and the promise never settled (seen as rare
+  timeouts under Bun with the threaded WebAssembly build). The two
+  underlying objects now hold each other, and the next step starts before
+  the last one's side is let go.
+
 ## [1.10.0]
 
 ### Added

@@ -202,7 +202,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     controllers are held weakly, so an abandoned stream is collectable.
     While a step runs, though, the side it will settle is held strongly
     (from 1.4): whoever awaits a stream may be reachable only through it,
-    and must not be collected mid-step.
+    and must not be collected mid-step; the next step starts before the
+    last one's side is let go. The two underlying objects of a duplex
+    hold each other: a promise pending on one side may only be
+    settled by a step the other side starts - a pull waiting for a
+    write's output, a write waiting behind a read - and whoever awaits
+    it may be reachable through nothing else.
 14. **Receivers are checked where the host does not.** V8 under Node.js
     rejects a foreign `this` before a class method's callback runs; Bun,
     Deno and emnapi do not. Registration notes which kind of host it is
