@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, runtime } from '../load.mjs'
+import { addon, runtime, wasm } from '../load.mjs'
 
 describe('Async(T)', () => {
   test('returns a promise resolved from a worker thread', async () => {
@@ -57,7 +57,8 @@ describe('Async(T)', () => {
     assert.match(err.stack, /async\.test\.mjs:\d+/)
     // (JavaScriptCore inlines the function, or drops its frame in a tail call.)
     if (runtime !== 'bun') assert.match(err.stack, /startShouting/)
-    assert.match(err.stack, /^Error: NothingToShout\n {4}at /)
+    // (JavaScriptCore's own stacks, as under emnapi in Bun, are frames only.)
+    if (!(runtime === 'bun' && wasm)) assert.match(err.stack, /^Error: NothingToShout\n {4}at /)
   })
 
   test('a rejection thrown by JS keeps its own stack (1.10)', async () => {

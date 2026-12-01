@@ -130,6 +130,8 @@ pub const Task = struct {
     /// An `Error` made as the task started (1.10): the JS frames of the
     /// call, for a rejection that has none of its own (see `withCallerStack`).
     caller_stack: c.napi_ref = null,
+    /// The rejection is a Zig error of the work function, made by `settle`.
+    zig_error: bool = false,
     signal_ref: c.napi_ref = null,
     listener_ref: c.napi_ref = null,
     /// Threaded WebAssembly only: how the task's thread reports back.
@@ -381,10 +383,13 @@ pub const Task = struct {
     /// the result) has no frames: it gets those of the call that started
     /// the task, so that the rejection says where it came from. An error
     /// that has frames of its own - thrown by JS, such as the value of a
-    /// `napi.Outcome` or `signal.reason` - is left alone. Best effort: on
+    /// `napi.Outcome` or `signal.reason` - is left alone. On WebAssembly
+    /// every error has frames (emnapi makes them in JS), so there only a
+    /// Zig error of the work function gets the caller's. Best effort: on
     /// any failure the rejection goes out as it is.
     fn withCallerStack(task: *Task, env: Env, rejection: c.napi_value) c.napi_value {
         if (task.caller_stack == null) return rejection;
+        if (config.is_wasm and !task.zig_error) return rejection;
         var is_error = false;
         if (c.napi_is_error(env.raw, rejection, &is_error) != .ok or !is_error) return rejection;
         const arena = (task.arena orelse return rejection).allocator();
@@ -399,13 +404,7 @@ pub const Task = struct {
         const own_value = try err.get("stack");
         const own = switch (try own_value.typeOf()) {
             .string => try own_value.as([]const u8, arena),
-            // Bun leaves `stack` out of an error made with no JS running:
-            // start it as V8 does, with the error's `toString()`.
-            .undefined => blk: {
-                var text: c.napi_value = null;
-                try env.check(c.napi_coerce_to_string(env.raw, rejection, &text));
-                break :blk try (Value{ .env = env, .raw = text }).as([]const u8, arena);
-            },
+            .undefined => "",
             else => return,
         };
         var caller_raw: c.napi_value = null;
@@ -413,12 +412,22 @@ pub const Task = struct {
         const caller_value = try (Value{ .env = env, .raw = caller_raw }).get("stack");
         if (try caller_value.typeOf() != .string) return;
         const caller = try caller_value.as([]const u8, arena);
-        // A stack is the error's `toString()` ("Error" for the capture)
-        // followed by "\n    at ..." frames (V8; Bun writes the same for
-        // errors made through Node-API). Anything else is left alone.
-        if (!std.mem.startsWith(u8, caller, "Error\n    at ")) return;
-        if (std.mem.indexOf(u8, own, "\n    at ") != null) return;
-        try err.set("stack", try std.mem.concat(arena, u8, &.{ own, caller["Error".len..] }));
+        // V8 starts a stack with the error's `toString()` ("Error" for the
+        // capture), then "\n    at ..." frames; Bun writes the same for
+        // errors made through Node-API, but no `stack` at all for one made
+        // with no JS running. JavaScriptCore's own stacks (Bun running
+        // emnapi) are frames only, "fn@file:line:column".
+        const v8_style = std.mem.startsWith(u8, caller, "Error\n");
+        if (!config.is_wasm) {
+            // Natively, an error made as the task settles has no frames.
+            if (!v8_style or std.mem.indexOf(u8, own, "\n    at ") != null) return;
+        } else if (!v8_style) {
+            return err.set("stack", caller);
+        }
+        var header: c.napi_value = null;
+        try env.check(c.napi_coerce_to_string(env.raw, rejection, &header));
+        const text = try (Value{ .env = env, .raw = header }).as([]const u8, arena);
+        try err.set("stack", try std.mem.concat(arena, u8, &.{ text, caller["Error".len..] }));
     }
 };
 
@@ -650,6 +659,7 @@ pub fn Async(comptime T: type) type {
                     if (job.result) |value| {
                         return .{ .resolved = try convert.toJs(env, value) };
                     } else |err| {
+                        task.zig_error = true;
                         return .{ .rejected = try env.createZigError(err) };
                     }
                 }
