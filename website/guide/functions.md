@@ -129,7 +129,9 @@ addon.dot([1, 2], [3, 4, 5])    // TypeError: the length is checked
 ## Optionals
 
 `?T` is `T | null` and also accepts `undefined`; trailing optional
-parameters may be left out.
+parameters may be left out. A function type is parenthesized in a union
+or an array: `?napi.Function(fn (i32) i32)` is `((arg0: number) =>
+number) | null`.
 
 ```zig
 pub fn orDefault(value: ?i32, fallback: ?i32) i32 {

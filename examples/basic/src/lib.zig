@@ -355,6 +355,23 @@ pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u
     return f.callAlloc(alloc, .{"hello from zig"});
 }
 
+/// `f(value)`, or `value` itself without a function: an optional function
+/// type is parenthesized in the `.d.ts` (`((arg0: number) => number) |
+/// null`), or `null` would be read as part of its result.
+pub fn applyOr(value: i32, f: ?napi.Function(fn (i32) i32)) !i32 {
+    const func = f orelse return value;
+    return func.call(.{value});
+}
+
+/// Applies each function in turn, skipping the nulls.
+pub fn applyAll(value: i32, fs: []const ?napi.Function(fn (i32) i32)) !i32 {
+    var result = value;
+    for (fs) |f| if (f) |func| {
+        result = try func.call(.{result});
+    };
+    return result;
+}
+
 /// `array.length` through `napi.Value` (any other value fails the
 /// Node-API call, which reports its own message).
 pub fn arrayLength(value: napi.Value) !u32 {

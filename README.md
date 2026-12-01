@@ -155,7 +155,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (kiểm tra độ dài) |
 | tuple `struct { A, B }` | `[A, B]` |
-| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua) |
+| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua; kiểu hàm được đặt trong ngoặc: `((arg0: A) => R) \| null`) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
 | `enum` | union chuỗi: `'red' \| 'green'`; enum non-exhaustive (`_`) thêm `\| number`: giá trị không có tên là số (1.12.1) |

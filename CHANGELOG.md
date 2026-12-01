@@ -15,6 +15,13 @@ what the version number covers.
   record with an `inherited` entry (and a value there that did not convert
   failed the call). Only the object's own enumerable string keys are read
   now, as documented - what `Object.keys` lists.
+- **`.d.ts`: optional function types took `null` into their result**
+  (#17). `?napi.Function(fn (i32) i32)` was declared `(arg0: number) =>
+  number | null`, which TypeScript reads as a function returning
+  `number | null`, so passing `null` failed under `tsc --strict`; the same
+  held for arrays of optional functions and for `napi.Typed` function
+  types. A function type that is a member of a union is now
+  parenthesized: `((arg0: number) => number) | null`.
 
 ## [1.13.0]
 

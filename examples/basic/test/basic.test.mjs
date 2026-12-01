@@ -273,6 +273,13 @@ describe('raw values and callbacks', () => {
     assert.equal(addon.bigFromCallback(() => 2n ** 60n), 2n ** 60n)
   })
 
+  test('optional callbacks and arrays of them (#17)', () => {
+    assert.equal(addon.applyOr(1, (x) => x + 1), 2)
+    assert.equal(addon.applyOr(1, null), 1)
+    assert.equal(addon.applyOr(1), 1)
+    assert.equal(addon.applyAll(1, [(x) => x * 2, null, (x) => x + 1]), 3)
+  })
+
   test('failed Node-API calls report the host\'s message', () => {
     assert.equal(addon.arrayLength([1, 2, 3]), 3)
     const notArray = wasm ? /^An array was expected \(napi_array_expected\)$/ : /^An array was expected$/

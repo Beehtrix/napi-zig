@@ -44,6 +44,12 @@ export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
 export const mapped: number[] = addon.mapInts([1, 2], (value: number, index: number) => value + index)
 export const upper: string = addon.callWithGreeting((text) => text.toUpperCase())
 export const added: number = addon.makeAdder()(2, 3)
+// Optional function types and arrays of them (#17): `null` is the
+// argument, not the callback's result.
+export const applied: number = addon.applyOr(1, (x) => x + 1) + addon.applyOr(1, null) + addon.applyOr(1)
+export const appliedAll: number = addon.applyAll(1, [(x) => x * 2, null, (x: number) => x + 1])
+// @ts-expect-error a callback must return a number, not null
+addon.applyOr(1, () => null)
 export const level: addon.Level = addon.levelOf(addon.levelNumber(7))
 export const levelName: 'low' | 'high' | number = addon.levelNumber('high')
 export const anything: unknown = addon.makeObject('key', Symbol('value'))
