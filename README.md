@@ -101,7 +101,7 @@ xem [docs/API.md](docs/API.md#supported-versions)).
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.2
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -113,7 +113,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.2
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
 ```
 
 `build.zig`:
@@ -427,7 +427,7 @@ pub fn next(self: *Inbox, alloc: Allocator, waker: napi.Waker) !napi.Poll(?[]con
 bước đọc trước (`read_ahead`) đang chờ thì được thu gom. Ví dụ: `Feed` trong
 `examples/async`.
 
-**`throw()` (1.12).** `it.throw(err)` của một `AsyncIterator`: nếu `Iter` có
+**`throw()` (1.12; ổn định từ 1.13).** `it.throw(err)` của một `AsyncIterator`: nếu `Iter` có
 hook `pub fn throw(self: *Iter, [alloc,] thrown: napi.Captured) ...` thì hook
 chạy trên pool như một bước (theo thứ tự sau các `next()` trước nó) và trả về
 một phần tử (`?Item`: iterator chạy tiếp), `null` (kết thúc), lỗi, hoặc
@@ -485,12 +485,16 @@ gọi hook nữa, `return(v)` trả `{ value: v, done: true }`, `throw(e)` ném 
 `this`, hook chạy trên thread pool lần lượt từng bước theo thứ tự gọi - đúng
 cơ chế của `napi.AsyncIterator` (`next` có thể nhận `napi.Waker` và trả
 `napi.Poll`); tham số của hook được chuyển đổi trên thread JS (không được là
-`napi.Value`; `napi.Captured` giữ giá trị JS bất kỳ). Trong lúc một bước chạy,
+`napi.Value`; `napi.Captured` giữ giá trị JS bất kỳ); từ 1.13 prototype kế thừa
+`%AsyncIteratorPrototype%` (lấy qua async iterator của `ReadableStream`, không
+chạy script; runtime không có thì không kế thừa gì). Trong lúc một bước chạy,
 instance được giữ sống, nhưng các method khác của nó có thể chạy đồng thời trên
 thread JS: phần dùng chung phải qua atomic hoặc khoá. `.d.ts`: class
 `implements Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>` (bỏ `implements` khi
 `ret` nhận kiểu khác giá trị cuối) với các member của giao thức. Generator class
-không dùng được với `napi_extends` (class con JS thì được). Ví dụ: `Fib`,
+không dùng được với `napi_extends` (class con JS thì được): box của class dẫn
+xuất có bố cục khác, và một prototype chỉ có một cha nên không thể vừa kế thừa
+class gốc vừa kế thừa `Iterator.prototype`. Ví dụ: `Fib`,
 `Letters` trong `examples/class`, `Inbox` trong `examples/async`.
 
 ### Stream: Sink và Duplex
@@ -714,6 +718,10 @@ pub fn search(data: []const u8, signal: ?napi.AbortSignal) napi.Async(usize) {
 ```
 
 Khi signal abort, Promise reject với `signal.reason`; task còn trong hàng đợi sẽ không chạy.
+Nếu signal abort khi hàm work đã chạy xong nhưng kết quả chưa được chuyển sang
+JS, kết quả bị bỏ và được giải phóng (từ 1.13; trước đó bị rò rỉ): `napi.External`,
+`napi.OwnedBuffer`, `napi.ExternalString`, iterator/stream (`deinit`), instance
+class trả theo giá trị (`deinit`), kể cả khi nằm trong struct, mảng, optional.
 
 **Task chờ mà không giữ thread (1.7; ổn định từ 1.8).** Hàm work nhận thêm
 `napi.Waker` và trả `napi.Poll(T)` có thể trả `.pending` khi phải chờ một
@@ -780,9 +788,9 @@ pub fn inspect(v: napi.Value) ![]const u8 {   // truy cập thẳng Node-API khi
 
 **Handle tới giá trị native (1.8):** `napi.External(T)` đưa cho JS một handle
 mờ (không thuộc tính, không prototype) tới một `T` trên heap; JS chỉ có thể
-truyền lại nó. Handle gắn type tag theo `T`, nên external của kiểu khác (hay
-của addon khác) bị từ chối bằng `TypeError`; khi bị thu gom thì `T.deinit`
-chạy. `.d.ts` ghi `ExternalObject<'T'>`.
+truyền lại nó. Handle gắn type tag theo `T` và (từ 1.13) theo tên addon, nên
+external của kiểu khác hay của addon napi-zig khác - kể cả kiểu trùng tên - bị
+từ chối bằng `TypeError`; khi bị thu gom thì `T.deinit` chạy. `.d.ts` ghi `ExternalObject<'T'>`.
 
 ```zig
 pub fn cursorOpen(text: []const u8) !napi.External(Cursor) { return .create(.{ .text = ... }); }
@@ -801,6 +809,11 @@ pub const Primitive = napi.Typed(napi.Value, "string | number | boolean | null")
 pub fn describe(value: Primitive) ![]const u8 { ... value.value ... }       // describe(value: Primitive): string
 pub fn hexColor(alloc: Allocator, r: u8, g: u8, b: u8) !napi.Typed([]const u8, "`#${string}`") { ... }
 ```
+
+**Lỗi chuyển đổi chỉ ra vị trí (1.13):** giá trị sai kiểu nằm sâu trong một
+tham số được báo kèm đường dẫn tới nó: `lines[1].at.x: expected number, got
+string` (phần tử mảng/tuple `[i]`, field, `napi.Record` `.key`, `napi.Map`
+`["key"]`, tag và `value` của union). Không tốn gì khi chuyển đổi thành công.
 
 Kiểu riêng có thể tự định nghĩa cách chuyển đổi bằng `fromNapi` / `toNapi` /
 `napi_ts` (xem [ARCHITECTURE.md](ARCHITECTURE.md)). Toàn bộ C ABI có ở `napi.c`.
@@ -979,9 +992,9 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (của 1.12: generator class `napi_iterator`, `throw()` của
-`napi.AsyncIterator`; `napi-sys`, API typegen). Từ 1.12 `napi.ReadableStream`
-là ổn định; từ 1.11 `napi_union`, `napi_members` cho object thường, stack của nơi gọi
+**thử nghiệm** (generator class `napi_iterator` của 1.12, vì 1.13 còn đổi bản
+async; `napi-sys`, API typegen). Từ 1.13 `throw()` của `napi.AsyncIterator` là
+ổn định; từ 1.12 `napi.ReadableStream` là ổn định; từ 1.11 `napi_union`, `napi_members` cho object thường, stack của nơi gọi
 trong lỗi `napi.Async`, `napi.defineClass` / `napi.defineProperties` /
 `napi.Property` / `napi.bind` và `napi_init` là ổn định; từ 1.10
 `napi.ReadableStreamReader`, namespace,
@@ -1044,6 +1057,13 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.13: kết quả của task `napi.Async` bị abort sau khi hàm work
+chạy xong được giải phóng thay vì rò rỉ (#29); type tag của `napi.External`,
+iterator, stream và class gắn với tên addon, nên hai addon napi-zig từ chối
+handle của nhau kể cả với kiểu trùng tên (#30); lỗi chuyển đổi chỉ ra đường dẫn
+tới giá trị sai (`items[1].x: ...`, #31); generator class async kế thừa
+`%AsyncIteratorPrototype%`; `throw()` của `napi.AsyncIterator` lên mức ổn định.
 
 Đã xong trong 1.12: generator class (`napi_iterator = .sync` / `.async`:
 instance là iterator hay async iterator, có `next`/`return`/`throw` và
@@ -1141,10 +1161,9 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa generator class và `throw()` của `AsyncIterator` lên mức ổn định sau
-  một chu kỳ release CI xanh.
-- Generator class kế thừa nhau bằng `napi_extends`, và
-  `%AsyncIteratorPrototype%` cho bản async (cần chạy script).
+- Đưa generator class lên mức ổn định sau một chu kỳ release CI xanh.
+- Generator class kế thừa nhau bằng `napi_extends` (cần tìm trạng thái generator
+  qua thông tin class thay vì bố cục box).
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
 - Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
@@ -1195,7 +1214,12 @@ reflects over the root file's `pub` declarations at comptime:
   cancel rejects with its reason; `napi.Symbol`, `napi.WeakRef` and
   zero-copy `napi.ExternalString` cover the rest of the value model, and
   `napi.External(T)` (1.8) hands JS an opaque, type-tagged handle to a
-  native value (`ExternalObject<'T'>` in the `.d.ts`);
+  native value (`ExternalObject<'T'>` in the `.d.ts`; from 1.13 the tag
+  includes the addon's name, so another napi-zig addon's handles are
+  refused even for a type of the same name); the result of a task whose
+  signal aborts after its work ran is released, not leaked (1.13);
+  conversion errors name the path to the failing value (1.13:
+  `lines[1].at.x: expected number, got string`);
   **`napi.ReadableStreamReader(T)`** (1.9) reads a JS `ReadableStream`
   handed in, a chunk at a time, from a polling `napi.Async` task - no
   thread waits for JS, the stream's own error comes back as itself, and
@@ -1204,15 +1228,16 @@ reflects over the root file's `pub` declarations at comptime:
   producer handed to JS as a `ReadableStream` that pulls it, with the
   stream's `highWaterMark` as backpressure (built with `new
   ReadableStream`, so Node.js 20 too); an async iterator's `throw()`
-  (1.12) goes to a `throw` hook (the value as a `napi.Captured`) or ends
+  (1.12; stable from 1.13) goes to a `throw` hook (the value as a `napi.Captured`) or ends
   it, rejecting with the value itself,
 - **generator classes** (1.12): `pub const napi_iterator = .sync;` (or
   `.async`) makes a class's instances iterators (async iterators): the
   struct's `next` / `ret` / `throw` are hooks behind `next(value)`,
   `return(value)` and `throw(error)`, the prototype inherits
-  `Iterator.prototype` (so the iterator helpers work), and an async
-  generator's hooks run on the thread pool, one step at a time, like an
-  `AsyncIterator`'s,
+  `Iterator.prototype` (so the iterator helpers work; an async one's
+  inherits `%AsyncIteratorPrototype%` from 1.13, where the host's
+  `ReadableStream` leads to it), and an async generator's hooks run on
+  the thread pool, one step at a time, like an `AsyncIterator`'s,
 - structs marked `pub const napi_namespace = true;` (1.9) become nested
   objects (`export declare namespace` in the `.d.ts`; a namespace can also
   be a function),
@@ -1239,7 +1264,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.2
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
 npm install && npm run build && npm test
 ```
 
@@ -1286,7 +1311,9 @@ own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 `napi.BigInt`); generic classes exist only as exported instantiations (the
 shared interface is type-only and leaves out members it cannot generalize);
 `napi.Typed` is not checked against the value; a generator class cannot
-use `napi_extends`, and an async generator's other methods run on the JS
+use `napi_extends` (a derived class's box has another layout, and a
+prototype has one parent: it could not inherit both its base and
+`Iterator.prototype`), and an async generator's other methods run on the JS
 thread while a step runs on the pool (share state through atomics or a
 lock); a transform `Duplex`'s
 `next` must not wait for input its own writable side has yet to receive
@@ -1311,7 +1338,14 @@ are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.12: generator classes (`napi_iterator = .sync` /
+**Roadmap.** Done in 1.13: the result of a `napi.Async` task whose signal
+aborts after the work ran is released instead of leaked (#29); the type
+tags of `napi.External`, iterators, streams and classes include the
+addon's name, so two napi-zig addons refuse each other's handles even for
+types of the same name (#30); conversion errors name the path to the
+failing value (`items[1].x: ...`, #31); async generator classes inherit
+`%AsyncIteratorPrototype%`; `napi.AsyncIterator`'s `throw()` is stable.
+Done in 1.12: generator classes (`napi_iterator = .sync` /
 `.async`: instances that are iterators or async iterators, with `next` /
 `return` / `throw` and `[Symbol.iterator]` / `[Symbol.asyncIterator]`, a
 prototype inheriting `Iterator.prototype` for the helpers, and async hooks
@@ -1387,9 +1421,9 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
 `napi.Typed`, generic classes, static accessors. Next: promote
-generator classes and `AsyncIterator.throw()` after a release of green CI;
-generator classes with `napi_extends`, and `%AsyncIteratorPrototype%` for
-async ones (it takes running a script); bundler tests
+generator classes after a release of green CI; generator classes with
+`napi_extends` (finding the generator state through the class info
+rather than the box layout); bundler tests
 (Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
 esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
 need not write the waker bookkeeping.

@@ -42,7 +42,9 @@
 //!
 //! `pub const napi_iterator = .async;` makes instances async iterators
 //! instead: `next`, `return` and `throw` return promises and
-//! `[Symbol.asyncIterator]()` returns `this`. The hooks run on the thread
+//! `[Symbol.asyncIterator]()` returns `this`; the prototype inherits
+//! `%AsyncIteratorPrototype%` where the host's `ReadableStream` leads to it
+//! (1.13). The hooks run on the thread
 //! pool, one at a time and in the order they were requested, exactly like
 //! a `napi.AsyncIterator`'s `next`: they take `*Self`, then optionally an
 //! `Allocator`, a `napi.Waker` (`next`, which then returns

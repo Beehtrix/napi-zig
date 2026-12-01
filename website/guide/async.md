@@ -107,6 +107,12 @@ await addon.spin(1e12, AbortSignal.timeout(100))
 ```
 
 When the signal aborts, the promise rejects with `signal.reason` at once.
+If it aborts after the work function has returned but before the result is
+converted, the result is dropped and released (from 1.13; it leaked
+before): externals, `napi.OwnedBuffer` / `napi.ExternalString` data,
+iterator and stream states and class instances returned by value get their
+`deinit`, wherever they sit in the result (struct fields, arrays, slices,
+optionals, unions).
 The injected parameters of a work function - `std.mem.Allocator`,
 `napi.CancelToken`, `napi.Waker` - come first and take no
 argument from `spawn`'s tuple.
