@@ -5,6 +5,58 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.12.1]
+
+### Fixed
+
+- **Class accessors could crash on Node.js with a foreign receiver.** V8
+  checks the receiver of a class method before native code runs, but not
+  of a getter or setter, and napi-zig skipped its own type-tag check on
+  Node.js for both. An object wrapped by another addon, handed to a field
+  accessor or a `napi_accessors` getter or setter (directly, or with
+  `Object.setPrototypeOf`), was read as a napi-zig instance and crashed
+  the process. Accessor receivers are now always type-checked (a
+  `TypeError`); methods keep the fast path.
+- **`napi-zig build --all` published binaries tuned to the build
+  machine.** The host platform was built for Zig's `native` target, so
+  the template CI's linux-x64 package used the runner's CPU features
+  (AVX-512) and libc. With `--target` or `--all` every target, the host's
+  included, now gets an explicit triple (baseline CPU, glibc 2.28 for
+  `*-gnu`); a plain `napi-zig build` stays native for local development.
+- **`napi.Function(...).call` crashed for return types that allocate.**
+  Every type with its own `fromNapi` was treated as allocation-free, so
+  `call` handed `napi.Record`, `napi.Map`, `napi.Bytes`, `napi.Typed` of
+  an allocating type and user hook types an undefined allocator. Those
+  now need `callAlloc` (a compile error points to it); a hook type whose
+  `fromNapi` never allocates can say so with `pub const napi_no_arena =
+  true;`, as napi-zig's own handles (`napi.Value`, `napi.Function`,
+  `napi.BigInt`, `napi.Date`, `napi.External`, buffer views...) do.
+- **Failed Node-API calls lost their message.** `Env.check` asked whether
+  an exception was pending before reading the last error info, which that
+  call clears, so every failure threw "Node-API call failed" instead of
+  e.g. "An array was expected" or "A bigint was expected" (Node.js, Bun,
+  Deno). On WebAssembly, which cannot read the error info, the message is
+  now Node.js's text for the status followed by the status, e.g. "An
+  array was expected (napi_array_expected)".
+- **Deno: bigints wider than 128 bits converted to wrong values.** An
+  `i128` / `u128` parameter given e.g. `2n ** 130n` read `0n` on Deno,
+  which does not report the words a bigint needs when the buffer is short.
+  The width is now queried first: a `RangeError` on every runtime.
+- **A non-exhaustive enum value without a name panicked.** Returning such
+  a value aborted the process in `@tagName`. Unnamed values of a
+  non-exhaustive enum (`enum(u8) { a, b, _ }`) now cross as their integer
+  in both directions, named ones as strings as before; the `.d.ts` type
+  is `'a' | 'b' | number`.
+- **The CLI did not start on Node.js 18 and 20 before 20.15** (it
+  imported `zlib.crc32`), although `engines` says `>=18.17`. It computes
+  CRC-32 itself now. README, `docs/API.md` and CONTRIBUTING agree on the
+  supported versions (18.17 and later; CI runs 22, and 20 on Linux).
+- Release workflow: the verification job installs the test dependencies,
+  so the TypeScript and WebAssembly tests run instead of being skipped; a
+  manual run must start from the default branch; the publishing job pins
+  npm 11 instead of `npm@latest`; workflows default to read-only
+  permissions.
+
 ## [1.12.0]
 
 ### Added
