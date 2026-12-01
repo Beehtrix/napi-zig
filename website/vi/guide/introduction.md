@@ -77,10 +77,11 @@ kê phần **ổn định** (chỉ đổi ở bản major) và phần **thử ng
 thử nghiệm và lên mức ổn định sau một chu kỳ release CI xanh trên mọi hệ
 điều hành, runtime và trình duyệt.
 
-Trong 1.12, phần **thử nghiệm** gồm: generator class (`napi_iterator`),
-`throw()` của `napi.AsyncIterator`, module `napi-sys`, API Zig của
+Trong 1.13, phần **thử nghiệm** gồm: generator class (`napi_iterator`; 1.13
+còn đổi prototype của bản async), module `napi-sys`, API Zig của
 `napi.typegen` / `napi.convert`, `napi.Class(T)` và API lập trình của CLI.
-`napi.ReadableStream` lên mức ổn định từ 1.12. Lịch sử thay đổi:
+`throw()` của `napi.AsyncIterator` lên mức ổn định từ 1.13,
+`napi.ReadableStream` từ 1.12. Lịch sử thay đổi:
 [changelog](/changelog).
 
 ## Yêu cầu

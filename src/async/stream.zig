@@ -155,6 +155,15 @@ pub fn Sink(comptime S: type) type {
         pub const Chunk = E.In;
         pub const napi_ts = .{ .writable_stream = Chunk };
 
+        /// Runs `S.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(S, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             return E.create(env, self.state, self.high_water_mark, 0);
         }
@@ -193,6 +202,15 @@ pub fn Duplex(comptime D: type) type {
         pub const In = E.In;
         pub const Out = E.Out;
         pub const napi_ts = .{ .duplex = .{ In, Out } };
+
+        /// Runs `D.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(D, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             return E.create(env, self.state, self.writable_high_water_mark, self.readable_high_water_mark);
@@ -403,14 +421,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             }
         };
 
-        const sink_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d736e6b, // "napi-snk"
-            .upper = std.hash.Wyhash.hash(4, @typeName(T)),
-        };
-        const source_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d737263, // "napi-src"
-            .upper = std.hash.Wyhash.hash(5, @typeName(T)),
-        };
+        const sink_tag: c.napi_type_tag = config.typeTag(0x6e6170692d736e6b, @typeName(T)); // "napi-snk"
+        const source_tag: c.napi_type_tag = config.typeTag(0x6e6170692d737263, @typeName(T)); // "napi-src"
 
         pub fn create(env: Env, state: T, writable_hwm: u32, readable_hwm: u32) Error!c.napi_value {
             const box = try config.allocator.create(Box);

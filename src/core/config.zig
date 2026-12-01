@@ -16,6 +16,17 @@ pub const dynamic_host: bool = build_options.dynamic_host;
 /// find Node-API by scanning the loaded modules (Windows).
 pub const dynamic_host_scan: bool = build_options.dynamic_host_scan;
 
+/// Mixed into the type tags of `napi.External`, iterators and streams so
+/// that another napi-zig addon's handles are refused (1.13): a hash of the
+/// addon's name (`addAddon`'s `.name`).
+pub const image_id: u64 = if (@hasDecl(build_options, "image_id")) build_options.image_id else 0;
+
+/// A type tag of this addon image: `lower` names the kind of handle,
+/// `name` the Zig type behind it.
+pub fn typeTag(comptime lower: u64, comptime name: []const u8) @import("napi-sys").napi_type_tag {
+    return .{ .lower = lower, .upper = std.hash.Wyhash.hash(image_id, name) };
+}
+
 /// The Node-API version reported to Node.js.
 pub const napi_version: i32 = build_options.napi_version;
 

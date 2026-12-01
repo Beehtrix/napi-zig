@@ -137,7 +137,7 @@ pub fn next(self: *FeedReader, alloc: std.mem.Allocator, waker: napi.Waker) !nap
 collected even with a read-ahead step parked. The waker is valid until the
 iterator's `deinit` returns. See `Feed` in `examples/async`.
 
-### `throw()` <Badge type="warning" text="experimental, 1.12" />
+### `throw()`
 
 `it.throw(err)` ends the iteration and rejects with `err` itself, unless
 `Iter` has a `throw` hook, which runs as a step and answers with an item, the

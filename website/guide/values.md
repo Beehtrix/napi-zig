@@ -57,6 +57,11 @@ addon.cursorNext(cursor)            // null
 addon.cursorNext(addon.tallyNew())  // TypeError: expected an External(Cursor)
 ```
 
+The tag also carries the addon (from 1.13, a hash of the name given to
+`addAddon`), so another napi-zig addon's `ExternalObject<'Cursor'>` is
+refused too, even though its type has the same name. Two addons built from
+the same source under different names refuse each other's handles.
+
 Use an External when JS should hold native state but never look inside it;
 use a [class](/guide/classes) when JS should call methods on it.
 `External(T).init(value)` makes one without a heap allocation of your own;

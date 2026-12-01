@@ -488,10 +488,15 @@ fib.next()                    // { done: true }
   [`AsyncIterator`](/guide/streams#async-iterators) (`next` may take a
   `napi.Waker` and return `napi.Poll`). Other methods can run on the JS
   thread while a step runs, so share state through atomics or a lock (see
-  `Inbox` in `examples/async`).
+  `Inbox` in `examples/async`). From 1.13 the prototype inherits
+  `%AsyncIteratorPrototype%`, found through a `ReadableStream`'s async
+  iterator without running a script (where the runtime has none, it
+  inherits nothing).
 - The `.d.ts` declares `implements Iterator<Y, R, N>` /
   `AsyncIterator<Y, R, N>` and the protocol members.
-- A generator class cannot use `napi_extends` (JS subclasses work).
+- A generator class cannot use `napi_extends` (JS subclasses work): a
+  derived class's instance has another layout, and a prototype that
+  extends a base cannot also inherit `Iterator.prototype`.
 
 ## Classes defined at run time
 

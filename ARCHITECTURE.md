@@ -50,7 +50,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
 | `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
 | **`src/convert/`** | |
-| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. |
+| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. `atPath` (1.13): a nested conversion that failed prefixes the path to the value to its error. `discard` (1.13): releases what a value that will never reach JS owns. |
 | `convert/utf8.zig` | UTF-8 -> Latin-1 / UTF-16 transcoding (with validation) for `Env.createString`, which picks the form the engine copies fastest. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
 | `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
@@ -62,7 +62,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/external.zig` | `External(T)`: a heap value behind a Node-API external, type-tagged with `T` (1.8). |
 | `types/captured.zig` | `Captured` (any JS value held by a reference, sendable to other threads, released from any thread through a per-env queue) and `Outcome(T)` (returned or threw; rethrows as a result) (1.8). |
 | **`src/async/`** | |
-| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. A task records the caller's stack as it starts and gives it to a frameless rejection (1.10). |
+| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. A task records the caller's stack as it starts and gives it to a frameless rejection (1.10). A result the signal kept from being converted is `discard`ed (1.13). |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
@@ -104,6 +104,7 @@ pub fn fromNapi(env: Env, v: c.napi_value, arena: Allocator) Error!@This()
 pub fn toNapi(self: @This(), env: Env) Error!c.napi_value
 pub const napi_ts = .{ .literal = "..." };     // what typegen prints; also .promise = T, .function = fn (...) R
 pub fn napiAbandon(self: @This(), env: Env) void        // optional: release a resource if the call is aborted
+                                                        // (an argument, or an Async result never converted, 1.13)
 
 // binding/function.zig
 pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback
@@ -171,8 +172,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads,
    and an image loaded twice in one thread has two sets of classes. Type
-   tags (item 8) belong to the image, not the env, so such loads accept
-   each other's instances: same code, same layout, same thread.
+   tags (item 8) belong to the addon, not the env, so such loads accept
+   each other's instances: same code, same layout, same thread. (From
+   1.13 the addon's name is mixed into every tag - item 23 - so another
+   napi-zig addon's never match.)
 8. **Type-safe unwrapping.** Every wrapped object carries one napi-zig type
    tag and a header pointing to a static `ClassInfo`; passing a foreign
    object where a class is expected is a `TypeError`, never a bad pointer
@@ -189,6 +192,13 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     a 1 KiB buffer on the native stack before touching the arena, and the
     arena's heap memory is kept by the env for the next call (up to 1 MiB),
     so that large arguments do not map and unmap memory on every call.
+    The same goes for where a nested value failed (1.13): nothing tracks
+    the path on the way down; each container catches a failed element or
+    field and prefixes its step to the message of the `TypeError` /
+    `RangeError` on the way up (`items[1].x: ...`), and the env weakly
+    remembers the last error it gave a path, so that the next level
+    extends it rather than starting a new one. `zig build bench` measures
+    no difference on the success path.
     Strings are handed to the engine in the form it copies fastest: ASCII
     as Latin-1, large mostly-non-ASCII text transcoded to Latin-1 or UTF-16
     (`convert/utf8.zig`), the rest as UTF-8.
@@ -347,7 +357,14 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     its external with `T`'s type-name hash (`napi_type_tag_object` works
     on externals from Node-API 8), so another addon's external, a raw
     `napi_create_external` or an `External(U)` is refused before its
-    pointer is read.
+    pointer is read. A type name alone does not tell two napi-zig addons
+    apart (both may have a `Cursor`), so from 1.13 the hash is seeded with
+    `config.image_id`, a hash of the addon's name that `addAddon` passes
+    as a build option - deterministic, so builds stay reproducible, unlike
+    a random value, and the same on wasm, unlike the address of a static
+    (two wasm modules lay out their statics alike). Iterators, async
+    iterators, streams and class instances (whose header is checked too)
+    are tagged the same way.
 24. **A JS stream is read on demand, through the reply machinery (1.9).**
     `ReadableStreamReader` issues `reader.read()` only when `next` asks,
     as a thread-safe function call with a reply, so the JS side's queueing
@@ -430,9 +447,30 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     during a step never frees what the step uses. The prototype inherits
     `%IteratorPrototype%`, found as the prototype of an array iterator's
     prototype, so it also works where the `Iterator` global is missing
-    (Node.js 20). `%AsyncIteratorPrototype%` cannot be reached without
-    running a script, so async generator classes define
-    `[Symbol.asyncIterator]` themselves and inherit nothing.
+    (Node.js 20). `%AsyncIteratorPrototype%` has no such path through the
+    built-ins of the language without running a script - which a host may
+    forbid (a page's CSP blocks emnapi's `napi_run_script`) - so 1.12
+    inherited nothing; from 1.13 it is taken from the WHATWG streams, whose
+    standard makes it the prototype of the prototype of a
+    `ReadableStream`'s async iterator, checked to look the part, and
+    async generator classes still define `[Symbol.asyncIterator]`
+    themselves for hosts without it. Why not `napi_extends`: a generator
+    method finds its state from the value's address through the box of
+    the class that defined it, and an async generator's engine releases
+    the value through it too; a derived class's box has another layout
+    (the base's state would have to be found through the class info, at
+    the offset of the embedded base), and a generator that extends a class
+    could not also inherit `%IteratorPrototype%` - a prototype has one
+    parent. Not worth a second code path while JS subclasses work.
+32. **A result nobody converts is released (1.13).** A task's result
+    becomes JS only when it settles; when a signal aborts after the work
+    function returned, the promise rejects with the reason and the result
+    is dropped. `convert.discard` releases it the way a conversion would
+    have handed it over: `napiAbandon` (externals, owned buffers and
+    strings, iterator and stream states, references), a class value's
+    `deinit`, and a walk through the containers that can hold those. The
+    task knows a result exists (`produced`) because a polling work
+    function may have only returned `.pending`.
 
 ## Lifetimes
 
@@ -451,7 +489,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | Generator class instance (1.12) | as any class instance; an async one's value is released when the instance is collected and no step is in flight (a step holds the instance) |
 | `napi.ReadableStream(Iter)` state (1.11) | as an `AsyncIterator`'s; the stream holds the iterator until it closes, errors or is cancelled, and a pull waiting for a step holds the stream |
 | `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
-| `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)` |
+| `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)`; the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
 | Data bound with `napi.bind` (1.10) | its env is torn down (`D.deinit` then runs once) |
 
 ## Type mapping

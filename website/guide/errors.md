@@ -64,6 +64,40 @@ Arguments that do not convert never reach your function. napi-zig throws a
 | `echoEvent({ kind: 'nope' })` for a `napi_union` | `TypeError: invalid kind 'nope' for union Event` |
 | a `*Animal` parameter given another class | `TypeError` - never a bad pointer cast |
 
+When the value that fails is nested inside an argument, the message starts
+with the path to it (1.13): `[i]` for an element of an array, slice or
+tuple, the property name for a struct field, a `napi.Record` entry or a
+union's tag / `value`, and `["key"]` (or `[entry i]`) for a `napi.Map`
+value:
+
+```zig
+pub const Drawing = struct {
+    lines: []const Line = &.{},
+    shapes: []const Shape = &.{},
+    events: []const Event = &.{},
+    layers: napi.Record([]const Point) = .{ .entries = &.{} },
+    weights: napi.Map([]const u8, [2]f64) = .{ .entries = &.{} },
+    span: struct { u32, Point } = .{ 0, .{ .x = 0, .y = 0 } },
+};
+
+pub const Line = struct { at: Point, to: Point };
+
+pub fn drawingSize(drawing: Drawing) u32 { ... }
+```
+
+| Call | Error |
+| --- | --- |
+| `drawingSize({ lines: [line, { at: { x: 'a', y: 0 }, to }] })` | `TypeError: lines[1].at.x: expected number, got string` |
+| `drawingSize({ lines: [line, { at }] })` | `TypeError: lines[1]: missing property 'to' (Line)` |
+| `drawingSize({ span: [-1, point] })` | `RangeError: span[0]: -1 does not fit in u32` |
+| `drawingSize({ layers: { 'top layer': [{ x: 1 }] } })` | `` TypeError: layers["top layer"][0]: missing property 'y' (Point) `` |
+| `drawingSize({ weights: new Map([['b', [1, 'x']]]) })` | `TypeError: weights["b"][1]: expected number, got string` |
+| `drawingSize({ shapes: [{ type: 'circle', value: '1' }] })` | `TypeError: shapes[0].value: expected number, got string` |
+
+The path costs nothing when the conversion succeeds: it is added as the
+error unwinds. Only `TypeError`s and `RangeError`s get one; an exception a
+getter throws passes through unchanged.
+
 Results are checked too: a `u64` result outside the safe-integer range
 throws `RangeError: ... is not a safe integer; return a napi.BigInt or i128
 instead`.

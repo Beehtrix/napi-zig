@@ -5,6 +5,62 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.13.0]
+
+### Fixed
+
+- **`napi.Async` results leaked when the signal aborted after the work
+  ran** (#29). A task whose `AbortSignal` fired after its work function
+  had returned, but before the result was converted, rejected with the
+  reason and dropped the result without releasing it: a `napi.External`,
+  a `napi.OwnedBuffer` or anything else that owns memory leaked (an audit
+  saw 100 tasks made and 50 freed). Such a result is now released as a
+  conversion would have handed it over: `napi.External`, `OwnedBuffer` and
+  `ExternalString` free their memory, iterator and stream states and
+  class instances returned by value run their `deinit`, and optionals,
+  arrays, slices, plain structs, tuples and unions are walked for them. A
+  type with its own conversion can take part with the (experimental)
+  `napiAbandon` hook. `examples/async` counts allocations to check it.
+- **Two napi-zig addons accepted each other's handles** (#30). The type
+  tag of `napi.External(T)` came from `T`'s name alone, so two addons that
+  both had a `Cursor` accepted each other's externals and read them with
+  the wrong layout; iterators, async iterators and streams were tagged
+  the same way. Every tag now also carries the addon: `addAddon` passes a
+  hash of its `.name` (deterministic, so builds stay reproducible), and
+  the shared tag of class instances gets it too. The repository builds
+  `examples/basic` a second time as `basic_twin` and checks that each
+  refuses the other's handles. Addons built with the same name share
+  tags, as before; the `napi` module `build.zig` exports for addons wired
+  up without `addAddon` uses an empty name.
+
+### Changed
+
+- **Conversion errors name the failing element or field** (#31). A value
+  that fails to convert inside an argument now says where it is:
+  `lines[1].at.x: expected number, got string` instead of `expected
+  number, got string`. Elements of slices, arrays and tuples are `[i]`;
+  struct fields, `napi.Record` entries and a union's tag or `value` are
+  named (`["..."]` when not an identifier); `napi.Map` values are
+  `["key"]` / `[n]` (else `[entry i]`) and keys `[entry i].key`. Only the
+  `TypeError` / `RangeError` the conversion threw gets a path - a
+  top-level argument's message is unchanged, and so is an exception a
+  getter throws. Nothing is tracked on the way down: each level adds its
+  step as the failure unwinds, so successful conversions cost the same
+  (`zig build bench`: call overhead, objects in/out, array conversion and
+  nested objects within run-to-run noise).
+- **Async generator classes inherit `%AsyncIteratorPrototype%`.** It is
+  found without running a script, as the prototype of the prototype of a
+  `ReadableStream`'s async iterator (which the WHATWG streams standard
+  defines so; Node.js, Bun, Deno, Chromium, Firefox), and checked to look
+  the part; where it cannot be found the prototype inherits nothing, as in
+  1.12. `napi_extends` with generator classes stays a compile error: a
+  derived instance's box has another layout, through which the generator
+  state would have to be found, and a prototype with a base class cannot
+  also inherit `%IteratorPrototype%` (see ARCHITECTURE.md, item 31).
+- **Stable:** `throw()` on `napi.AsyncIterator` (1.12), unchanged.
+  Generator classes stay experimental for another release, since 1.13
+  changes the async flavour's prototype.
+
 ## [1.12.2]
 
 ### Changed

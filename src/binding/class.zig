@@ -338,12 +338,10 @@ const Header = struct {
     info: *const ClassInfo,
 };
 
-/// One tag for every object wrapped by this build of napi-zig; the class is
-/// then identified through the header. (A foreign object never has the tag.)
-const box_tag: c.napi_type_tag = .{
-    .lower = 0x6e6170692d7a6967, // "napi-zig"
-    .upper = std.hash.Wyhash.hash(1, @typeName(Header) ++ @typeName(ClassInfo)),
-};
+/// One tag for every object wrapped by this addon; the class is then
+/// identified through the header. (A foreign object never has the tag:
+/// another napi-zig addon's has another `config.image_id` mixed in, 1.13.)
+const box_tag: c.napi_type_tag = config.typeTag(0x6e6170692d7a6967, @typeName(Header) ++ @typeName(ClassInfo)); // "napi-zig"
 
 pub fn Class(comptime T: type) type {
     if (!isClass(T)) @compileError("napi: '" ++ @typeName(T) ++ "' is not a class (it needs fields and at least one pub fn)");
@@ -667,6 +665,14 @@ pub fn Class(comptime T: type) type {
         /// generator's engine calls this once its last step is over).
         pub fn destroyValue(env: Env, ptr: *T) void {
             destroy(env, @alignCast(@fieldParentPtr("value", ptr)));
+        }
+
+        /// Releases a value that was never wrapped (an `Async` result
+        /// whose task was aborted, 1.13): its `deinit`, as a collection
+        /// would.
+        pub fn discardValue(env: Env, value: T) void {
+            var copy = value;
+            deinitValue(T, env, &copy);
         }
 
         /// Runs the most derived `deinit` there is: a class without one

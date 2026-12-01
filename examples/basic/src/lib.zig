@@ -153,6 +153,24 @@ pub fn unitSquare() Shape {
     return .{ .square = 1 };
 }
 
+/// Nested input (1.13): a conversion error names the path to the value
+/// that failed, e.g. `lines[1].at.x: expected number, got string`.
+pub const Drawing = struct {
+    lines: []const Line = &.{},
+    shapes: []const Shape = &.{},
+    events: []const Event = &.{},
+    layers: napi.Record([]const Point) = .{ .entries = &.{} },
+    weights: napi.Map([]const u8, [2]f64) = .{ .entries = &.{} },
+    span: struct { u32, Point } = .{ 0, .{ .x = 0, .y = 0 } },
+};
+
+pub const Line = struct { at: Point, to: Point };
+
+/// How many values a drawing holds.
+pub fn drawingSize(drawing: Drawing) u32 {
+    return @intCast(drawing.lines.len + drawing.shapes.len + drawing.events.len + drawing.layers.entries.len + drawing.weights.entries.len);
+}
+
 /// An input event: `napi_union` keys it by `kind` and puts each payload's
 /// fields next to it (`{ kind: 'click', x: 1, y: 2 }`).
 pub const Event = union(enum) {

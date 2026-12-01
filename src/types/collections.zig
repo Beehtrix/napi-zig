@@ -32,9 +32,10 @@ pub fn Record(comptime T: type) type {
                 try env.check(c.napi_coerce_to_string(env.raw, key, &key));
                 var value: c.napi_value = null;
                 try env.check(c.napi_get_property(env.raw, raw, key, &value));
+                const name = try convert.fromJs([]const u8, env, key, arena);
                 entry.* = .{
-                    .key = try convert.fromJs([]const u8, env, key, arena),
-                    .value = try convert.fromJs(T, env, value, arena),
+                    .key = name,
+                    .value = convert.fromJs(T, env, value, arena) catch |err| return convert.atPath(env, err, .{ .field = name }),
                 };
             }
             return .{ .entries = entries };
@@ -80,9 +81,10 @@ pub fn Map(comptime K: type, comptime V: type) type {
             const entries = try arena.alloc(Entry, try pairs.len());
             for (entries, 0..) |*entry, i| {
                 const pair = try pairs.at(@intCast(i));
+                const key = try pair.at(0);
                 entry.* = .{
-                    .key = try (try pair.at(0)).as(K, arena),
-                    .value = try (try pair.at(1)).as(V, arena),
+                    .key = key.as(K, arena) catch |err| return convert.atPath(env, err, .{ .map_key = i }),
+                    .value = (try pair.at(1)).as(V, arena) catch |err| return convert.atPath(env, err, .{ .map_value = .{ .key = key.raw, .entry = i } }),
                 };
             }
             return .{ .entries = entries };

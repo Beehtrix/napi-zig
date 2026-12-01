@@ -71,7 +71,7 @@ pub const napi_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &Co
 | per-call arena (`Allocator` parameter, decoded strings and slices) | the result has been converted; for `Async(T)`, the promise settles |
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | class instance (`*T`) | its JS object is collected (`deinit` runs) |
-| `napi.External(T)` value | the external is collected (`T.deinit` runs) |
+| `napi.External(T)` value | the external is collected (`T.deinit` runs); in the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
 | `AsyncIterator` / `Sink` / `Duplex` / `ReadableStream` state | its JS objects are collected and no step is in flight (`deinit` runs on the JS thread) |
 | `ThreadsafeFunction` | every holder called `release()` |
 | `napi.Captured` | handed back to JS, or `deinit()` |
