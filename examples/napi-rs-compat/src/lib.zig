@@ -3303,3 +3303,82 @@ pub const GetterSetterWithClosures = struct {
 pub fn napi_init(env: Env, exports: Value) !void {
     try exports.set("NAPI_RS_SYMBOL", try napi.Symbol.forKey(env, "NAPI_RS_SYMBOL"));
 }
+
+// --- type tags (type-tag.spec) ------------------------------------------------------------
+// napi-zig tags every instance with its class and checks the tag for
+// receivers and arguments; only the error text is napi-rs's here.
+
+pub const TypeTagA = struct {
+    value: i32,
+
+    pub fn init(value: i32) TypeTagA {
+        return .{ .value = value };
+    }
+
+    pub fn fromValue(value: i32) TypeTagA {
+        return .{ .value = value };
+    }
+
+    pub fn getValue(self: *const TypeTagA) i32 {
+        return self.value;
+    }
+
+    pub fn addOther(self: *const TypeTagA, alloc: Allocator, other: napi.Typed(Value, "TypeTagB")) !i32 {
+        return self.value + (try tagged(TypeTagB, "TypeTagB", alloc, other.value)).value;
+    }
+
+    pub fn bumpOther(self: *const TypeTagA, alloc: Allocator, other: napi.Typed(Value, "TypeTagB")) !i32 {
+        const b = try tagged(TypeTagB, "TypeTagB", alloc, other.value);
+        b.value += 1;
+        return self.value + b.value;
+    }
+};
+
+pub const TypeTagB = struct {
+    value: i32,
+
+    pub fn init(value: i32) TypeTagB {
+        return .{ .value = value };
+    }
+
+    pub fn getValue(self: *const TypeTagB) i32 {
+        return self.value;
+    }
+};
+
+pub fn makeTypeTagA(value: i32) TypeTagA {
+    return .{ .value = value };
+}
+
+/// The instance of `T` in `value`, or napi-rs's error.
+fn tagged(comptime T: type, comptime name: []const u8, alloc: Allocator, value: Value) !*T {
+    return value.as(*T, alloc) catch |err| {
+        if (err != error.PendingException) return err;
+        _ = value.env.takeException();
+        return throwCode(value.env, "InvalidArg", "Value is not an instance of class " ++ name);
+    };
+}
+
+// --- typed-array-input-gc.spec ---------------------------------------------------------
+
+/// napi-rs `Either<Uint16Array, Float64Array>`: the first variant that
+/// converts (a failed attempt keeps nothing alive).
+pub fn eitherUint16OrFloat64Array(alloc: Allocator, input: napi.Typed(Value, "Uint16Array | Float64Array")) ![]const u8 {
+    if (input.value.as(napi.TypedArray(u16), alloc)) |array| {
+        return debugList(alloc, "Uint16Array", array.data);
+    } else |err| {
+        if (err != error.PendingException) return err;
+        _ = input.value.env.takeException();
+    }
+    const array = try input.value.as(napi.TypedArray(f64), alloc);
+    return debugList(alloc, "Float64Array", array.data);
+}
+
+/// Rust's `{:?}` of a slice: `Name [1, 2.5]`.
+fn debugList(alloc: Allocator, name: []const u8, items: anytype) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    try out.writer.print("{s} [", .{name});
+    for (items, 0..) |item, i| try out.writer.print("{s}{d}", .{ if (i == 0) "" else ", ", item });
+    try out.writer.writeAll("]");
+    return out.written();
+}

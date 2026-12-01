@@ -71,7 +71,9 @@ export const manifest = {
   "multi-env.spec.ts": { '*': { status: 'not-ported', reason: "loads the addon into several envs (workers) and checks per-env state of napi-rs fixtures; not implemented yet", run: false } },
   "async-exit.spec.ts": { '*': { status: 'not-ported', reason: "child-process regression test of napi-rs async fn teardown; fixtures not implemented yet", run: false } },
   "async-generator-gc.spec.ts": { '*': { status: 'not-ported', reason: "regression test of napi-rs async generators under GC; generator classes not implemented yet", run: false } },
-  "type-tag.spec.ts": { '*': { status: 'not-ported', reason: "TypeTagA/TypeTagB fixtures not implemented yet (napi-zig tags every instance; worth porting)", run: false } },
+  "type-tag.spec.ts": {
+    "manually-wrapped (wrap_and_tag) instance round-trips its own accessor": { status: 'not-ported', reason: "ReentrantBorrowOrderTest and its manual-wrap helpers (napi-rs wrap_and_tag) not implemented yet" },
+  },
   "strict.spec.ts": { '*': { status: 'not-ported', reason: "napi-rs strict-mode argument validation fixtures not implemented yet (most assertions are napi-rs error texts)", run: false } },
   "hidden-property.spec.ts": { '*': { status: 'not-ported', reason: "passes vacuously when CounterRepro is missing; CounterRepro (an async-iterable class) not implemented yet", run: false } },
   "well-known-symbol.spec.ts": {
@@ -91,7 +93,9 @@ export const manifest = {
   "constructor-typedef.spec.ts": { '*': { status: 'na', reason: "type-checks napi-rs generated declarations with tsc" } },
   "copy-from.spec.ts": { '*': { status: 'na', reason: "pins napi-rs copy_from constructors of its typed-array wrappers" } },
   "typed-array-sync.spec.ts": { '*': { status: 'na', reason: "pins napi-rs TypedArray::sync (napi-zig borrows the JS memory directly: there is nothing to sync)" } },
-  "typed-array-input-gc.spec.ts": { '*': { status: 'not-ported', reason: "eitherUint16OrFloat64Array and the GC probes not implemented yet", run: false } },
+  "typed-array-input-gc.spec.ts": {
+    "a typed array argument that fails conversion can be collected": { status: 'na', reason: "asserts napi-rs's conversion error texts ('Expected Uint32Array, got Float64Array', 'Get TypedArray info failed'); napi-zig keeps no reference to an argument that fails conversion either" },
+  },
   "deferred-drop.spec.ts": { '*': { status: 'na', reason: "regression test of napi-rs JsDeferred dropped unsettled (thread-safe function bookkeeping)" } },
   "deferred-abandon-release.spec.ts": { '*': { status: 'na', reason: "regression test of napi-rs JsDeferred dropped unsettled" } },
   "async-arg-refs.spec.ts": { '*': { status: 'na', reason: "regression test of the references a napi-rs async fn holds to its &T arguments" } },
