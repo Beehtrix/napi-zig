@@ -3083,6 +3083,14 @@ pub fn queuedCancelAtTeardownOutcome(env: Env, ms: u32) !napi.Async(TeardownOutc
     return .spawn(waitQueued, .{ kept orelse return env.throw(.@"error", "no queued cancel kept", .{}), ms });
 }
 
+// --- strict.spec -------------------------------------------------------------------------------
+
+/// napi-rs `#[napi(strict)] fn validate_optional(Option<String>, Option<bool>)`:
+/// napi-zig validates every argument anyway.
+pub fn validateOptional(input1: ?[]const u8, input2: ?bool) bool {
+    return input1 != null or (input2 orelse false);
+}
+
 // --- creating a ReadableStream (napi.ReadableStream, 1.11) --------------------------------------
 // napi-rs `ReadableStream::create_with_stream_bytes` / `new` /
 // `with_stream_bytes_and_readable_stream_class` over a channel a thread
