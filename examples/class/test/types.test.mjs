@@ -23,6 +23,15 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /export declare class StringStack implements Stack<string> \{/)
   assert.match(dts, /  push\(item: string\): void/)
   assert.match(dts, /export declare const FloatStack: typeof NumberStack/)
+  // Generator classes (1.12).
+  assert.match(dts, /export declare class Fib implements Iterator<number, string \| undefined, number> \{/)
+  assert.match(dts, /  next\(skip\?: number\): IteratorResult<number, string \| undefined>\n/)
+  assert.match(dts, /  return\(reason\?: string\): IteratorResult<number, string \| undefined>\n/)
+  assert.match(dts, /  throw\(thrown\?: unknown\): IteratorResult<number, string \| undefined>\n/)
+  assert.match(dts, /  \[Symbol\.iterator\]\(\): this\n/)
+  assert.match(dts, /export declare class Letters implements Iterator<string, undefined, undefined> \{/)
+  assert.match(dts, /  throw\(e\?: unknown\): IteratorResult<string, undefined>\n/)
+  assert.doesNotMatch(dts, /  ret\(/)
 })
 
 test('index.d.ts type-checks real usage', async (t) => {
