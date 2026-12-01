@@ -706,6 +706,8 @@ fn structuralType(comptime Root: type, comptime T: type, comptime subst: ?Subst)
         .@"enum" => |e| {
             var out: []const u8 = "";
             for (e.field_names, 0..) |name, i| out = out ++ (if (i == 0) "" else " | ") ++ "'" ++ name ++ "'";
+            // Unnamed values of a non-exhaustive enum cross as numbers.
+            if (e.mode == .nonexhaustive) return out ++ (if (out.len == 0) "" else " | ") ++ "number";
             return if (out.len == 0) "never" else out;
         },
         .@"union" => |u| {

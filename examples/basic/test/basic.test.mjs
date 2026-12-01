@@ -147,6 +147,21 @@ describe('structs, enums, unions, tuples', () => {
     assert.equal(addon.nextColor('red'), 'green')
     assert.equal(addon.nextColor('blue'), 'red')
     assert.throws(() => addon.nextColor('pink'), { name: 'TypeError', message: /invalid value 'pink' for enum Color/ })
+    assert.throws(() => addon.nextColor(0), { name: 'TypeError', message: /expected string, got number/ })
+  })
+
+  test('unnamed values of a non-exhaustive enum are numbers', () => {
+    assert.equal(addon.levelOf(0), 'low')
+    assert.equal(addon.levelOf(1), 'high')
+    assert.equal(addon.levelOf(7), 7)
+    assert.equal(addon.levelOf(255), 255)
+    assert.equal(addon.levelNumber('high'), 1)
+    assert.equal(addon.levelNumber(9), 9)
+    assert.equal(addon.levelNumber(1), 1)
+    assert.throws(() => addon.levelNumber('mid'), { name: 'TypeError', message: /invalid value 'mid' for enum Level/ })
+    assert.throws(() => addon.levelNumber(256), RangeError)
+    assert.throws(() => addon.levelNumber(1.5), TypeError)
+    assert.throws(() => addon.levelNumber(true), { name: 'TypeError', message: /expected string or number, got boolean/ })
   })
 
   test('tagged unions are { type, value }', () => {

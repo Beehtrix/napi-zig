@@ -463,7 +463,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `?T` | `T \| null` (also accepts `undefined`) |
 | plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |
-| `enum` | string union `'a' \| 'b'` |
+| `enum` | string union `'a' \| 'b'`; a non-exhaustive enum (`_`) adds `\| number`: its unnamed values cross as their integer, both ways (1.12.1) |
 | `union(enum)` | `{ type: 'a', value: A } \| ...`; with `napi_union = .{ .tag = "kind", .flatten = true }` (1.10) `{ kind: 'a', ...fields of A } \| ...` (payloads: plain structs or `void`) |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |

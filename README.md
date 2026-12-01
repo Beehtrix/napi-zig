@@ -153,7 +153,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
-| `enum` | union chuỗi: `'red' \| 'green'` |
+| `enum` | union chuỗi: `'red' \| 'green'`; enum non-exhaustive (`_`) thêm `\| number`: giá trị không có tên là số (1.12.1) |
 | `union(enum)` | `{ type: 'circle', value: number } \| { type: 'empty' }`; tên tag và field phẳng tuỳ chọn với `napi_union` (1.10) |
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |

@@ -89,6 +89,18 @@ pub fn findIndex(haystack: []const i32, needle: i32) ?u32 {
 
 pub const Color = enum { red, green, blue };
 
+/// A non-exhaustive enum: named values cross as strings, unnamed ones
+/// (`_`) as their number.
+pub const Level = enum(u8) { low, high, _ };
+
+pub fn levelOf(n: u8) Level {
+    return @fromBackingInt(n);
+}
+
+pub fn levelNumber(level: Level) u8 {
+    return @backingInt(level);
+}
+
 /// A point in the plane. Plain structs cross the boundary as objects.
 pub const Point = struct {
     x: f64,

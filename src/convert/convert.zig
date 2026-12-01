@@ -249,7 +249,9 @@ pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) 
         return if (hasHook(T, if (dir == .input) "fromNapi" else "toNapi")) null else unsupported;
     }
     switch (@typeInfo(T)) {
-        .void, .bool, .float, .@"enum" => return null,
+        .void, .bool, .float => return null,
+        // The unnamed values of a non-exhaustive enum are numbers.
+        .@"enum" => |e| return if (e.mode == .exhaustive) null else problem(e.tag_type, dir, Root),
         .int => |i| return if (i.bits <= 128) null else unsupported,
         .comptime_int, .comptime_float, .null, .error_set => return if (dir == .output) null else unsupported,
         .optional => |o| return problem(o.child, dir, Root),
@@ -407,6 +409,13 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             return out;
         },
         .@"enum" => |e| {
+            if (e.mode == .nonexhaustive) {
+                // A non-exhaustive enum also takes its unnamed values, as
+                // numbers (1.12.1).
+                const t = try env.typeOf(value);
+                if (t == .number or t == .bigint) return @fromBackingInt(try intFromJs(e.tag_type, env, value));
+                if (t != .string) return mismatch(env, value, "string or number");
+            }
             var buf: [256]u8 = undefined;
             var len: usize = 0;
             if (c.napi_get_value_string_utf8(env.raw, value, &buf, buf.len, &len) != .ok) return mismatch(env, value, "string");
@@ -666,7 +675,14 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
             @compileError("napi: cannot convert '" ++ @typeName(T) ++ "' to a JS value");
         },
         .array => return sliceToJs(env, &value),
-        .@"enum" => return env.createString(@tagName(value)),
+        .@"enum" => |e| {
+            // An unnamed value of a non-exhaustive enum is its number.
+            if (e.mode == .nonexhaustive) {
+                if (std.enums.tagName(T, value)) |name| return env.createString(name);
+                return toJs(env, @backingInt(value));
+            }
+            return env.createString(@tagName(value));
+        },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError("napi: untagged union '" ++ @typeName(T) ++ "' cannot be converted; use union(enum)");
             const layout = comptime unionLayout(T);
