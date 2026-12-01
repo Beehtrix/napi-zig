@@ -12,6 +12,19 @@ describe('Date, Record, Map', () => {
     assert.throws(() => addon.addDays('2026-01-30', 1), { name: 'TypeError', message: /expected a Date/ })
   })
 
+  test('an Invalid Date is refused with a RangeError (#22)', () => {
+    const invalid = { name: 'RangeError', message: 'invalid date' }
+    assert.throws(() => addon.unixSeconds(new Date(NaN)), invalid)
+    assert.throws(() => addon.unixSeconds(new Date('not a date')), invalid)
+    assert.throws(() => addon.addDays(new Date(NaN), 1), invalid)
+    // The whole range of valid dates converts.
+    assert.equal(addon.unixSeconds(new Date(8.64e15)), 8.64e12)
+    assert.equal(addon.unixSeconds(new Date(-8.64e15)), -8.64e12)
+    assert.equal(addon.unixSeconds(new Date(-1)), -1)
+    // A time made in Zig beyond the range is an Invalid Date in JS.
+    assert.ok(Number.isNaN(addon.addDays(new Date(8.64e15), 1).getTime()))
+  })
+
   test('Record<string, T>', () => {
     assert.equal(addon.sumRecord({ a: 1, b: 2.5, 3: 4 }), 7.5)
     assert.equal(addon.sumRecord({}), 0)

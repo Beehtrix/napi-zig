@@ -163,7 +163,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
 | `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
-| `napi.Date` | `Date` |
+| `napi.Date` | `Date` (đầu vào là Invalid Date: `RangeError: invalid date`) |
 | `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>` (chỉ đọc key chuỗi enumerable của chính object, như `Object.keys`; bỏ qua key kế thừa), `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |

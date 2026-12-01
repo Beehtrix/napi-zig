@@ -32,6 +32,13 @@ what the version number covers.
   It now throws `RangeError: 1e39 does not fit in f32`, as an integer
   out of range does; NaN and the infinities still pass unchanged (also
   for `f16`).
+- **`napi.Date` methods failed obscurely on an Invalid Date** (#22). A
+  `new Date(NaN)` argument reached Zig with `ms` NaN, and `seconds()`
+  then hit illegal behaviour (a panic naming a float-to-int conversion,
+  undefined in release builds). An Invalid Date is now refused where it
+  is converted, with `RangeError: invalid date` (also for `?napi.Date`;
+  nested values name their path), so a `Date` from JS always has a time.
+  `Date.isValid()` and `Date.max_ms` are new, for dates made in Zig.
 
 ### Changed
 

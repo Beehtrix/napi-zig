@@ -213,6 +213,11 @@ export declare function sumRecord(scores: Record<string, number>): number
 export declare function invertMap(map: Map<string, number>): Map<number, string>
 ```
 
+A `napi.Date` is never an Invalid Date: `new Date(NaN)` as an argument
+throws `RangeError: invalid date` (for a `?napi.Date` too - only `null` and
+`undefined` are null), so `date.seconds()` always has a time to work with.
+A date made in Zig can be checked with `date.isValid()`.
+
 A `napi.Record` reads the object's own enumerable string keys - what
 `Object.keys` lists. Inherited keys and symbols are left out.
 
