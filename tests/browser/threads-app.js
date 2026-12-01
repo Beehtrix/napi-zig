@@ -106,6 +106,18 @@ async function main() {
   for (const bell of bells) bell.ring()
   report.bells = (await Promise.all(rings)).map((r) => r.value)
 
+  // A ReadableStream made in Zig, pulling an iterator that waits for rings.
+  const ringBase = addon.bellsWaiting()
+  const bell = new addon.Bell()
+  const ringReader = bell.ringStream(2).getReader()
+  const firstRing = ringReader.read()
+  for (let i = 0; i < 5000 && addon.bellsWaiting() < ringBase + 1; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+  bell.ring()
+  const ringValues = [(await firstRing).value]
+  bell.ring()
+  for (let r = await ringReader.read(); !r.done; r = await ringReader.read()) ringValues.push(r.value)
+  report.ring_stream = ringValues
+
   // Six Async tasks whose work returns .pending until the gate opens, and
   // one aborted while it waits - on the same pool of two threads.
   const gateController = new AbortController()

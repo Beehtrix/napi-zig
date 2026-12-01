@@ -178,6 +178,7 @@ for (const name of engines) {
         assert.deepEqual(result.mailboxes, ['m0', 'm1', 'm2', 'm3', 'm4', 'm5'])
         assert.equal(result.bells_parked, 6, 'six iterator steps parked on a pool of two threads')
         assert.deepEqual(result.bells, [1, 1, 1, 1, 1, 1])
+        assert.deepEqual(result.ring_stream, [1, 2], 'a ReadableStream made in Zig')
         assert.equal(result.gate_parked, 7, 'seven Async tasks parked on a pool of two threads')
         assert.equal(result.fib_while_gated, 6765, 'the pool is free while they wait')
         assert.equal(result.gate_aborted, 'closed')

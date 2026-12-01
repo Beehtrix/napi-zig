@@ -404,6 +404,11 @@ pub const Bell = struct {
         _ = self._shared.refs.fetchAdd(1, .monotonic);
         return .{ .state = .{ .shared = self._shared, .seen = self._shared.rings, .count = count } };
     }
+
+    /// The same, as a `ReadableStream` that pulls it (napi.ReadableStream, 1.11).
+    pub fn ringStream(self: *Bell, count: u32) napi.ReadableStream(Rings) {
+        return .{ .state = self.rings(count).state };
+    }
 };
 
 /// How many bell iterators are parked.

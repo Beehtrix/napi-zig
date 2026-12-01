@@ -172,6 +172,21 @@ test('threaded wasm addon under emnapi', { skip, timeout: 120_000 }, async (t) =
     assert.ok((await Promise.all(iterators.slice(1).map((it) => it.next()))).every((r) => r.done))
   })
 
+  await t.test('a ReadableStream made in Zig, whose pulls wait without a thread', async () => {
+    const base = addon.bellsWaiting()
+    const bell = new addon.Bell()
+    const reader = bell.ringStream(3).getReader()
+    const first = reader.read()
+    for (let i = 0; i < 5000 && addon.bellsWaiting() < base + 1; i++) await new Promise((resolve) => setTimeout(resolve, 1))
+    assert.equal(addon.bellsWaiting(), base + 1, 'the pull is parked')
+    bell.ring()
+    assert.deepEqual(await first, { value: 1, done: false })
+    bell.ring()
+    assert.deepEqual(await reader.read(), { value: 2, done: false })
+    await reader.cancel()
+    assert.deepEqual(await reader.read(), { value: undefined, done: true })
+  })
+
   await t.test('Async tasks that wait without a thread', async () => {
     // Eight tasks whose work returns .pending until the gate opens, on a
     // pool of two threads; two more are aborted while they wait.
