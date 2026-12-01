@@ -316,6 +316,21 @@ pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u
     return f.callAlloc(alloc, .{"hello from zig"});
 }
 
+/// A callback returning a type that allocates (`napi.Record`) goes through
+/// `callAlloc`; `call` would not compile.
+pub fn sumScores(alloc: std.mem.Allocator, f: napi.Function(fn () napi.Record(i32))) !i64 {
+    const scores = try f.callAlloc(alloc, .{});
+    var total: i64 = 0;
+    for (scores.entries) |entry| total += entry.value;
+    return total;
+}
+
+/// A callback returning a type that never allocates (`napi.BigInt`) can use
+/// `call`.
+pub fn bigFromCallback(f: napi.Function(fn () napi.BigInt(u64))) !napi.BigInt(u64) {
+    return f.call(.{});
+}
+
 // --- iterators -----------------------------------------------------------------
 
 const FibIterator = struct {

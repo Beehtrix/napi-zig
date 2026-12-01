@@ -16,6 +16,9 @@ pub fn BigInt(comptime T: type) type {
         const Self = @This();
         pub const napi_ts = .{ .literal = "bigint" };
 
+        /// Converting from JS never allocates (see `napi.Function.call`).
+        pub const napi_no_arena = true;
+
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             var lossless = false;
             var result: T = 0;

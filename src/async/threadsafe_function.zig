@@ -97,6 +97,9 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             args_taken: usize = 0,
         };
 
+        /// Converting from JS never allocates (see `napi.Function.call`).
+        pub const napi_no_arena = true;
+
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             if (try env.typeOf(raw) != .function) return env.throw(.type_error, "expected a function", .{});
             const name = try env.createString("napi-zig:tsfn");

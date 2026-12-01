@@ -42,6 +42,9 @@ pub const Captured = struct {
     pub const napi_sendable = true;
     pub const napi_ts = .{ .literal = "unknown" };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Captured {
         return capture(env, raw);
     }

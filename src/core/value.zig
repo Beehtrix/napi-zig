@@ -17,6 +17,9 @@ pub const Value = struct {
 
     pub const napi_ts = .{ .literal = "unknown" };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: std.mem.Allocator) Error!Value {
         return .{ .env = env, .raw = raw };
     }

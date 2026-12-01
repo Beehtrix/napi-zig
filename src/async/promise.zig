@@ -27,6 +27,9 @@ pub fn Promise(comptime T: type) type {
         const Self = @This();
         pub const napi_ts = .{ .promise = T };
 
+        /// Converting from JS never allocates (see `napi.Function.call`).
+        pub const napi_no_arena = true;
+
         /// Adopts any value the way `await` does: promises are used as they
         /// are, thenables are followed, plain values are already resolved.
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {

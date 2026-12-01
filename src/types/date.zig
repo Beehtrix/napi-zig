@@ -12,6 +12,9 @@ pub const Date = struct {
 
     pub const napi_ts = .{ .literal = "Date" };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Date {
         var is_date = false;
         try env.check(c.napi_is_date(env.raw, raw, &is_date));

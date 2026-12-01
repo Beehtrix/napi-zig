@@ -18,6 +18,9 @@ pub const Buffer = struct {
 
     pub const napi_ts = .{ .literal = "Buffer" };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Buffer {
         // One call on the success path: asking for the contents of
         // something that is not a buffer fails, which is the type check.
@@ -96,6 +99,9 @@ pub const ArrayBuffer = struct {
     data: []u8,
 
     pub const napi_ts = .{ .literal = "ArrayBuffer" };
+
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
 
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!ArrayBuffer {
         var is_ab = false;
@@ -179,6 +185,9 @@ pub fn TypedArray(comptime T: type) type {
 
         const Self = @This();
         pub const napi_ts = .{ .literal = ts_name };
+
+        /// Converting from JS never allocates (see `napi.Function.call`).
+        pub const napi_no_arena = true;
 
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             var is_ta = false;

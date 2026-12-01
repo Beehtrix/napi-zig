@@ -236,6 +236,11 @@ describe('raw values and callbacks', () => {
     assert.deepEqual(addon.mapInts([1, 2, 3], (v, i) => v * 10 + i), [10, 21, 32])
     assert.equal(addon.callWithGreeting((s) => s.toUpperCase()), 'HELLO FROM ZIG')
     assert.throws(() => addon.mapInts([1], 'nope'), { name: 'TypeError', message: /expected a function/ })
+    // Return types that allocate (callAlloc) and that do not (call).
+    const many = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, i]))
+    assert.equal(addon.sumScores(() => many), 780)
+    assert.equal(addon.sumScores(() => ({})), 0)
+    assert.equal(addon.bigFromCallback(() => 2n ** 60n), 2n ** 60n)
   })
 
   test('exceptions thrown by callbacks propagate unchanged', () => {

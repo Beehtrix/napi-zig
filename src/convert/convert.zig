@@ -5,6 +5,7 @@
 //!     pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!@This()
 //!     pub fn toNapi(self: @This(), env: Env) Error!c.napi_value
 //!     pub const napi_ts = .{ .literal = "TypeScriptType" };
+//!     pub const napi_no_arena = true; // fromNapi never uses `arena`
 //!
 //! Everything else follows the mapping documented in ARCHITECTURE.md.
 
