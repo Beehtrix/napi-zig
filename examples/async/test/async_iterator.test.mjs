@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { addon, gc } from '../load.mjs'
+import { addon, eventually, gc, runtime } from '../load.mjs'
 
 async function collectUntil(condition) {
   for (let attempt = 0; attempt < 40 && !condition(); attempt++) {
@@ -100,5 +100,106 @@ describe('AsyncIterator', () => {
       for (let i = 0; i < 10; i++) addon.squares(3)
     })()
     assert.ok(await collectUntil(() => addon.liveAsyncIterators() <= before), `live=${addon.liveAsyncIterators()} before=${before}`)
+  })
+})
+
+describe('deinit runs once the iteration is over (1.15)', () => {
+  // (Without a collection: a conservative collector, such as Bun's, may
+  // keep an abandoned iterator for long.)
+  test('after break', async () => {
+    const base = addon.probeDeinits()
+    const it = addon.probe(100)
+    for await (const n of it) if (n === 1) break
+    assert.equal(addon.probeDeinits(), base + 1)
+    // Later calls answer without the value.
+    assert.deepEqual(await it.next(), { value: undefined, done: true })
+    assert.deepEqual(await it.return(7), { value: 7, done: true })
+    await assert.rejects(it.throw('late'), (reason) => reason === 'late')
+    assert.equal(addon.probeDeinits(), base + 1, 'once')
+
+    // Reading ahead: a step may still be in flight at the break.
+    const ahead = addon.probe(1_000_000, null, null, 8)
+    for await (const n of ahead) if (n === 3) break
+    await eventually(() => addon.probeDeinits() === base + 2, 'deinit after the step in flight')
+    assert.deepEqual(await ahead.next(), { value: undefined, done: true })
+  })
+
+  test('after the end', async () => {
+    const base = addon.probeDeinits()
+    const seen = []
+    for await (const n of addon.probe(3)) seen.push(n)
+    assert.deepEqual(seen, [0, 1, 2])
+    assert.equal(addon.probeDeinits(), base + 1)
+
+    // The producer ends ahead of the consumer: the items read ahead are
+    // still handed out.
+    // (Reading ahead starts with the first next().)
+    const ahead = addon.probe(3, null, null, 8)
+    assert.deepEqual(await ahead.next(), { value: 0, done: false })
+    await eventually(() => addon.probeDeinits() === base + 2, 'deinit at the end of the read-ahead')
+    assert.deepEqual(await collect(ahead), [1, 2])
+    assert.deepEqual(await ahead.next(), { value: undefined, done: true })
+  })
+
+  test('after an error', async () => {
+    const base = addon.probeDeinits()
+    const seen = []
+    await assert.rejects(async () => { for await (const n of addon.probe(10, 2)) seen.push(n) }, { code: 'ProbeFailed' })
+    assert.deepEqual(seen, [0, 1])
+    assert.equal(addon.probeDeinits(), base + 1)
+
+    const ahead = addon.probe(10, 2, null, 8)
+    assert.deepEqual(await ahead.next(), { value: 0, done: false })
+    await eventually(() => addon.probeDeinits() === base + 2, 'deinit at the error of the read-ahead')
+    assert.deepEqual(await ahead.next(), { value: 1, done: false })
+    await assert.rejects(ahead.next(), { code: 'ProbeFailed' })
+    assert.deepEqual(await ahead.next(), { value: undefined, done: true })
+  })
+
+  test('with a step in flight at return(): once the step is over', async () => {
+    const base = addon.probeDeinits()
+    const it = addon.probe(10, null, 0)
+    const first = it.next()
+    const second = it.next()
+    await eventually(() => addon.probeHeld(), 'the step waits')
+    assert.deepEqual(await it.return('bye'), { value: 'bye', done: true })
+    assert.equal(addon.probeDeinits(), base, 'not while the step uses the value')
+    addon.releaseProbe()
+    assert.deepEqual(await first, { value: 0, done: false })
+    assert.deepEqual(await second, { value: undefined, done: true })
+    assert.equal(addon.probeDeinits(), base + 1)
+    assert.deepEqual(await it.next(), { value: undefined, done: true })
+  })
+
+  test('a ReadableStream: once closed, errored or cancelled', async () => {
+    const base = addon.probeDeinits()
+    const reader = addon.probeStream(3, 0).getReader()
+    for (let i = 0; i < 3; i++) assert.deepEqual(await reader.read(), { value: i, done: false })
+    assert.deepEqual(await reader.read(), { value: undefined, done: true })
+    assert.equal(addon.probeDeinits(), base + 1)
+
+    const cancelled = addon.probeStream(1_000_000, 4)
+    const r = cancelled.getReader()
+    assert.deepEqual(await r.read(), { value: 0, done: false })
+    await r.cancel('enough')
+    await eventually(() => addon.probeDeinits() === base + 2, 'deinit after the cancel')
+  })
+
+  test('an iterator or stream dropped before its end is released once collected', async () => {
+    const base = addon.probeDeinits()
+    await (async () => {
+      for (let i = 0; i < 5; i++) await addon.probe(10).next()
+      for (let i = 0; i < 5; i++) addon.probe(10)
+      for (let i = 0; i < 5; i++) await addon.probeStream(10).getReader().read()
+    })()
+    // (Bun scans the stack conservatively, so the last of them may stay
+    // reachable for a while yet - why an iterator that ends no longer
+    // waits for its collection.)
+    const expected = runtime === 'bun' ? 13 : 15
+    const enough = () => addon.probeDeinits() - base >= expected
+    let released = false
+    for (let round = 0; round < (runtime === 'bun' ? 5 : 1) && !released; round++) released = await collectUntil(enough)
+    assert.ok(released, `deinits: ${addon.probeDeinits() - base} of 15`)
+    assert.ok(addon.probeDeinits() - base <= 15)
   })
 })

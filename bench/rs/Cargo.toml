@@ -8,11 +8,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = "2"
-napi-derive = "2"
+napi = { version = "3.16.3", features = ["napi9", "tokio_rt"] }
+napi-derive = "3.7.2"
 
 [build-dependencies]
-napi-build = "2"
+napi-build = "2.7.0"
 
 [profile.release]
 lto = true

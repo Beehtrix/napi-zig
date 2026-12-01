@@ -22,6 +22,14 @@ The arguments themselves (decoded strings, slices, structs) live in the
 same arena. Small calls do not even touch the heap: the arena first serves
 allocations from a 1 KiB buffer on the native stack.
 
+Handles are not memory you manage, but they cost some: every element of
+an array converted to or from JS takes one, and the engine keeps what it
+refers to until its scope closes. napi-zig converts arrays longer than
+1024 elements a chunk at a time, each in a handle scope of its own, so a
+million-element argument or result takes no more handle memory than a
+thousand-element one. (Elements that are themselves JS handles -
+`napi.Value`, `napi.Function`, ... - keep theirs for the whole call.)
+
 For a [`napi.Async`](/guide/async) task the arena is handed over to the
 task and lives until the promise settles - across every run of a work
 function that polls - so arguments stay valid on the pool thread and the
@@ -64,6 +72,49 @@ internally - for example to count allocations in tests, as
 pub const napi_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &CountingAllocator.vtable };
 ```
 
+## Per-env state: `napi.InstanceData(T)`
+
+An addon loaded in worker threads runs once per env - the main thread and
+each worker - and global variables are shared by all of them. State that
+belongs to one env goes in `napi.InstanceData(T)` (1.14,
+[experimental](https://github.com/hunghg255/napi-zig/blob/main/docs/API.md#experimental)):
+one value of `T` per env, made on first use and released when the env
+shuts down.
+
+```zig
+const Stats = struct {
+    calls: u32 = 0,
+    log: std.ArrayList(u8) = .empty,
+
+    pub fn deinit(self: *Stats) void { // when the env (worker) shuts down
+        self.log.deinit(napi.allocator);
+    }
+};
+
+pub fn hit(env: napi.Env) !u32 {
+    const stats = try napi.InstanceData(Stats).getOrInit(env);
+    stats.calls += 1;
+    return stats.calls;
+}
+```
+
+`getOrInit(env)` makes the value with `T.init(env)` / `T.init()` if `T`
+has one (it may fail), else from the field defaults; `get(env)` returns
+null when there is none, `set(env, value)` replaces it (the old one's
+`deinit` runs) and `take(env)` removes it without `deinit`. Each type has
+a slot of its own, on the JS thread only. At shutdown `deinit(self)` or
+`deinit(self, env)` runs once, newest value first, after other threads'
+late calls into the env have been stopped and before napi-zig frees its
+own state.
+
+::: warning Do not call `napi_set_instance_data`
+napi-zig keeps its own per-env state (class constructors, `Captured`
+release queues, wakers...) with `napi_set_instance_data`. An addon that
+calls it - through `napi.c` or a C library it links - replaces that state
+and breaks them. Debug and `safe` builds panic with an explanation when
+they find a pointer napi-zig did not store; use `napi.InstanceData(T)`.
+:::
+
 ## Who frees what
 
 | Thing | Lives until |
@@ -71,12 +122,14 @@ pub const napi_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &Co
 | per-call arena (`Allocator` parameter, decoded strings and slices) | the result has been converted; for `Async(T)`, the promise settles |
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | class instance (`*T`) | its JS object is collected (`deinit` runs) |
-| `napi.External(T)` value | the external is collected (`T.deinit` runs) |
-| `AsyncIterator` / `Sink` / `Duplex` / `ReadableStream` state | its JS objects are collected and no step is in flight (`deinit` runs on the JS thread) |
-| `ThreadsafeFunction` | every holder called `release()` |
-| `napi.Captured` | handed back to JS, or `deinit()` |
+| `napi.External(T)` value | the external is collected (`T.deinit` runs); in the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
+| `AsyncIterator` / `ReadableStream` state | the iteration is over (`return()` or `break`, a cancel, the end, an error) and no step is in flight, or else its JS object is collected (`deinit` runs on the JS thread; from 1.15 - before, only on collection) |
+| `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` runs on the JS thread) |
+| `ThreadsafeFunction` | every holder called `release()`, or its env shut down (calls then fail with `error.Closing`, `release()` does nothing) |
+| `napi.Captured` | handed back to JS, or `deinit()` (any thread, also after its env shut down) |
 | `napi.Ref` | `deinit(env)` |
 | data bound with `napi.bind` | its env shuts down (`D.deinit` runs once) |
+| a `napi.InstanceData(T)` value | its env shuts down (`T.deinit` runs once), or it is replaced (`set`) or taken (`take`) |
 | `napi.OwnedBuffer` / `napi.ExternalString` data | the JS value is collected (freed with the allocator you gave) |
 
 Rules that follow from this:

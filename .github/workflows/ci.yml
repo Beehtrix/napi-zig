@@ -8,21 +8,40 @@ on:
 permissions:
   contents: read
 
+# Pinned, so that a new release of a runtime cannot turn CI red on its own.
+# Bump them by hand (see "Runtime versions" in CONTRIBUTING.md); the
+# runtimes-latest workflow runs the same suites against the newest
+# releases every week, to show what a bump would break.
 env:
   ZIG_VERSION: 0.17.1
+  BUN_VERSION: 1.4.5
+  DENO_VERSION: 2.9.6
 
 jobs:
+  # (macos-latest is Apple silicon: aarch64-macos. ubuntu-24.04-arm and
+  # windows-11-arm run the suites as aarch64-linux-gnu and
+  # aarch64-windows-gnu, which were only cross-compiled before.)
   test:
     name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22]
+        node: [22, 24]
         include:
           - os: ubuntu-latest
             node: 20
+          - os: ubuntu-24.04-arm
+            node: 22
+          # Experimental until it has a record: the first Windows on Arm
+          # runs of the delay-loaded import binding and of Zig's aarch64
+          # Windows toolchain.
+          - os: windows-11-arm
+            node: 22
+            experimental: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -62,6 +81,7 @@ jobs:
   # here only (it is a large download).
   electron:
     name: electron (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +117,7 @@ jobs:
   # deno.exe - and both wasm examples. Required on every system since 1.4.
   runtimes:
     name: ${{ matrix.runtime }} (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -116,11 +137,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: matrix.runtime == 'bun'
         with:
-          bun-version: latest
+          bun-version: ${{ env.BUN_VERSION }}
       - uses: denoland/setup-deno@v2
         if: matrix.runtime == 'deno'
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
       - run: zig build test-${{ matrix.runtime }} --summary all
         env:
           NAPI_ZIG_REQUIRE_RUNTIME: '1'
@@ -131,6 +152,7 @@ jobs:
   # isolated page. All three are required since 1.4.
   browser:
     name: browser (${{ matrix.browser }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -151,8 +173,36 @@ jobs:
         env:
           NAPI_ZIG_BROWSERS: ${{ matrix.browser }}
 
+  # Both WebAssembly packages, laid out as `napi-zig artifacts` makes them,
+  # in apps built with the bundlers pinned in tests/bundlers/package.json
+  # (Vite, also its dev server; webpack; Rollup; esbuild), in Chromium:
+  # the single-threaded one on a page, the threaded one (Async on its pool,
+  # a ThreadsafeFunction) in a worker of a cross-origin isolated page.
+  bundlers:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/bundlers/package-lock.json
+      - run: npm ci
+        working-directory: tests/bundlers
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - run: zig build test-bundlers --summary all
+        env:
+          NAPI_ZIG_BROWSERS: chromium
+          NAPI_ZIG_REQUIRE_RUNTIME: 1
+
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -162,9 +212,92 @@ jobs:
       - name: Generated Node-API wrappers are up to date
         run: python3 tools/gen_c_wrappers.py --check
 
+  # 32-bit builds, run: what an x64 machine can execute natively or through
+  # QEMU user mode. (aarch64 runs on the arm64 runners of the test job.)
+  #
+  # x86-windows-gnu: the examples' suites under a 32-bit Node.js (22, the
+  # last with official x86 builds) on windows-latest, with both host
+  # bindings. Experimental until it has a record: the first runs of the
+  # 32-bit Windows binaries.
+  #
+  # arm-linux-gnueabihf: the official linux-armv7l Node.js under qemu-arm,
+  # registered with binfmt_misc so that the suites' child processes (which
+  # start process.execPath) run through it too, with the armhf glibc and
+  # libstdc++ of Ubuntu's cross packages as its sysroot. V8 sizes its heap
+  # from the host's memory, which a 32-bit process cannot address: it
+  # needs an explicit --max-old-space-size. Slow (about 15 minutes for
+  # test-node), so only the import-bound build and its delay-loaded twin.
+  run-32-bit:
+    name: run (${{ matrix.target }})
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86-windows-gnu
+            os: windows-latest
+            steps: test-node test-node-dynamic
+            arch: ia32
+            experimental: true
+          - target: arm-linux-gnueabihf.2.28
+            os: ubuntu-latest
+            steps: test-node
+            arch: arm
+            qemu: arm
+            sysroot: /usr/arm-linux-gnueabihf
+            node-dist: linux-armv7l
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      # The test runner's dependencies are installed with an ordinary
+      # Node.js; on Windows that one is already the 32-bit one.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          architecture: ${{ runner.os == 'Windows' && 'x86' || 'x64' }}
+      - run: npm install
+      - name: QEMU and the target's runtime libraries
+        if: matrix.qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user qemu-user-binfmt \
+            libc6-armhf-cross libstdc++6-armhf-cross libgcc-s1-armhf-cross libatomic1-armhf-cross
+          # (The package registers the handlers; make sure they are live.)
+          test -e /proc/sys/fs/binfmt_misc/qemu-${{ matrix.qemu }} || sudo systemctl restart systemd-binfmt
+          cat /proc/sys/fs/binfmt_misc/qemu-${{ matrix.qemu }}
+      - name: Node.js for the target
+        if: matrix.qemu
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://nodejs.org/dist/latest-v22.x
+          curl -fsSL --retry 3 -o SHASUMS256.txt "$base/SHASUMS256.txt"
+          file=$(grep -o 'node-v[0-9.]*-${{ matrix.node-dist }}\.tar\.xz' SHASUMS256.txt | head -n 1)
+          curl -fsSL --retry 3 -o "$file" "$base/$file"
+          grep " $file\$" SHASUMS256.txt | sha256sum -c -
+          mkdir -p node-target
+          tar -xJf "$file" -C node-target --strip-components=1
+          echo "$RUNNER_TEMP/node-target/bin" >> "$GITHUB_PATH"
+      - name: The tests run on the target's Node.js
+        run: |
+          node -p "process.platform + ' ' + process.arch + ' ' + process.version"
+          node -e "if (process.arch !== process.argv[1]) throw new Error('expected a ' + process.argv[1] + ' Node.js')" ${{ matrix.arch }}
+        env:
+          QEMU_LD_PREFIX: ${{ matrix.sysroot }}
+          NODE_OPTIONS: ${{ matrix.qemu && '--max-old-space-size=1024' || '' }}
+      - run: zig build ${{ matrix.steps }} -Dtarget=${{ matrix.target }} --summary all
+        env:
+          QEMU_LD_PREFIX: ${{ matrix.sysroot }}
+          NODE_OPTIONS: ${{ matrix.qemu && '--max-old-space-size=1024' || '' }}
+
+  # Every target the CLI offers (`napi-zig targets`), built from Linux.
   cross:
     name: cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -173,15 +306,26 @@ jobs:
           - aarch64-linux-gnu.2.28
           - x86_64-linux-musl
           - aarch64-linux-musl
-          - arm-linux-gnueabihf
+          - arm-linux-gnueabihf.2.28
+          - riscv64-linux-gnu.2.28
           - x86_64-macos
           - aarch64-macos
           - x86_64-windows-gnu
           - aarch64-windows-gnu
           - x86-windows-gnu
+          - x86_64-freebsd
+          - aarch64-linux-android.24
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small
+      # Zig ships no Android libc: the runner's NDK provides Bionic, through
+      # the same `zig build --libc` file the CLI writes for android-arm64.
+      - name: Android libc from the NDK
+        if: contains(matrix.target, 'android')
+        run: |
+          node -e "import('./cli/lib/targets.mjs').then((t) => process.stdout.write(t.androidLibcFile(t.androidNdk(), t.findTarget('android-arm64'))))" > "$RUNNER_TEMP/android-libc.txt"
+          cat "$RUNNER_TEMP/android-libc.txt"
+          echo "ZIG_LIBC=$RUNNER_TEMP/android-libc.txt" >> "$GITHUB_ENV"
+      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small ${ZIG_LIBC:+--libc "$ZIG_LIBC"}

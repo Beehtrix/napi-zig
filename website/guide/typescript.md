@@ -43,6 +43,11 @@ What ends up in the file:
 | `napi_namespace` struct | `export declare namespace` |
 | `pub const X = napi.Typed(T, "ts")` | `export type X = ts` |
 
+A parameter is typed by what its conversion accepts, a result by what it
+gives: a 64-bit integer parameter (`i64`, `u64`, `isize`, `usize` on a
+64-bit target) is `number | bigint`, its result `number`. Fields and
+values nested in other types keep `number`.
+
 The full Zig-to-TS mapping is in
 [Functions & type mapping](/guide/functions#type-mapping).
 

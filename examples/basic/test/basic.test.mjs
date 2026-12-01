@@ -36,6 +36,22 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.average([1, 'x']), TypeError)
   })
 
+  test('f32 refuses finite numbers beyond its range (#20)', () => {
+    assert.equal(addon.toF32(0.1), Math.fround(0.1))
+    const max = 3.4028234663852886e38
+    assert.equal(addon.toF32(max), max)
+    assert.equal(addon.toF32(-max), -max)
+    // (Rounds to the largest f32, not to Infinity.)
+    assert.equal(addon.toF32(3.4028235e38), max)
+    assert.throws(() => addon.toF32(1e39), { name: 'RangeError', message: '1e39 does not fit in f32' })
+    assert.throws(() => addon.toF32(-1e39), { name: 'RangeError', message: '-1e39 does not fit in f32' })
+    assert.throws(() => addon.toF32(Number.MAX_VALUE), { name: 'RangeError', message: /does not fit in f32$/ })
+    assert.equal(addon.toF32(Infinity), Infinity)
+    assert.equal(addon.toF32(-Infinity), -Infinity)
+    assert.ok(Number.isNaN(addon.toF32(NaN)))
+    assert.equal(addon.toF32(1e-50), 0)
+  })
+
   test('bool', () => {
     assert.equal(addon.negate(true), false)
     assert.throws(() => addon.negate(1), { name: 'TypeError', message: /expected boolean, got number/ })
@@ -48,13 +64,24 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.addU64(Number.MAX_SAFE_INTEGER, 1), { name: 'RangeError', message: /not a safe integer/ })
   })
 
-  test('u64 arguments: unsafe integers are a RangeError, fractions a TypeError', () => {
-    assert.throws(() => addon.addU64(2 ** 53, 1), { name: 'RangeError', message: /^9007199254740992 is not a safe integer/ })
-    assert.throws(() => addon.addU64(2 ** 60, 1), { name: 'RangeError', message: /not a safe integer/ })
-    assert.throws(() => addon.addU64(1.5, 1), { name: 'TypeError', message: /expected an integer/ })
-    // Narrower types keep their own range message.
-    assert.throws(() => addon.sum(2 ** 53, 0), { name: 'RangeError', message: /does not fit in i32/ })
-    assert.throws(() => addon.sum(Infinity, 0), { name: 'TypeError', message: /expected an integer/ })
+  test('an integer that is not safe is a RangeError, a fraction a TypeError (#19)', () => {
+    assert.equal(addon.halveI64(Number.MAX_SAFE_INTEGER - 1), (Number.MAX_SAFE_INTEGER - 1) / 2)
+    assert.equal(addon.halveI64(-Number.MAX_SAFE_INTEGER + 1), (-Number.MAX_SAFE_INTEGER + 1) / 2)
+    assert.equal(addon.halveI64(2n ** 53n), 2 ** 52)
+    const unsafe = (n) => ({ name: 'RangeError', message: `${n} is not a safe integer; pass a bigint` })
+    assert.throws(() => addon.halveI64(2 ** 53), unsafe('9007199254740992'))
+    assert.throws(() => addon.halveI64(-(2 ** 53)), unsafe('-9007199254740992'))
+    assert.throws(() => addon.halveI64(2 ** 60), unsafe(String(2 ** 60)))
+    assert.throws(() => addon.addU64(2 ** 53, 0), unsafe('9007199254740992'))
+    assert.throws(() => addon.halveI64(1.5), { name: 'TypeError', message: 'expected an integer, got 1.5' })
+    assert.throws(() => addon.halveI64(Infinity), TypeError)
+    assert.throws(() => addon.halveI64(NaN), TypeError)
+    // Out of range of the type itself.
+    assert.throws(() => addon.halveI64(2 ** 64), { name: 'RangeError', message: /does not fit in i64$/ })
+    assert.throws(() => addon.addU64(-(2 ** 53), 0), { name: 'RangeError', message: '-9007199254740992 does not fit in u64' })
+    assert.throws(() => addon.sum(2 ** 53, 0), { name: 'RangeError', message: '9007199254740992 does not fit in i32' })
+    assert.throws(() => addon.sum(-(2 ** 53), 0), { name: 'RangeError', message: '-9007199254740992 does not fit in i32' })
+    assert.throws(() => addon.sum(1.5, 0), { name: 'TypeError', message: 'expected an integer, got 1.5' })
   })
 
   test('u128 and BigInt wrappers map to bigint', () => {
@@ -91,6 +118,23 @@ describe('strings', () => {
     assert.equal(addon.byteLength('héllo'), 6)
     assert.equal(addon.byteLength(''), 0)
     assert.equal(addon.byteLength('x'.repeat(100_000)), 100_000)
+  })
+
+  test('a 0-terminated string refuses an embedded NUL (#21)', () => {
+    const nul = { name: 'TypeError', message: 'string contains a NUL character' }
+    // `[]const u8` keeps the whole string.
+    assert.equal(addon.byteLength('a\0b'), 3)
+    assert.equal(addon.byteLength('\0'), 1)
+    assert.equal(addon.byteLength('x'.repeat(1000) + '\0y'), 1002)
+    // `[:0]const u8` would be cut at the NUL by whoever reads it as C.
+    assert.equal(addon.cLength('ab'), 2)
+    assert.equal(addon.cLength(''), 0)
+    assert.equal(addon.cLength('é'.repeat(500)), 1000)
+    assert.throws(() => addon.cLength('a\0b'), nul)
+    assert.throws(() => addon.cLength('\0'), nul)
+    assert.throws(() => addon.cLength('ab\0'), nul)
+    assert.throws(() => addon.cLength('x'.repeat(1000) + '\0y'), nul)
+    assert.throws(() => addon.makeObject('a\0b', 1), nul)
   })
 
   // Strings just over the 255 bytes read in one call: Node-API writes
@@ -229,6 +273,24 @@ describe('structs, enums, unions, tuples', () => {
     assert.equal(addon.dot([1, 2, 3], [4, 5, 6]), 32)
     assert.throws(() => addon.dot([1, 2], [4, 5, 6]), { name: 'TypeError', message: /length 3, got length 2/ })
   })
+
+  test('the length of a tuple or fixed-size array is checked (#18)', () => {
+    assert.deepEqual(addon.swapPair([1, 'a']), ['a', 1])
+    const wrongLength = (expected, got) => ({ name: 'TypeError', message: `expected an array of length ${expected}, got length ${got}` })
+    // Too short: no longer an unrelated error about an `undefined` element.
+    assert.throws(() => addon.swapPair([1]), wrongLength(2, 1))
+    assert.throws(() => addon.swapPair([]), wrongLength(2, 0))
+    // Too long: extra elements are no longer ignored.
+    assert.throws(() => addon.swapPair([1, 'a', 'extra']), wrongLength(2, 3))
+    assert.throws(() => addon.dot([1, 2, 3, 4], [4, 5, 6]), wrongLength(3, 4))
+    assert.throws(() => addon.dot([1, 2, 3], []), wrongLength(3, 0))
+    assert.throws(() => addon.swapPair('ab'), { name: 'TypeError', message: 'expected an array of length 2' })
+    // Nested, with the path.
+    const point = { x: 0, y: 0 }
+    assert.throws(() => addon.drawingSize({ span: [1] }), { name: 'TypeError', message: 'span: expected an array of length 2, got length 1' })
+    assert.throws(() => addon.drawingSize({ span: [1, point, 2] }), { name: 'TypeError', message: 'span: expected an array of length 2, got length 3' })
+    assert.throws(() => addon.drawingSize({ weights: new Map([['a', [1, 2, 3]]]) }), { name: 'TypeError', message: 'weights["a"]: expected an array of length 2, got length 3' })
+  })
 })
 
 describe('errors', () => {
@@ -280,6 +342,13 @@ describe('raw values and callbacks', () => {
     assert.equal(addon.sumScores(() => many), 780)
     assert.equal(addon.sumScores(() => ({})), 0)
     assert.equal(addon.bigFromCallback(() => 2n ** 60n), 2n ** 60n)
+  })
+
+  test('optional callbacks and arrays of them (#17)', () => {
+    assert.equal(addon.applyOr(1, (x) => x + 1), 2)
+    assert.equal(addon.applyOr(1, null), 1)
+    assert.equal(addon.applyOr(1), 1)
+    assert.equal(addon.applyAll(1, [(x) => x * 2, null, (x) => x + 1]), 3)
   })
 
   test('failed Node-API calls report the host\'s message', () => {

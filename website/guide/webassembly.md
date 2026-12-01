@@ -31,14 +31,14 @@ npx napi-zig artifacts
 `os`/`cpu` restriction that depends on `@emnapi/core` and `@emnapi/runtime`
 (plus `@emnapi/wasi-threads` when threaded). The generated `index.js` tries
 the native binary for the platform first, then `wasm32-wasi-threads`, then
-`wasm32-wasi` - so wasm is a fallback (FreeBSD, an unusual CPU), never a
+`wasm32-wasi` - so wasm is a fallback (a platform or CPU without a native package), never a
 replacement.
 
 ### Browsers and bundlers
 
 Each wasm package also carries `<name>.<target>.browser.mjs`: an ES module
 that fetches the `.wasm` with `new URL('./<file>.wasm', import.meta.url)`
-(which webpack, Vite and Rollup turn into an asset), instantiates it on
+(which webpack and Vite turn into an asset), instantiates it on
 import (top-level await) and exports `load(options)` for more instances.
 The package's `exports` map sends Node.js, Bun and Deno (`node`) to the
 CommonJS loader and browsers and bundlers (`browser`, `import`) to the ES
@@ -62,9 +62,107 @@ For the threaded flavour in a browser:
 
 The browser WASI is minimal (console, clocks, random bytes; no files): pass
 a full one as `load({ wasi })` if the addon needs files. Tested in Chromium,
-Firefox and WebKit without a bundler; esbuild does not understand
-`new Worker(new URL(...))`, so the threaded flavour needs a bundler that
-does.
+Firefox and WebKit, and from 1.15 in apps built with each bundler below
+(`zig build test-bundlers`, in Chromium).
+
+### Per bundler
+
+**Vite** and **webpack 5** copy the `.wasm` and bundle the thread worker
+themselves: import the package.
+
+```js
+import addon from 'my-addon'
+```
+
+Vite needs ES module workers for the threaded flavour (its worker imports
+emnapi, and the entry uses top-level await), and its servers can send the
+isolation headers:
+
+```js
+// vite.config.js
+import { defineConfig } from 'vite'
+
+const headers = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+}
+
+export default defineConfig({
+  worker: { format: 'es' },
+  server: { headers },
+  preview: { headers },
+})
+```
+
+webpack needs no configuration (top-level await and
+`new Worker(new URL(...))` are on by default).
+
+**esbuild** and **Rollup** leave `new URL('./x.wasm', import.meta.url)`
+and `new Worker(new URL(...))` as they are, and the browser entry would
+then fetch files that are not there as soon as it is imported. For them,
+the wasm package (`my-addon-wasm32-wasi` or `my-addon-wasm32-wasi-threads`;
+with pnpm, make it a dependency of your own) also exports:
+
+| Export | What |
+| --- | --- |
+| `<wasm package>/load` | `load(options)` alone, with no instance made on import |
+| `<wasm package>/wasm` | the `.wasm`: let the bundler's asset loader give you its URL |
+| `<wasm package>/worker` | threaded: what each thread runs; bundle it as an entry point of its own |
+
+```js
+// app.js (threaded: in the app's worker)
+import { load } from 'my-addon-wasm32-wasi-threads/load'
+import wasm from 'my-addon-wasm32-wasi-threads/wasm'
+
+const addon = await load({
+  wasm: new URL(wasm, import.meta.url),
+  // threaded only: the bundle of 'my-addon-wasm32-wasi-threads/worker'
+  worker: new URL('./addon-thread.js', import.meta.url),
+})
+```
+
+esbuild, with its `file` loader for the `.wasm` and the thread worker as a
+second entry point:
+
+```js
+// build.js
+import { build } from 'esbuild'
+
+await build({
+  entryPoints: [
+    { in: 'src/app.js', out: 'app' },
+    { in: 'my-addon-wasm32-wasi-threads/worker', out: 'addon-thread' },
+  ],
+  bundle: true,
+  format: 'esm',
+  loader: { '.wasm': 'file' },
+  outdir: 'dist',
+})
+```
+
+Rollup, with `@rollup/plugin-node-resolve` and `@rollup/plugin-url`:
+
+```js
+// rollup.config.js
+import { nodeResolve } from '@rollup/plugin-node-resolve'
+import url from '@rollup/plugin-url'
+
+export default {
+  input: {
+    app: 'src/app.js',
+    'addon-thread': 'my-addon-wasm32-wasi-threads/worker',
+  },
+  output: { dir: 'dist', format: 'es' },
+  plugins: [
+    nodeResolve({ browser: true }),
+    url({ include: ['**/*.wasm'], limit: 0, fileName: '[name]-[hash][extname]' }),
+  ],
+}
+```
+
+The single-threaded flavour is the same without the worker entry and the
+`worker` option. The working setups are in
+[`tests/bundlers/`](https://github.com/hunghg255/napi-zig/tree/main/tests/bundlers).
 
 ## With `zig build`
 

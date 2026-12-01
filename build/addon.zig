@@ -81,6 +81,9 @@ pub const Addon = struct {
     /// Generated declarations, if enabled.
     dts_file: ?std.Build.LazyPath,
     dts_file_name: ?[]const u8,
+    /// The step that writes the declarations, if enabled. It also stops
+    /// the build when the root file does not call `napi.module(@This())`.
+    dts_step: ?*std.Build.Step.Run = null,
 
     /// Installs `<name>.node` (and the `.d.ts`) into the root of the install
     /// prefix (`zig-out/`) as part of the default install step.
@@ -114,6 +117,7 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         .dynamic_host = dynamic_host,
         .dynamic_host_scan = options.host_lookup == .scan,
         .delay_load = options.delay_load,
+        .image_name = options.name,
     });
     const is_wasm = options.target.result.cpu.arch.isWasm();
     // WebAssembly with the `atomics` feature is the threaded flavour: it
@@ -250,6 +254,7 @@ pub fn addAddonFrom(b: *std.Build, napi_builder: *std.Build, options: AddonOptio
         });
         const run = b.addRunArtifact(writer);
         addon.dts_file = run.addOutputFileArg(dts_name);
+        addon.dts_step = run;
         run.addFileArg(model.getEmittedBin());
         run.addFileArg(options.root_source_file);
     }
@@ -263,6 +268,9 @@ pub const NapiModuleOptions = struct {
     dynamic_host: bool = false,
     dynamic_host_scan: bool = false,
     delay_load: bool = false,
+    /// What tells this addon's type tags from another napi-zig addon's
+    /// (`napi.External`, iterators, streams; 1.13): the addon's name.
+    image_name: []const u8 = "",
 };
 
 /// Creates one instance of the `napi` module (and the `napi-sys` module
@@ -275,6 +283,7 @@ pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiMo
     build_options.addOption(bool, "dynamic_host", options.dynamic_host);
     build_options.addOption(bool, "dynamic_host_scan", options.dynamic_host_scan);
     build_options.addOption(bool, "delay_load", options.delay_load);
+    build_options.addOption(u64, "image_id", imageId(options.image_name));
 
     const options_module = build_options.createModule();
 
@@ -285,6 +294,13 @@ pub fn createNapiModule(b: *std.Build, napi_builder: *std.Build, options: NapiMo
     module.addImport("napi_build_options", options_module);
     module.addImport("napi-sys", sys);
     return module;
+}
+
+/// The seed of an addon's type tags (1.13): a hash of its name, so that two
+/// addons - even two builds of the same source under different names -
+/// refuse each other's handles, while every build stays reproducible.
+pub fn imageId(name: []const u8) u64 {
+    return std.hash.Wyhash.hash(0x6e6170692d696d67, name); // "napi-img"
 }
 
 /// Generates the import library that binds `napi_*` to `node.exe`, from the

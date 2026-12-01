@@ -96,7 +96,13 @@ pub fn statsAsync(values: []const f64) !napi.Async(Range) {
     return .spawn(statsWork, .{values});
 }
 
+/// `spin` work functions running right now (tests wait for one to start
+/// instead of sleeping).
+var spinning_now = std.atomic.Value(u32).init(0);
+
 fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
+    _ = spinning_now.fetchAdd(1, .monotonic);
+    defer _ = spinning_now.fetchSub(1, .monotonic);
     var i: u64 = 0;
     while (i < iterations) : (i += 1) {
         if (i % 1024 == 0 and token.isCancelled()) return error.Cancelled;
@@ -108,6 +114,71 @@ fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
 /// A long computation that can be cancelled with an `AbortSignal`.
 pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
     return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
+}
+
+/// How many `spin` tasks are running on the pool right now.
+pub fn spinning() u32 {
+    return spinning_now.load(.monotonic);
+}
+
+// --- results of aborted tasks (1.13) -----------------------------------------------
+
+var live_blobs = std.atomic.Value(i32).init(0);
+var finished_blob_work = std.atomic.Value(u32).init(0);
+
+/// Native memory behind a handle; counts its instances.
+const Blob = struct {
+    bytes: []u8,
+
+    pub fn deinit(self: *Blob) void {
+        napi.allocator.free(self.bytes);
+        _ = live_blobs.fetchSub(1, .monotonic);
+    }
+};
+
+/// A result that owns native resources in three ways: an external, a
+/// buffer handed over without a copy, and an optional one more.
+pub const Owned = struct {
+    blob: napi.External(Blob),
+    bytes: napi.OwnedBuffer,
+    spare: ?napi.External(Blob),
+};
+
+fn makeBlob(size: usize) !napi.External(Blob) {
+    const bytes = try napi.allocator.alloc(u8, size);
+    errdefer napi.allocator.free(bytes);
+    const blob = try napi.External(Blob).create(.{ .bytes = bytes });
+    _ = live_blobs.fetchAdd(1, .monotonic);
+    return blob;
+}
+
+fn ownedWork(size: u32) !Owned {
+    defer _ = finished_blob_work.fetchAdd(1, .release);
+    const blob = try makeBlob(size);
+    const bytes = try napi.allocator.alloc(u8, size);
+    @memset(bytes, 7);
+    return .{ .blob = blob, .bytes = .{ .data = bytes, .allocator = napi.allocator }, .spare = try makeBlob(size) };
+}
+
+/// Makes native resources on a worker thread. If `signal` aborts after the
+/// work has run, the result is never converted: napi-zig releases it.
+pub fn ownedAsync(size: u32, signal: ?napi.AbortSignal) napi.Async(Owned) {
+    return napi.Async(Owned).spawn(ownedWork, .{size}).cancelOn(signal);
+}
+
+/// How many `ownedAsync` work functions have finished.
+pub fn ownedWorkFinished() u32 {
+    return finished_blob_work.load(.acquire);
+}
+
+/// How many `Blob`s are alive (made and not yet released).
+pub fn liveBlobs() i32 {
+    return live_blobs.load(.monotonic);
+}
+
+/// The size of a blob, through its handle.
+pub fn blobSize(blob: napi.External(Blob)) u32 {
+    return @intCast(blob.ptr.bytes.len);
 }
 
 // --- promises ------------------------------------------------------------------
@@ -235,6 +306,26 @@ pub fn rewriteAsync(text: []const u8, rewrite: Rewrite) !napi.Async(napi.Outcome
     return .spawn(rewriteWork, .{pending});
 }
 
+/// A few bytes of plain arguments: sent without allocating (the data
+/// pointer of the call carries them).
+pub const Direction = enum { up, down };
+const Pulse = napi.ThreadsafeFunction(fn (u16, i8, Direction) void);
+
+fn pulseThread(count: u16, pulse: Pulse) void {
+    defer pulse.release();
+    for (0..count) |i| {
+        const n: u16 = @intCast(i);
+        pulse.callBlocking(.{ n, @as(i8, @intCast(@as(i32, @intCast(i % 256)) - 128)), if (i % 2 == 0) .up else .down }) catch return;
+    }
+}
+
+/// Calls `pulse(i, (i % 256) - 128, i even ? 'up' : 'down')` for i in
+/// 0..count from another thread.
+pub fn pulses(count: u16, pulse: Pulse) !void {
+    errdefer pulse.release();
+    try napi.spawnDetached(pulseThread, .{ count, pulse });
+}
+
 const Report = napi.ThreadsafeFunction(fn (?anyerror, u32) void);
 
 fn reportThread(fail: bool, report: Report) void {
@@ -261,6 +352,269 @@ pub fn echoLater(value: napi.Captured, echo: Echo) !void {
     errdefer echo.release();
     errdefer value.deinit();
     try napi.spawnDetached(echoThread, .{ value, echo });
+}
+
+// --- handles that outlive their env (#35) --------------------------------------
+
+/// What a worker hands over before it exits, for another thread to use
+/// and release afterwards (process-wide).
+var late_held: struct {
+    mutex: std.Io.Mutex = .init,
+    captured: ?napi.Captured = null,
+    callback: ?Progress = null,
+    reader: ?HeldReader = null,
+} = .{};
+
+const HeldReader = napi.ReadableStreamReader([]const u8);
+
+/// Keeps `value` - captured in the calling env - for `useHeldLate`.
+pub fn holdCaptured(value: napi.Captured) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.captured) |old| old.deinit();
+    late_held.captured = value;
+}
+
+/// Hands the held value back to JS - in the calling env.
+pub fn takeHeld() ?napi.Captured {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    defer late_held.captured = null;
+    return late_held.captured;
+}
+
+/// Keeps `callback` (a thread-safe function, which keeps the calling env's
+/// event loop alive) for `useHeldLate`.
+pub fn holdCallback(callback: Progress) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.callback) |old| old.release();
+    late_held.callback = callback;
+}
+
+/// Keeps a reader of `stream` for `useHeldLate`.
+pub fn holdStreamReader(stream: HeldReader) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.reader) |old| old.deinit();
+    late_held.reader = stream;
+}
+
+/// What `useHeldLate` found.
+pub const LateUse = struct {
+    /// Captured values released.
+    released: u32 = 0,
+    /// How a call of the held callback ended: "ok" or the error's name.
+    call: ?[]const u8 = null,
+    /// How a cancel of the held reader ended.
+    cancel: ?[]const u8 = null,
+};
+
+fn useHeldThread(result: *LateUse) void {
+    late_held.mutex.lockUncancelable(io);
+    defer late_held.mutex.unlock(io);
+    if (late_held.captured) |value| {
+        value.deinit();
+        result.released += 1;
+    }
+    late_held.captured = null;
+    if (late_held.callback) |callback| {
+        result.call = if (callback.call(.{ 1, "late" })) "ok" else |err| @errorName(err);
+        callback.release();
+    }
+    late_held.callback = null;
+    if (late_held.reader) |reader| {
+        result.cancel = if (reader.cancel("late")) |pending| blk: {
+            pending.deinit();
+            break :blk "ok";
+        } else |err| @errorName(err);
+        reader.deinit();
+    }
+    late_held.reader = null;
+}
+
+/// Uses and releases what was held, on a thread of its own (joined): the
+/// env they belong to may be gone by now.
+pub fn useHeldLate() !LateUse {
+    var result: LateUse = .{};
+    const thread = try std.Thread.spawn(napi.thread_config, useHeldThread, .{&result});
+    thread.join();
+    return result;
+}
+
+// --- a wait on a call whose env goes away (#44) ---------------------------------
+
+/// A call into a worker that another thread waits for, while the worker
+/// exits (process-wide).
+var late_wait: struct {
+    mutex: std.Io.Mutex = .init,
+    /// The waiting thread, joined once it has a result.
+    thread: ?std.Thread = null,
+    /// How its wait ended: "returned", "threw" or the error's name.
+    result: ?[]const u8 = null,
+    /// A call `pollLateCall` polls.
+    pending: ?Ask.Pending = null,
+} = .{};
+
+/// How `waitOnCall` waits for the answer.
+pub const WaitMode = enum {
+    /// `callWait` on a thread of its own.
+    call_wait,
+    /// `start` here, `Pending.wait` on a thread of its own.
+    wait,
+    /// `start` here, polled by the task `pollLateCall` makes.
+    poll,
+};
+
+fn lateOutcome(outcome: anytype) []const u8 {
+    const o = outcome catch |err| return @errorName(err);
+    return switch (o) {
+        .returned => "returned",
+        .threw => |thrown| blk: {
+            thrown.deinit();
+            break :blk "threw";
+        },
+    };
+}
+
+fn lateWaitThread(ask: ?Ask, pending: ?Ask.Pending) void {
+    const result = if (pending) |p| lateOutcome(p.wait(napi.allocator)) else blk: {
+        defer ask.?.release();
+        break :blk lateOutcome(ask.?.callWait(napi.allocator, .{1}));
+    };
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    late_wait.result = result;
+}
+
+/// Calls `ask(1)` and waits for the answer on another thread (or in a
+/// task: `.poll`), however long it takes - e.g. for a promise that never
+/// settles, in a worker that exits meanwhile.
+pub fn waitOnCall(mode: WaitMode, ask: Ask) !void {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    if (mode == .call_wait) {
+        errdefer ask.release();
+        late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ ask, null });
+        return;
+    }
+    defer ask.release();
+    const pending = try ask.start(.{1});
+    if (mode == .poll) {
+        late_wait.pending = pending;
+        return;
+    }
+    errdefer pending.deinit();
+    late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ null, pending });
+}
+
+/// How the wait `waitOnCall` started on a thread ended, or null while it
+/// still waits.
+pub fn lateWaitResult() ?[]const u8 {
+    late_wait.mutex.lockUncancelable(io);
+    const result = late_wait.result orelse {
+        late_wait.mutex.unlock(io);
+        return null;
+    };
+    late_wait.result = null;
+    const thread = late_wait.thread;
+    late_wait.thread = null;
+    late_wait.mutex.unlock(io);
+    if (thread) |t| t.join();
+    return result;
+}
+
+fn pollLateWork(alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll([]const u8) {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    const pending = late_wait.pending orelse return error.NothingPending;
+    return switch (pending.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |outcome| blk: {
+            late_wait.pending = null;
+            break :blk .{ .ready = lateOutcome(outcome) };
+        },
+    };
+}
+
+/// Waits - in this env, holding no thread - for the call that
+/// `waitOnCall('poll', ...)` started; resolves with how its wait ended.
+pub fn pollLateCall() napi.Async([]const u8) {
+    return .spawn(pollLateWork, .{});
+}
+
+// --- a value of the addon's own per env (napi.InstanceData) -------------------
+
+var per_env_deinits = std.atomic.Value(u32).init(0);
+var next_env_label = std.atomic.Value(u32).init(1);
+
+/// Made on first use in each env (its `init`), released with it.
+const EnvState = struct {
+    hits: u32 = 0,
+    /// Allocated, so that the leak check sees a missing `deinit`.
+    label: []u8,
+
+    pub fn init() !EnvState {
+        const n = next_env_label.fetchAdd(1, .monotonic);
+        return .{ .label = try std.fmt.allocPrint(napi.allocator, "env {d}", .{n}) };
+    }
+
+    pub fn deinit(self: *EnvState, env: napi.Env) void {
+        _ = env;
+        napi.allocator.free(self.label);
+        _ = per_env_deinits.fetchAdd(1, .monotonic);
+    }
+};
+
+/// A second per-env value, made from its defaults: each type has a slot.
+const EnvCounter = struct {
+    count: i32 = 0,
+};
+
+/// Counts a hit in the calling env; returns its label and hits so far.
+pub fn envHit(env: napi.Env) !struct { []const u8, u32 } {
+    const state = try napi.InstanceData(EnvState).getOrInit(env);
+    state.hits += 1;
+    return .{ state.label, state.hits };
+}
+
+/// Replaces the calling env's state (the old one's `deinit` runs).
+pub fn envReset(env: napi.Env, label: []const u8) !void {
+    _ = try napi.InstanceData(EnvState).set(env, .{ .label = try napi.allocator.dupe(u8, label) });
+}
+
+/// Takes the calling env's state away (null if it has none): its hits.
+pub fn envTake(env: napi.Env) ?u32 {
+    var state = napi.InstanceData(EnvState).take(env) orelse return null;
+    defer state.deinit(env);
+    return state.hits;
+}
+
+/// Adds `by` to the calling env's counter.
+pub fn envCount(env: napi.Env, by: i32) !i32 {
+    const counter = try napi.InstanceData(EnvCounter).getOrInit(env);
+    counter.count += by;
+    return counter.count;
+}
+
+/// How many `EnvState` values have been released (process-wide).
+pub fn envStateDeinits() u32 {
+    return per_env_deinits.load(.monotonic);
+}
+
+/// Whether this build checks for misuse (Debug, ReleaseSafe).
+pub fn runtimeSafety() bool {
+    return std.debug.runtime_safety;
+}
+
+var foreign_instance_data: u64 = 0;
+
+/// What napi-zig must not be done to: the env's instance data replaced by
+/// a raw `napi_set_instance_data`. Then uses the env's state.
+pub fn clobberInstanceData(env: napi.Env) !void {
+    _ = try napi.InstanceData(EnvCounter).getOrInit(env);
+    _ = napi.c.napi_set_instance_data(env.raw, &foreign_instance_data, null, null);
+    _ = try napi.InstanceData(EnvCounter).getOrInit(env);
 }
 
 // --- pool jobs that wait without a thread (1.8) --------------------------------
@@ -401,6 +755,71 @@ pub fn upperChunks(text: []const u8, size: u32) !napi.AsyncIterator(Chunks) {
 
 pub fn liveAsyncIterators() i32 {
     return live_async_iterators.load(.monotonic);
+}
+
+// --- when deinit runs (1.15) ------------------------------------------------------
+
+var probe_deinits = std.atomic.Value(u32).init(0);
+/// A `Probe` step is running and waits for `releaseProbe`.
+var probe_held = std.atomic.Value(bool).init(false);
+var probe_release = std.atomic.Value(bool).init(false);
+
+const Probe = struct {
+    next_value: u32 = 0,
+    limit: u32,
+    /// `next` fails here (null: never).
+    fail_at: ?u32,
+    /// `next` waits for `releaseProbe` before producing this value.
+    hold_at: ?u32,
+    /// Cleared by `deinit`: a step after it would see it.
+    alive: bool = true,
+
+    pub fn next(self: *Probe) !?u32 {
+        if (!self.alive) @panic("Probe.next after deinit");
+        if (self.hold_at == self.next_value) {
+            probe_held.store(true, .release);
+            while (!probe_release.load(.acquire)) std.atomic.spinLoopHint();
+            probe_release.store(false, .monotonic);
+            probe_held.store(false, .release);
+        }
+        if (self.fail_at == self.next_value) return error.ProbeFailed;
+        if (self.next_value == self.limit) return null;
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+
+    pub fn deinit(self: *Probe) void {
+        if (!self.alive) @panic("Probe.deinit twice");
+        self.alive = false;
+        _ = probe_deinits.fetchAdd(1, .monotonic);
+    }
+};
+
+/// Counts to `limit`, failing at `fail_at` and pausing before `hold_at`
+/// until `releaseProbe()`; reads `read_ahead` ahead. Counts its `deinit`s
+/// in `probeDeinits`.
+pub fn probe(limit: u32, fail_at: ?u32, hold_at: ?u32, read_ahead: ?u32) napi.AsyncIterator(Probe) {
+    return .{ .state = .{ .limit = limit, .fail_at = fail_at, .hold_at = hold_at }, .read_ahead = read_ahead orelse 0 };
+}
+
+/// `probe` as a `ReadableStream`.
+pub fn probeStream(limit: u32, high_water_mark: ?u32) napi.ReadableStream(Probe) {
+    return .{ .state = .{ .limit = limit, .fail_at = null, .hold_at = null }, .high_water_mark = high_water_mark orelse 1 };
+}
+
+/// How many `Probe`s have run `deinit`.
+pub fn probeDeinits() u32 {
+    return probe_deinits.load(.monotonic);
+}
+
+/// Whether a `Probe` step waits for `releaseProbe`.
+pub fn probeHeld() bool {
+    return probe_held.load(.acquire);
+}
+
+/// Lets the waiting `Probe` step go on.
+pub fn releaseProbe() void {
+    probe_release.store(true, .release);
 }
 
 // --- read-ahead -----------------------------------------------------------------
@@ -1416,6 +1835,187 @@ pub fn threadWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
     return .spawn(threadWakeWork, .{ runs, times });
 }
 
+// --- waiting for an event without wakers by hand (napi.Latch, napi.Channel, 1.15) ---
+
+/// A one-shot event JS (or another thread) opens with a value, awaited by
+/// any number of promises that hold no thread meanwhile: `napi.Latch`
+/// keeps the wakers.
+pub const Gate = struct {
+    _latch: napi.Latch(u32),
+
+    pub fn init() !Gate {
+        return .{ ._latch = try .init() };
+    }
+
+    pub fn deinit(self: *Gate) void {
+        // (Tasks that wait have handles of their own.)
+        self._latch.deinit();
+    }
+
+    /// Resolves with the value once the gate opens.
+    pub fn wait(self: *Gate) napi.Async(u32) {
+        return self._latch.task();
+    }
+
+    /// The same, from a pool thread that blocks until the gate opens -
+    /// or, with `timeout_ms`, rejects with `Timeout` after that long.
+    pub fn waitBlocking(self: *Gate, timeout_ms: ?u32) napi.Async(u32) {
+        return .spawn(gateBlockingWork, .{ self._latch.share(), timeout_ms });
+    }
+
+    /// Opens the gate; false if it was open already (the first value stays).
+    pub fn open(self: *Gate, value: u32) bool {
+        return self._latch.set(value);
+    }
+
+    /// Opens the gate from a thread of its own.
+    pub fn openFromThread(self: *Gate, value: u32) !void {
+        const latch = self._latch.share();
+        errdefer latch.deinit();
+        try napi.spawnDetached(openGateThread, .{ latch, value });
+    }
+
+    /// The value, once open.
+    pub fn current(self: *Gate) ?u32 {
+        return self._latch.get();
+    }
+
+    pub fn isOpen(self: *Gate) bool {
+        return self._latch.isSet();
+    }
+};
+
+fn gateBlockingWork(latch: napi.Latch(u32), timeout_ms: ?u32) !u32 {
+    // (The task owns the handle: it is released when the task ends.)
+    const ms = timeout_ms orelse return latch.wait();
+    return latch.timedWait(@as(u64, ms) * std.time.ns_per_ms);
+}
+
+fn openGateThread(latch: napi.Latch(u32), value: u32) void {
+    defer latch.deinit();
+    _ = latch.set(value);
+}
+
+/// What `ticks` sends: the label is formatted on the producing thread's
+/// stack, and the channel copies it.
+pub const Tick = struct { n: u32, label: []const u8 };
+const Ticks = napi.Channel(Tick);
+
+/// Ticks sent so far (what the tests watch the backpressure with).
+var ticks_sent = std.atomic.Value(u32).init(0);
+
+/// Producer threads still running (each counts itself out once its
+/// handle is released).
+var tick_producers = std.atomic.Value(u32).init(0);
+
+fn tickThread(out: Ticks, from: u32, count: u32, producer: u32) void {
+    defer _ = tick_producers.fetchSub(1, .monotonic);
+    defer out.deinit();
+    var buf: [32]u8 = undefined;
+    for (from..from + count) |i| {
+        const label = std.fmt.bufPrint(&buf, "p{d} tick {d}", .{ producer, i }) catch unreachable;
+        // Blocks while the channel is full; the reader is gone: stop.
+        out.sendWait(.{ .n = @intCast(i), .label = label }) catch return;
+        _ = ticks_sent.fetchAdd(1, .monotonic);
+    }
+}
+
+/// `count` ticks from each of `producers` threads (default 1), through a
+/// channel of `capacity` (default 2), read with `for await`. Each
+/// producer counts on from where the previous one stops.
+pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ticks.Receiver) {
+    const out: Ticks = try .init(capacity orelse 2);
+    // The last producer to finish ends the iteration.
+    defer out.deinit();
+    var receiver = try out.receiver();
+    errdefer receiver.deinit();
+    for (0..producers orelse 1) |p| {
+        const sender = out.share();
+        errdefer sender.deinit();
+        _ = tick_producers.fetchAdd(1, .monotonic);
+        errdefer _ = tick_producers.fetchSub(1, .monotonic);
+        try napi.spawnDetached(tickThread, .{ sender, @as(u32, @intCast(p)) * count, count, @as(u32, @intCast(p)) });
+    }
+    return .{ .state = receiver };
+}
+
+/// How many ticks the producers have sent (and resets the count).
+pub fn ticksSent() u32 {
+    return ticks_sent.swap(0, .monotonic);
+}
+
+/// How many `ticks` producer threads are still running.
+pub fn tickProducers() u32 {
+    return tick_producers.load(.monotonic);
+}
+
+const Letters = napi.Channel([]const u8);
+
+/// Messages JS sends and reads back - with `for await`, as a stream or
+/// from a pool thread - through a channel of bounded capacity.
+pub const Mailbox = struct {
+    _channel: Letters,
+
+    pub fn init(capacity: ?u32) !Mailbox {
+        return .{ ._channel = try .init(capacity orelse 2) };
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        self._channel.deinit();
+    }
+
+    /// Sends now: throws `Full` when the mailbox is full, `Closed` once it
+    /// is closed or its reader is gone.
+    pub fn send(self: *Mailbox, text: []const u8) !void {
+        try self._channel.send(text);
+    }
+
+    /// Resolves once there was room for `text`; waits without a thread.
+    pub fn sendLater(self: *Mailbox, text: []const u8) napi.Async(void) {
+        // (`text` lives in the task's arena, across runs.)
+        return .spawn(sendLaterWork, .{ self._channel.share(), text });
+    }
+
+    /// No more messages: the reader ends once it has read the rest.
+    pub fn close(self: *Mailbox) void {
+        self._channel.close();
+    }
+
+    pub fn isClosed(self: *Mailbox) bool {
+        return self._channel.isClosed();
+    }
+
+    /// The mailbox's one reader (`AlreadyReceiving` the second time).
+    pub fn messages(self: *Mailbox) !napi.AsyncIterator(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// The reader as a `ReadableStream<string>`.
+    pub fn stream(self: *Mailbox) !napi.ReadableStream(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// Reads every message on a pool thread (blocking it), until the
+    /// mailbox is closed.
+    pub fn collect(self: *Mailbox) !napi.Async([]const []const u8) {
+        return .spawn(collectWork, .{try self._channel.receiver()});
+    }
+};
+
+fn sendLaterWork(waker: napi.Waker, out: Letters, text: []const u8) !napi.Poll(void) {
+    return switch (out.pollSend(waker, text)) {
+        .pending => .pending,
+        .ready => |sent| .{ .ready = try sent },
+    };
+}
+
+fn collectWork(alloc: std.mem.Allocator, receiver: Letters.Receiver) ![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    var r = receiver;
+    while (try r.nextWait(alloc)) |message| try all.append(alloc, message);
+    return all.items;
+}
+
 comptime {
     napi.module(@This());
 }
@@ -1619,6 +2219,8 @@ pub const Inbox = struct {
     _waker: ?napi.Waker = null,
     /// Steps that ran (atomic: read on the JS thread while one runs).
     _steps: std.atomic.Value(u32) = .init(0),
+    /// Whether the latest `next` step is parked, waiting for a message.
+    _parked: bool = false,
     /// `throw()` with an error is survived this many times.
     _tolerance: u32,
 
@@ -1641,9 +2243,11 @@ pub const Inbox = struct {
         _ = self._steps.fetchAdd(1, .monotonic);
         self._mutex.lockUncancelable(io);
         defer self._mutex.unlock(io);
+        self._parked = false;
         if (self._messages.items.len == 0) {
             if (self._ended) return .{ .ready = null };
             self._waker = waker;
+            self._parked = true;
             return .pending;
         }
         const message = self._messages.orderedRemove(0);
@@ -1696,6 +2300,14 @@ pub const Inbox = struct {
 
     pub fn steps(self: *const Inbox) u32 {
         return self._steps.load(.monotonic);
+    }
+
+    /// Whether a `next` step is parked, waiting for a message (tests wait
+    /// for this instead of sleeping).
+    pub fn parked(self: *Inbox) bool {
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        return self._parked;
     }
 };
 

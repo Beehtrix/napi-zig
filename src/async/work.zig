@@ -164,6 +164,10 @@ pub const Task = struct {
         /// JS thread: convert the stored result. An error result becomes
         /// `.rejected`; a conversion failure is returned as an error.
         settle: *const fn (task: *Task, env: Env) Error!Settlement,
+        /// JS thread: the task was aborted after its work function
+        /// produced a result, which will never be converted: release what
+        /// it owns (1.13; `convert.discard`).
+        discard: *const fn (task: *Task, env: Env) void,
         destroy: *const fn (task: *Task) void,
         /// The work function returns `napi.Poll` and takes a `Waker`.
         polls: bool = false,
@@ -347,9 +351,13 @@ pub const Task = struct {
             return task.parkOrRerun(env);
         }
         // (A null rejection: not even the error object could be created.)
-        const settlement: Task.Settlement = if (task.cancelled.load(.acquire))
-            .{ .rejected = task.abortReason(env) catch null }
-        else if (status != .ok)
+        const settlement: Task.Settlement = if (task.cancelled.load(.acquire)) blk: {
+            // Aborted, but the work may have run to the end before it saw
+            // the signal: its result is dropped, not converted, so what it
+            // owns is released here (1.13).
+            if (status == .ok) task.vtable.discard(task, env);
+            break :blk .{ .rejected = task.abortReason(env) catch null };
+        } else if (status != .ok)
             .{ .rejected = env.createZigError(error.AsyncWorkCancelled) catch null }
         else
             task.vtable.settle(task, env) catch |err| .{
@@ -619,9 +627,12 @@ pub fn Async(comptime T: type) type {
                 task: Task,
                 args: Args,
                 result: anyerror!T,
+                /// `result` was set: the work function ran to the end
+                /// (rather than not at all, or only to `.pending`).
+                produced: bool = false,
 
                 const J = @This();
-                const vtable: Task.VTable = .{ .execute = &execute, .settle = &settle, .destroy = &destroy, .polls = polls };
+                const vtable: Task.VTable = .{ .execute = &execute, .settle = &settle, .discard = &discard, .destroy = &destroy, .polls = polls };
 
                 fn execute(task: *Task) void {
                     const job: *J = @alignCast(@fieldParentPtr("task", task));
@@ -644,16 +655,21 @@ pub fn Async(comptime T: type) type {
                     }
                     if (!polls) {
                         job.result = @call(.auto, func, call_args);
+                        job.produced = true;
                         return;
                     }
-                    const produced = @call(.auto, func, call_args);
-                    const poll = if (@typeInfo(Returned) == .error_union) produced catch |err| {
+                    const returned = @call(.auto, func, call_args);
+                    const poll = if (@typeInfo(Returned) == .error_union) returned catch |err| {
                         job.result = err;
+                        job.produced = true;
                         return;
-                    } else produced;
+                    } else returned;
                     switch (poll) {
                         .pending => task.returned_pending.store(true, .release),
-                        .ready => |value| job.result = value,
+                        .ready => |value| {
+                            job.result = value;
+                            job.produced = true;
+                        },
                     }
                 }
 
@@ -665,6 +681,13 @@ pub fn Async(comptime T: type) type {
                         task.zig_error = true;
                         return .{ .rejected = try env.createZigError(err) };
                     }
+                }
+
+                fn discard(task: *Task, env: Env) void {
+                    const job: *J = @alignCast(@fieldParentPtr("task", task));
+                    if (!job.produced) return;
+                    job.produced = false;
+                    if (job.result) |value| convert.discard(env, value) else |_| {}
                 }
 
                 fn destroy(task: *Task) void {

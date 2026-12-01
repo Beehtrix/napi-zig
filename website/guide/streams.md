@@ -24,7 +24,8 @@ and `examples/basic`.
 
 `Iter` is any struct with `pub fn next(self: *Iter) ?Item` (or `!?Item`, and
 optionally an `Allocator` parameter); `null` ends the iteration, and an
-optional `deinit` runs when the iterator is collected.
+optional `deinit` runs when the iterator is collected (a `napi.AsyncIterator`
+runs it sooner: below).
 
 ```zig
 const FibIterator = struct {
@@ -101,6 +102,14 @@ and frees it in `deinit` (which runs on the JS thread). An error from `next`
 rejects that `next()` and ends the iteration; `return()` (leaving a
 `for await` early) ends it too.
 
+`deinit` runs as soon as the iteration is over - the end, an error,
+`return()` - and no step is in flight (with one in flight, when it
+finishes). An iterator dropped before its end runs it once it is collected.
+(From 1.15; before, `deinit` always waited for the collection, which a
+conservative collector such as Bun's can put off for good: a producer
+thread blocked on a full channel then never learnt that its reader had
+gone.)
+
 ### Read-ahead
 
 By default each `next()` runs exactly one step. With `read_ahead = n` the
@@ -137,7 +146,7 @@ pub fn next(self: *FeedReader, alloc: std.mem.Allocator, waker: napi.Waker) !nap
 collected even with a read-ahead step parked. The waker is valid until the
 iterator's `deinit` returns. See `Feed` in `examples/async`.
 
-### `throw()` <Badge type="warning" text="experimental, 1.12" />
+### `throw()`
 
 `it.throw(err)` ends the iteration and rejects with `err` itself, unless
 `Iter` has a `throw` hook, which runs as a step and answers with an item, the
@@ -189,7 +198,8 @@ for await (const n of addon.countStream(5)) console.log(n) // 0 1 2 3 4
 ```
 
 `null` closes the stream, a Zig error errors it, and `cancel(reason)` ends
-the iteration like `return()`. The stream is built with
+the iteration like `return()`; either way `deinit` runs then, as for an
+async iterator (from 1.15). The stream is built with
 `new ReadableStream({ pull, cancel })`, so it works on Node.js 20 too; set
 `.class` to construct another `ReadableStream` class (a polyfill or a
 subclass). Yield `napi.Bytes` for a byte stream (`ReadableStream<Uint8Array>`).

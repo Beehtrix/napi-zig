@@ -105,3 +105,39 @@ export const letters: string[] = Array.from(new addon.Letters('abc'))
 for (const letter of new addon.Letters('xyz')) letter.toUpperCase()
 // @ts-expect-error next takes a number
 fib.next('2')
+
+// Generator classes and napi_extends (1.15).
+const countdown = new addon.Countdown('launch', 3)
+export const tape: addon.Tape = countdown
+export const countdownLabel: string = countdown.label() + countdown.reads
+export const countdownItems: number[] = [...countdown]
+export const countdownFinal: IteratorResult<number, number | undefined> = countdown.return()
+export const countdownIterator: Iterator<number, number | undefined, undefined> = countdown
+const scaled = new addon.ScaledFib(3, 5)
+export const scaledAsFib: addon.Fib = scaled
+export const scaledStep: IteratorResult<number, string | undefined> = scaled.next(1)
+export const scaledValue: number = scaled.scaled() + scaled.factor
+export const scaledItems: number[] = [...scaled]
+const even = new addon.EvenFib(10)
+export const evenAsFib: addon.Fib = even
+export const evenItems: number[] = Array.from(even)
+export const evenStep: IteratorResult<number, undefined> = even.next()
+export const evenHistory: string = even.history() + even.skipped
+export const tagged: addon.ScaledFib = new addon.TaggedFib(1)
+export const taggedTag: number = new addon.TaggedFib(2).tag
+const ticker = new addon.Ticker('tick', 3)
+export const tickerAsTape: addon.Tape = ticker
+export const tickerStep: Promise<IteratorResult<number, number | undefined>> = ticker.next(1)
+export const tickerIterator: AsyncIterator<number, number | undefined, number> = ticker
+const double = new addon.DoubleTicker('double', 2)
+export const doubleAsTicker: addon.Ticker = double
+export const doubleName: string = double.name() + double.label()
+export const doubleStep: Promise<IteratorResult<number, undefined>> = double.next()
+export async function tickerItems(): Promise<number[]> {
+  const items: number[] = []
+  for await (const n of new addon.NamedTicker('n', 2)) items.push(n)
+  for await (const n of double) items.push(n)
+  return items
+}
+// @ts-expect-error a Countdown yields numbers
+export const notStrings: string[] = [...new addon.Countdown('x', 1)]

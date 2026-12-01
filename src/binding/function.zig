@@ -15,19 +15,60 @@ const This = @import("../core/value.zig").This;
 /// The allocator handed to a synchronous call: a small buffer on the native
 /// stack, falling back to an arena. Most calls (a short string in, a short
 /// string out) never touch the heap.
+///
+/// With an env (`initIn`), the arena's heap memory is kept for the next
+/// call in that env (up to `retained_limit` bytes) instead of being given
+/// back: large blocks would otherwise be mapped and unmapped by the
+/// allocator on every call (`std.heap.smp_allocator` maps anything over
+/// 32 KiB directly), which made a 64 KiB string argument several times
+/// slower to read than with `malloc`.
 pub const CallAllocator = struct {
     buffer: [stack_size]u8 align(16) = undefined,
     used: usize = 0,
     arena: ArenaAllocator,
+    /// The env whose spare arena this call may borrow, until it has tried.
+    env: ?Env = null,
+    /// Where this call's arena goes back to (the env's slot), once the
+    /// stack buffer overflowed.
+    slot: ?*?ArenaAllocator.State = null,
 
     pub const stack_size = 1024;
+    pub const retained_limit = 1024 * 1024;
 
     pub fn init() CallAllocator {
         return .{ .arena = .init(config.allocator) };
     }
 
+    /// A call allocator that reuses the heap memory of earlier calls in `env`.
+    pub fn initIn(env: Env) CallAllocator {
+        return .{ .arena = .init(config.allocator), .env = env };
+    }
+
     pub fn deinit(self: *CallAllocator) void {
+        if (self.slot) |slot| {
+            // A nested call may have filled the slot meanwhile: keep one.
+            if (slot.* == null and self.arena.reset(.{ .retain_with_limit = retained_limit })) {
+                slot.* = self.arena.state;
+                return;
+            }
+        }
         self.arena.deinit();
+    }
+
+    /// Takes the env's spare arena, if there is one, on the first
+    /// allocation the stack buffer cannot serve.
+    fn borrow(self: *CallAllocator) void {
+        const env = self.env orelse return;
+        self.env = null;
+        // (The unit tests link no Node-API.)
+        if (@import("builtin").is_test) return;
+        const data = env.instanceDataOrNull() orelse return;
+        self.slot = &data.spare_call_arena;
+        if (data.spare_call_arena) |state| {
+            self.arena.deinit();
+            self.arena = state.promote(config.allocator);
+            data.spare_call_arena = null;
+        }
     }
 
     pub fn allocator(self: *CallAllocator) Allocator {
@@ -47,6 +88,7 @@ pub const CallAllocator = struct {
             self.used = start + len;
             return self.buffer[start..].ptr;
         }
+        if (self.env != null) self.borrow();
         return self.arena.allocator().rawAlloc(len, alignment, ret_addr);
     }
 
@@ -204,26 +246,27 @@ fn invokeBound(
 ) anyerror!Payload(@TypeOf(func)) {
     const F = @TypeOf(func);
     var argv: [boundJsParamCount(F, Self, Bound)]c.napi_value = undefined;
-    var args = try decodeInto(func, Self, Bound, receiver, env, info, arena, &argv);
+    var args = try decodeInto(func, Self, Bound, receiver, env, info, arena, &argv, null);
     const result = @call(.auto, func, args);
     if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
 }
 
-/// The decoded arguments of a call to `func` (a method of `Self`, or a
-/// free function), without calling it: the receiver is checked and every
-/// JS argument converted first, so a caller that keeps state (a generator,
-/// 1.12) changes nothing when this fails. Release resources the arguments
-/// hold with `abandonArgs` if the function is then not called.
+/// The decoded arguments of a call to `func`, a method of `Self` called
+/// on `self` (the receiver, already unwrapped), without calling it: every
+/// JS argument is converted first, so a caller that keeps state (a
+/// generator, 1.12) changes nothing when this fails. Release resources the
+/// arguments hold with `abandonArgs` if the function is then not called.
 pub fn decodeArgs(
     comptime func: anytype,
-    comptime Self: ?type,
+    comptime Self: type,
     env: Env,
     info: c.napi_callback_info,
     arena: Allocator,
+    self: *Self,
 ) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
     var argv: [jsParamCount(@TypeOf(func), Self)]c.napi_value = undefined;
-    return decodeInto(func, Self, null, .method, env, info, arena, &argv);
+    return decodeInto(func, Self, null, .method, env, info, arena, &argv, self);
 }
 
 /// Gives back what decoded arguments acquired (see `decodeArgs`).
@@ -240,6 +283,8 @@ fn decodeInto(
     info: c.napi_callback_info,
     arena: Allocator,
     argv: *[boundJsParamCount(@TypeOf(func), Self, Bound)]c.napi_value,
+    /// The receiver, if the caller unwrapped it already.
+    known_self: if (Self) |S| ?*S else ?*anyopaque,
 ) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
     const F = @TypeOf(func);
     const fn_info = @typeInfo(F).@"fn";
@@ -261,7 +306,7 @@ fn decodeInto(
             .allocator => args[i] = arena,
             .this => args[i] = .{ .value = .{ .env = env, .raw = this } },
             .self => {
-                const ptr = try class.Class(Self.?).unwrapThis(receiver, env, this);
+                const ptr = known_self orelse try class.Class(Self.?).unwrapThis(receiver, env, this);
                 args[i] = if (P == Self.?) ptr.* else ptr;
             },
             .js => {
@@ -348,7 +393,7 @@ fn callbackFor(comptime func: anytype, comptime Self: ?type, comptime Bound: ?ty
                 };
                 return task.start(env, arena);
             }
-            var call: CallAllocator = .init();
+            var call: CallAllocator = .initIn(env);
             defer call.deinit();
             const result = try invokeBound(func, Self, Bound, receiver, env, info, call.allocator());
             return convert.toJs(env, result);

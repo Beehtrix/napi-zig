@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "dynamic_host", false);
     build_options.addOption(bool, "dynamic_host_scan", false);
     build_options.addOption(bool, "delay_load", false);
+    build_options.addOption(u64, "image_id", addon.imageId(""));
     const sys_module = b.addModule("napi-sys", .{
         .root_source_file = b.path("src/sys/sys.zig"),
         .target = target,

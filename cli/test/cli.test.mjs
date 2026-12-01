@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url'
 import * as zlib from 'node:zlib'
 import { crc32, fingerprint, zigName } from '../lib/new.mjs'
 import { buildsNative, optimizeMode, zigBuildArgs } from '../lib/build.mjs'
-import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
+import { ANDROID_API, TARGETS, androidLibcFile, findTarget, hostTargetId, targetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
-import { npmCommand } from '../lib/publish.mjs'
+import { isPublished, npmCommand } from '../lib/publish.mjs'
 import { wasmMemoryImport } from '../lib/wasm-memory.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -59,6 +59,88 @@ describe('helpers', () => {
     assert.equal(zigTriple(findTarget('linux-x64-gnu')), 'x86_64-linux-gnu.2.28')
     assert.equal(zigTriple(findTarget('darwin-arm64')), 'aarch64-macos')
     assert.throws(() => findTarget('plan9-x64'), /unknown target/)
+  })
+
+  test('more targets: 32-bit ARM and x86, riscv64, FreeBSD, Android', () => {
+    const fields = (id) => {
+      const { os, cpu, libc } = findTarget(id)
+      return { os, cpu, libc, triple: zigTriple(findTarget(id)) }
+    }
+    assert.deepEqual(fields('linux-arm-gnueabihf'), { os: 'linux', cpu: ['arm'], libc: 'glibc', triple: 'arm-linux-gnueabihf.2.28' })
+    assert.deepEqual(fields('linux-riscv64-gnu'), { os: 'linux', cpu: ['riscv64'], libc: 'glibc', triple: 'riscv64-linux-gnu.2.28' })
+    assert.deepEqual(fields('win32-ia32'), { os: 'win32', cpu: ['ia32'], libc: undefined, triple: 'x86-windows-gnu' })
+    assert.deepEqual(fields('freebsd-x64'), { os: 'freebsd', cpu: ['x64'], libc: undefined, triple: 'x86_64-freebsd' })
+    assert.deepEqual(fields('android-arm64'), { os: 'android', cpu: ['arm64'], libc: undefined, triple: `aarch64-linux-android.${ANDROID_API}` })
+    // The id the generated index.js computes for each platform (process.platform, process.arch).
+    assert.equal(targetId('linux', 'arm'), 'linux-arm-gnueabihf')
+    assert.equal(targetId('linux', 'riscv64'), 'linux-riscv64-gnu')
+    assert.equal(targetId('linux', 'x64', true), 'linux-x64-musl')
+    assert.equal(targetId('win32', 'ia32'), 'win32-ia32')
+    assert.equal(targetId('freebsd', 'x64'), 'freebsd-x64')
+    assert.equal(targetId('android', 'arm64'), 'android-arm64')
+    // Every native target is reachable that way: os, cpu and libc agree with its id.
+    for (const target of TARGETS.filter((t) => !t.wasm && !t.merge)) {
+      assert.equal(targetId(target.os, target.cpu[0], target.libc === 'musl'), target.id)
+    }
+  })
+
+  test('android: a zig --libc file for the NDK', () => {
+    const ndk = mkdtempSync(join(tmpdir(), 'napi-zig-ndk-'))
+    try {
+      const android = findTarget('android-arm64')
+      assert.throws(() => androidLibcFile(ndk, android), /does not look like an Android NDK/)
+      const sysroot = join(ndk, 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'sysroot')
+      mkdirSync(join(sysroot, 'usr', 'include', 'aarch64-linux-android'), { recursive: true })
+      assert.throws(() => androidLibcFile(ndk, android, 'linux'), new RegExp(`no API ${ANDROID_API} libraries`))
+      const crt = join(sysroot, 'usr', 'lib', 'aarch64-linux-android', String(ANDROID_API))
+      mkdirSync(crt, { recursive: true })
+      const lines = Object.fromEntries(androidLibcFile(ndk, android, 'linux').trim().split('\n').map((l) => l.split('=')))
+      assert.deepEqual(lines, {
+        include_dir: join(sysroot, 'usr', 'include'),
+        sys_include_dir: join(sysroot, 'usr', 'include', 'aarch64-linux-android'),
+        crt_dir: crt,
+        cc_dir: crt,
+        msvc_lib_dir: '',
+        kernel32_lib_dir: '',
+        darwin_sdk_dir: '',
+      })
+      // (Whatever the build machine: the NDK's only host directory is used.)
+      assert.equal(androidLibcFile(ndk, android, 'darwin').includes(crt), true)
+    } finally {
+      rmSync(ndk, { recursive: true, force: true })
+    }
+  })
+
+  test('the generated index.js resolves every native target', () => {
+    const template = readFileSync(join(here, '..', 'template', 'index.js.tmpl'), 'utf8')
+      .replaceAll('{{ADDON_NAME}}', 'demo')
+      .replaceAll('{{PACKAGE_NAME}}', '@acme/demo')
+    // Runs index.js as a given platform, with nothing installed: the error
+    // names the packages it looked for.
+    const lookups = (platform, arch, glibc) => {
+      const requested = []
+      const fakeRequire = (name) => {
+        if (name === 'node:fs') return { existsSync: () => false }
+        if (name === 'node:path') return { join: (...parts) => parts.join('/') }
+        requested.push(name)
+        throw new Error(`Cannot find module '${name}'`)
+      }
+      const fakeProcess = { platform, arch, report: { getReport: () => ({ header: glibc ? { glibcVersionRuntime: glibc } : {} }) } }
+      const module = { exports: {} }
+      assert.throws(
+        () => new Function('require', 'module', 'exports', '__dirname', 'process', template)(fakeRequire, module, module.exports, '/x', fakeProcess),
+        /no binary found/,
+      )
+      return requested
+    }
+    for (const target of TARGETS.filter((t) => !t.wasm && !t.merge)) {
+      for (const arch of target.cpu) {
+        const requested = lookups(target.os, arch, target.libc === 'glibc' ? '2.31' : null)
+        assert.ok(requested.includes(`@acme/demo-${target.id}`), `${target.id}: looked for ${requested.join(', ')}`)
+      }
+    }
+    assert.deepEqual(lookups('linux', 'arm', '2.36'), ['@acme/demo-linux-arm-gnueabihf', '@acme/demo-wasm32-wasi-threads', '@acme/demo-wasm32-wasi'])
+    assert.ok(lookups('darwin', 'arm64').includes('@acme/demo-darwin-universal'))
   })
 })
 
@@ -120,6 +202,45 @@ describe('portable builds', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('android-arm64 builds against the NDK through --libc', { skip: process.platform === 'win32' && 'needs an executable script as zig' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'napi-zig-android-'))
+    try {
+      const log = join(dir, 'zig-args.jsonl')
+      const fakeZig = join(dir, 'fake-zig.mjs')
+      // Records its arguments and the --libc file it was given.
+      writeFileSync(fakeZig, [
+        `#!${process.execPath}`,
+        "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'",
+        'const args = process.argv.slice(2)',
+        "const libc = args.includes('--libc') ? readFileSync(args[args.indexOf('--libc') + 1], 'utf8') : null",
+        `appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, libc }) + '\\n')`,
+        "writeFileSync(args[args.indexOf('--prefix') + 1] + '/demo.node', '')",
+        '',
+      ].join('\n'))
+      chmodSync(fakeZig, 0o755)
+      const ndk = join(dir, 'ndk')
+      const crt = join(ndk, 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'sysroot', 'usr', 'lib', 'aarch64-linux-android', String(ANDROID_API))
+      mkdirSync(crt, { recursive: true })
+      const project = join(dir, 'demo')
+      mkdirSync(project)
+      writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'demo' }))
+      const env = { NAPI_ZIG_ZIG: fakeZig, ANDROID_NDK_HOME: '', ANDROID_NDK_ROOT: '', ANDROID_NDK_LATEST_HOME: '', ANDROID_NDK: '' }
+
+      const without = napiZig(['build', '--target', 'android-arm64'], project, env)
+      assert.equal(without.status, 1)
+      assert.match(without.stderr, /android-arm64 needs the Android NDK: set ANDROID_NDK_HOME/)
+
+      const result = napiZig(['build', '--target', 'android-arm64'], project, { ...env, ANDROID_NDK_HOME: ndk })
+      assert.equal(result.status, 0, result.output)
+      const [call] = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+      assert.ok(call.args.includes(`-Dtarget=aarch64-linux-android.${ANDROID_API}`), call.args.join(' '))
+      assert.ok(call.libc.split('\n').includes(`crt_dir=${crt}`), call.libc)
+      assert.ok(existsSync(join(project, 'demo.android-arm64.node')))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('napi-zig', () => {
@@ -157,6 +278,16 @@ describe('napi-zig', () => {
     assert.deepEqual(pkg.exports['.'], { types: './index.d.ts', node: './index.js', browser: './browser.mjs', default: './index.js' })
     assert.match(readFileSync(join(project, 'browser.mjs'), 'utf8'), /export \{ default, load \} from '@acme\/hello-zig-wasm32-wasi'/)
     assert.match(readFileSync(join(project, 'build.zig.zon'), 'utf8'), /\.name = \.hello_zig,/)
+    // The workflow: no retired runner, current Node.js versions, darwin-x64
+    // tested with an x64 Node.js on Apple silicon, every job time-limited.
+    const workflow = readFileSync(join(project, '.github', 'workflows', 'ci.yml'), 'utf8')
+    assert.doesNotMatch(workflow, /macos-1[0-3]\b/)
+    assert.match(workflow, /node: \[20, 22, 24\]/)
+    assert.match(workflow, /- os: macos-latest\n\s+node: 22\n\s+arch: x64/)
+    const jobs = workflow.slice(workflow.indexOf('\njobs:\n'))
+    assert.deepEqual(jobs.match(/^ {2}[a-z]+:$/gm), ['  build:', '  test:', '  publish:'])
+    assert.equal(jobs.match(/^ {4}timeout-minutes: \d+$/gm)?.length, 3)
+    assert.match(workflow, /^permissions:\n {2}contents: read$/m)
     assert.equal(napiZig(['new', '@acme/hello-zig'], tmp).status, 1, 'refuses to overwrite')
     assert.equal(napiZig(['new', 'Not A Name'], tmp).status, 1)
   })
@@ -312,7 +443,14 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     const total = platforms + 1
     assert.match(result.stdout, new RegExp(`dry run complete, ${total} packages checked, nothing was uploaded`))
 
-    const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    const all = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    // First npm view for each package (this one answers nothing: not
+    // published), then npm publish.
+    const views = all.filter((call) => call.args[0] === 'view')
+    assert.equal(views.length, total)
+    assert.ok(all.slice(0, total).every((call) => call.args[0] === 'view'), 'everything is checked before anything is published')
+    assert.deepEqual(views.at(-1).args, ['view', '@acme/hello-zig@0.1.0', 'version', '--json'])
+    const calls = all.filter((call) => call.args[0] === 'publish')
     assert.equal(calls.length, total)
     for (const call of calls) assert.deepEqual(call.args, ['publish', '--access', 'public', '--tag', 'next', '--dry-run'])
     for (const call of calls.slice(0, -1)) assert.match(call.cwd, /npm[\\/]/)
@@ -320,8 +458,12 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
   })
 
   test('publish stops at the first failing package', () => {
+    // npm view says "not found"; npm publish fails.
     const failingNpm = join(tmp, 'failing-npm.cjs')
-    writeFileSync(failingNpm, '#!/usr/bin/env node\nprocess.exit(1)\n')
+    writeFileSync(failingNpm, `#!/usr/bin/env node
+if (process.argv[2] === 'view') { console.error('npm error code E404'); process.exit(1) }
+process.exit(1)
+`)
     chmodSync(failingNpm, 0o755)
     const result = napiZig(['publish'], project, { NAPI_ZIG_NPM: failingNpm })
     assert.equal(result.status, 1)
@@ -351,12 +493,18 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     (!emnapi.every((dir) => existsSync(dir)) && 'emnapi is not installed (npm install at the repository root)')
   test('wasm packages: artifacts, npm pack, and index.js falls back to them', { skip: offline, timeout: 300_000 }, () => {
     // (Built by the wasm test above, each with its loader.)
-    const singleFiles = ['hello-zig.wasm32-wasi.wasm', 'hello-zig.wasm32-wasi.cjs', 'hello-zig.wasm32-wasi.browser.mjs']
+    const singleFiles = [
+      'hello-zig.wasm32-wasi.wasm',
+      'hello-zig.wasm32-wasi.cjs',
+      'hello-zig.wasm32-wasi.browser.mjs',
+      'hello-zig.wasm32-wasi.browser-load.mjs',
+    ]
     const threadedFiles = [
       'hello-zig.wasm32-wasi-threads.wasm',
       'hello-zig.wasm32-wasi-threads.cjs',
       'hello-zig.wasm32-wasi-threads.worker.cjs',
       'hello-zig.wasm32-wasi-threads.browser.mjs',
+      'hello-zig.wasm32-wasi-threads.browser-load.mjs',
       'hello-zig.wasm32-wasi-threads.browser-worker.mjs',
     ]
     for (const file of [...singleFiles, ...threadedFiles].filter((f) => !f.endsWith('.wasm'))) {
@@ -374,11 +522,16 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
       import: './hello-zig.wasm32-wasi.browser.mjs',
       default: './hello-zig.wasm32-wasi.cjs',
     })
+    // For bundlers that copy neither assets nor workers by themselves (1.15).
+    assert.equal(single.exports['./load'], './hello-zig.wasm32-wasi.browser-load.mjs')
+    assert.equal(single.exports['./wasm'], './hello-zig.wasm32-wasi.wasm')
+    assert.equal(single.exports['./worker'], undefined)
     assert.deepEqual(single.files, singleFiles)
     assert.deepEqual(Object.keys(single.dependencies).sort(), ['@emnapi/core', '@emnapi/runtime'])
     assert.ok(!single.os && !single.cpu, 'a wasm package installs on every platform')
     const threaded = JSON.parse(readFileSync(join(project, 'npm', 'wasm32-wasi-threads', 'package.json'), 'utf8'))
     assert.deepEqual(threaded.files, threadedFiles)
+    assert.equal(threaded.exports['./worker'], './hello-zig.wasm32-wasi-threads.browser-worker.mjs')
     assert.ok(threaded.dependencies['@emnapi/wasi-threads'])
     const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'))
     assert.equal(pkg.optionalDependencies['@acme/hello-zig-wasm32-wasi'], '0.1.0')
@@ -469,5 +622,173 @@ console.log(JSON.stringify({ sum: addon.sum(2, 3), wasm: ${loaded('wasm32-wasi')
     const none = spawnSync(process.execPath, ['-e', "require('@acme/hello-zig')"], { cwd: consumer, encoding: 'utf8' })
     assert.notEqual(none.status, 0)
     assert.match(none.stderr, /no binary found .* nor a WebAssembly build/)
+  })
+})
+
+// Packaging and publishing of a project whose binaries are stand-ins: no
+// zig, and a fake npm whose registry is a file.
+describe('artifacts and publish (fake binaries, fake registry)', () => {
+  let dir
+  let project
+  let registry
+  let log
+  let fakeNpm
+  const targets = ['linux-x64-gnu', 'linux-arm-gnueabihf', 'win32-ia32', 'freebsd-x64']
+
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), 'napi-zig-release-'))
+    project = join(dir, 'demo')
+    mkdirSync(join(project, 'out'), { recursive: true })
+    writeFileSync(join(project, 'package.json'), JSON.stringify({
+      name: '@acme/demo',
+      version: '1.2.3',
+      main: 'index.js',
+      license: 'MIT',
+      publishConfig: { registry: 'https://registry.example.test/' },
+      napi: { name: 'demo', targets },
+    }, null, 2))
+    writeFileSync(join(project, 'index.js'), '')
+    for (const id of targets) writeFileSync(join(project, 'out', `demo.${id}.node`), id)
+
+    // The registry: one "name@version" per line. `npm view` answers the
+    // version, or E404 as npm does for a package it does not know; `npm
+    // publish` adds the package in its directory, and fails once
+    // FAKE_NPM_PUBLISHES packages are out (a rate limit, say).
+    registry = join(dir, 'registry.txt')
+    log = join(dir, 'npm-calls.jsonl')
+    fakeNpm = join(dir, 'fake-npm.cjs')
+    writeFileSync(fakeNpm, `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args }) + '\\n')
+const published = fs.existsSync(${JSON.stringify(registry)}) ? fs.readFileSync(${JSON.stringify(registry)}, 'utf8').split('\\n').filter(Boolean) : []
+if (args[0] === 'view') {
+  if (process.env.FAKE_NPM_VIEW_FAILS) { console.error('npm error code ETIMEDOUT'); process.exit(1) }
+  if (published.includes(args[1])) { console.log(JSON.stringify(args[1].slice(args[1].lastIndexOf('@') + 1))); process.exit(0) }
+  console.error('npm error code E404'); console.error('npm error 404 Not Found - GET ' + args[1]); process.exit(1)
+}
+if (args[0] === 'publish') {
+  const limit = process.env.FAKE_NPM_PUBLISHES
+  if (limit !== undefined && published.length >= Number(limit)) { console.error('npm error code E429'); process.exit(1) }
+  const { name, version } = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+  if (published.includes(name + '@' + version)) { console.error('npm error code E403 cannot publish over'); process.exit(1) }
+  fs.appendFileSync(${JSON.stringify(registry)}, name + '@' + version + '\\n')
+  process.exit(0)
+}
+process.exit(2)
+`)
+    chmodSync(fakeNpm, 0o755)
+  })
+  after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [])
+  const publishedNames = () => (existsSync(registry) ? readFileSync(registry, 'utf8').trim().split('\n').filter(Boolean) : [])
+
+  test('artifacts takes the binaries from --out-dir', () => {
+    const plain = napiZig(['artifacts'], project)
+    assert.equal(plain.status, 0, plain.output)
+    for (const id of targets) assert.match(plain.stderr, new RegExp(`demo\\.${id}\\.node has not been built yet`))
+
+    const result = napiZig(['artifacts', '--out-dir', 'out'], project)
+    assert.equal(result.status, 0, result.output)
+    assert.doesNotMatch(result.stderr, /has not been built yet/)
+    for (const id of targets) assert.equal(readFileSync(join(project, 'npm', id, `demo.${id}.node`), 'utf8'), id)
+    const manifest = (id) => JSON.parse(readFileSync(join(project, 'npm', id, 'package.json'), 'utf8'))
+    const fields = (id) => [manifest(id).os, manifest(id).cpu, manifest(id).libc]
+    assert.deepEqual(fields('linux-arm-gnueabihf'), [['linux'], ['arm'], ['glibc']])
+    assert.deepEqual(fields('win32-ia32'), [['win32'], ['ia32'], undefined])
+    assert.deepEqual(fields('freebsd-x64'), [['freebsd'], ['x64'], undefined])
+    assert.deepEqual(manifest('freebsd-x64').publishConfig, { registry: 'https://registry.example.test/' })
+    // (An absolute --out-dir too.)
+    const absolute = napiZig(['artifacts', '--out-dir', join(project, 'out'), '--target', 'win32-ia32'], project)
+    assert.equal(absolute.status, 0, absolute.output)
+    assert.doesNotMatch(absolute.stderr, /has not been built yet/)
+  })
+
+  test('artifacts reports packages of targets no longer listed; --clean removes them', () => {
+    const packagePath = join(project, 'package.json')
+    const pkg = JSON.parse(readFileSync(packagePath, 'utf8'))
+    // freebsd-x64 is dropped from the list after it was packaged.
+    pkg.napi.targets = targets.filter((id) => id !== 'freebsd-x64')
+    writeFileSync(packagePath, JSON.stringify(pkg, null, 2))
+
+    const warned = napiZig(['artifacts', '--out-dir', 'out'], project)
+    assert.equal(warned.status, 0, warned.output)
+    assert.match(warned.stderr, /npm\/freebsd-x64 is not in "napi.targets" and would be published; remove it with "napi-zig artifacts --clean"/)
+    assert.ok(existsSync(join(project, 'npm', 'freebsd-x64')), 'only reported')
+    // publish refuses it.
+    const refused = napiZig(['publish', '--dry-run'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /npm\/freebsd-x64: freebsd-x64 is not in "napi.targets"/)
+    assert.deepEqual(calls(), [], 'npm was not run')
+    // A target asked for on the command line is not stale.
+    const asked = napiZig(['artifacts', '--out-dir', 'out', '--target', 'freebsd-x64'], project)
+    assert.equal(asked.status, 0, asked.output)
+    assert.doesNotMatch(asked.stderr, /is not in "napi.targets"/)
+
+    const cleaned = napiZig(['artifacts', '--out-dir', 'out', '--clean'], project)
+    assert.equal(cleaned.status, 0, cleaned.output)
+    assert.match(cleaned.stdout, /removed npm\/freebsd-x64/)
+    assert.ok(!existsSync(join(project, 'npm', 'freebsd-x64')))
+    assert.deepEqual(readdirSync(join(project, 'npm')).sort(), [...pkg.napi.targets].sort())
+    const cleanedPkg = JSON.parse(readFileSync(packagePath, 'utf8'))
+    assert.deepEqual(Object.keys(cleanedPkg.optionalDependencies).sort(), pkg.napi.targets.map((id) => `@acme/demo-${id}`).sort())
+    // Unknown target ids fail before anything is written.
+    assert.equal(napiZig(['artifacts', '--target', 'plan9-x64'], project).status, 1)
+    assert.ok(!existsSync(join(project, 'npm', 'plan9-x64')))
+  })
+
+  test('publish is resumable: what is on the registry is skipped, the main package goes last', () => {
+    const platforms = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8')).napi.targets.map((id) => `@acme/demo-${id}@1.2.3`)
+    rmSync(log, { force: true })
+    // Stops after two packages, as a rate limit would.
+    const first = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm, FAKE_NPM_PUBLISHES: '2' })
+    assert.equal(first.status, 1)
+    assert.match(first.stderr, /exited with code 1/)
+    assert.equal(publishedNames().length, 2)
+    assert.ok(!publishedNames().includes('@acme/demo@1.2.3'), 'the main package is not published without its platform packages')
+    // Every package was checked, against the publishConfig registry.
+    const views = calls().filter((c) => c.args[0] === 'view')
+    assert.equal(views.length, platforms.length + 1)
+    for (const call of views) assert.deepEqual(call.args.slice(2), ['version', '--json', '--registry', 'https://registry.example.test/'])
+
+    // Run again: the two that went out are skipped, the rest follows.
+    rmSync(log, { force: true })
+    const second = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(second.status, 0, second.output)
+    assert.match(second.stdout, /published 2 packages \(2 already published, skipped\)/)
+    assert.equal((second.stdout.match(/is already published, skipping/g) ?? []).length, 2)
+    const publishes = calls().filter((c) => c.args[0] === 'publish')
+    assert.equal(publishes.length, 2)
+    assert.ok(publishes.at(-1).cwd.endsWith('demo'), 'the main package goes last')
+    assert.deepEqual(publishedNames().sort(), [...platforms, '@acme/demo@1.2.3'].sort())
+
+    // Once more: nothing left to do.
+    rmSync(log, { force: true })
+    const third = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(third.status, 0, third.output)
+    assert.match(third.stdout, /all 4 packages are already published, nothing to do/)
+    assert.equal(calls().filter((c) => c.args[0] === 'publish').length, 0)
+  })
+
+  test('publish stops if npm view fails for another reason than "not found"', () => {
+    rmSync(log, { force: true })
+    const result = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm, FAKE_NPM_VIEW_FAILS: '1' })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /could not check whether @acme\/demo-\S+@1\.2\.3 is published/)
+    assert.equal(calls().filter((c) => c.args[0] === 'publish').length, 0)
+  })
+
+  test('isPublished reads npm view', () => {
+    const saved = process.env.NAPI_ZIG_NPM
+    process.env.NAPI_ZIG_NPM = fakeNpm
+    try {
+      assert.equal(isPublished('@acme/demo', '1.2.3', { cwd: project }), true)
+      assert.equal(isPublished('@acme/demo', '9.9.9', { cwd: project }), false)
+      assert.equal(isPublished('@acme/never', '1.0.0', { cwd: project }), false)
+    } finally {
+      if (saved === undefined) delete process.env.NAPI_ZIG_NPM
+      else process.env.NAPI_ZIG_NPM = saved
+    }
   })
 })

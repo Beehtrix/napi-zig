@@ -6,15 +6,26 @@ Node.js addons written in Zig. No dependencies; it drives `zig build`.
 ```
 napi-zig new <name> [--napi-path <dir>]   scaffold a project (with a CI workflow)
 napi-zig build [--target <id>]... [--all] build <name>.<target>.node + index.d.ts
-napi-zig artifacts                        create npm/<target>/ packages
+napi-zig artifacts [--out-dir <dir>] [--clean]  create npm/<target>/ packages
 napi-zig publish [--dry-run]              npm publish the platform packages, then the main one
+                                          (skips what is already on the registry: run it again
+                                          after a partial failure)
 napi-zig targets                          list supported targets
 ```
 
 `build` cross-compiles out of the box - Zig ships the libc headers and
 linkers for every target, so `napi-zig build --all` on one machine produces
-the binaries for Linux (glibc and musl), macOS (also as one universal file)
-and Windows, plus WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`).
+the binaries for Linux (glibc and musl; x64, arm64, 32-bit ARM, riscv64),
+macOS (also as one universal file), Windows (x64, arm64, 32-bit x86),
+FreeBSD and Android, plus WebAssembly (`wasm32-wasi`,
+`wasm32-wasi-threads`). `napi-zig targets` lists the ids. Zig ships no
+Android libc: `android-arm64` takes Bionic (API 24) from the Android NDK
+named by `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`,
+`ANDROID_NDK_LATEST_HOME`, as on GitHub's Ubuntu runners), through a
+`zig build --libc` file. `win32-ia32` is for Node.js 22 and older, the last
+with official 32-bit Windows builds; the generated `index.js` looks for
+`linux-arm-gnueabihf` on 32-bit ARM. The riscv64, FreeBSD and Android
+targets are cross-compiled in CI but not run there.
 With `--target` or `--all` each binary is built for an explicit, portable
 triple - baseline CPU, glibc 2.28 for `*-gnu` - the host platform's too, so
 what you publish runs on other machines. A plain `napi-zig build` (no
@@ -34,7 +45,11 @@ Project configuration lives in `package.json`:
 
 `artifacts` writes one package per target under `npm/<target>/`, listed as
 `optionalDependencies` of the main package, and the generated `index.js`
-loads the one that fits the machine. The WebAssembly targets are packaged
+loads the one that fits the machine. It takes the binaries from where
+`build` put them: next to `package.json`, or the `--out-dir` given to both.
+A package under `npm/` for a target no longer in `napi.targets` is
+reported (and `publish` refuses it); `artifacts --clean` removes it and its
+`optionalDependencies` entry. The WebAssembly targets are packaged
 too: `npm/wasm32-wasi/` holds `<name>.wasm32-wasi.wasm` and the loader
 `<name>.wasm32-wasi.cjs` (its `main`), depends on `@emnapi/core` and
 `@emnapi/runtime`, and installs on every platform; `wasm32-wasi-threads`
@@ -47,10 +62,10 @@ itself; `"napi": { "wasm": { "initialMemory": ..., "maxMemory": ... } }`
 
 Browsers and bundlers (1.7; stable from 1.8): each wasm package also carries
 `<name>.<target>.browser.mjs`, an ES module that fetches the `.wasm` with
-`new URL('./<file>.wasm', import.meta.url)` (which webpack, Vite, Rollup and
-Parcel turn into an asset), instantiates it on import and exports
+`new URL('./<file>.wasm', import.meta.url)` (which webpack and Vite turn into
+an asset), instantiates it on import and exports
 `load(options)` for more instances (`wasm`, `wasi`, `context`; threaded also
-`memory`, `reuseWorker`, `onCreateWorker`). The package's `exports` map
+`memory`, `worker` (1.15), `reuseWorker`, `onCreateWorker`). The package's `exports` map
 sends Node.js, Bun and Deno (condition `node`) to the CommonJS loader and
 browsers and bundlers (`browser`, `import`) to the ES module. A minimal
 WASI (console, clocks, random bytes, no files) is built in; pass a full one
@@ -62,9 +77,14 @@ be imported in a worker, as the page's main thread may not block. New
 projects get a `browser.mjs` that re-exports a wasm package and an
 `exports` map that keeps Node.js on `index.js`; from 1.8 `artifacts` points
 it at `wasm32-wasi` if that is in `napi.targets`, else at
-`wasm32-wasi-threads` (a line edited by hand is left alone). Tested in Chromium
-without a bundler; no bundler is tested yet (esbuild does not handle
-`new Worker(new URL(...))`, so the threaded flavour needs a bundler that
-does, or `load({ onCreateWorker })`).
+`wasm32-wasi-threads` (a line edited by hand is left alone). Tested in
+Chromium, Firefox and WebKit, and (1.15) in apps built with Vite, webpack,
+Rollup and esbuild. Vite (with `worker: { format: 'es' }`) and webpack
+take the browser entry as it is. esbuild and Rollup copy neither the
+`.wasm` nor workers, so a wasm package also exports `./load` (`load()`
+without an instance made on import, from `<name>.<target>.browser-load.mjs`),
+`./wasm` (the module, for an asset loader) and, threaded, `./worker` (to
+bundle as an entry point of its own): `load({ wasm, worker })` takes their
+URLs. See "Bundlers" in docs/API.md.
 
 The `zig` executable is taken from `PATH` (override with `NAPI_ZIG_ZIG`).

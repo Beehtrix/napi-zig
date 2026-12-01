@@ -1,12 +1,18 @@
 // Type-level test: this file must compile against the generated index.d.ts.
 import * as addon from 'async'
-import type { Range } from 'async'
+import type { Owned, Range } from 'async'
 
 export const fib: Promise<number> = addon.fibAsync(10)
 export const shout: Promise<string> = addon.shoutAsync('a', 2)
 export const stats: Promise<Range> = addon.statsAsync([1, 2])
 export const spun: Promise<number> = addon.spin(10, new AbortController().signal)
 addon.spin(10)
+export const spinningNow: number = addon.spinning()
+// An aborted task's result is released, never converted (1.13).
+export const owned: Promise<Owned> = addon.ownedAsync(8, new AbortController().signal)
+export const ownedSize: Promise<number> = owned.then((o) => addon.blobSize(o.blob) + o.bytes.length + (o.spare ? addon.blobSize(o.spare) : 0))
+// @ts-expect-error a buffer is not a blob handle
+owned.then((o) => addon.blobSize(o.bytes))
 // Async work that returns napi.Poll: still a Promise of the ready value.
 export const latched: Promise<number> = addon.latchWait(0, AbortSignal.timeout(10))
 export const latchedText: Promise<string> = addon.latchText(0, 'v=')
@@ -19,6 +25,25 @@ export const awaited: Promise<number> = addon.sumAnswers(3, async (i: number) =>
 export const rewritten: Promise<string> = addon.rewriteAsync('a', (s: string) => s.toUpperCase())
 addon.reportFrom(true, (err: Error | null, n: number) => void [err, n])
 addon.echoLater({ any: 'value' }, (value: unknown) => void value)
+// Handles used after their env is gone, and napi.InstanceData(T) (#35).
+addon.holdCaptured({ any: 'value' })
+addon.holdCallback((n: number, text: string) => void [n, text])
+addon.holdStreamReader(new ReadableStream<string>())
+export const late: addon.LateUse = addon.useHeldLate()
+export const lateCall: string | null | undefined = late.call
+export const heldBack: unknown = addon.takeHeld()
+const waitMode: addon.WaitMode = 'poll'
+addon.waitOnCall(waitMode, () => new Promise<number>(() => {}))
+export const lateWait: string | null = addon.lateWaitResult()
+export const latePoll: Promise<string> = addon.pollLateCall()
+export const envHit: [string, number] = addon.envHit()
+addon.envReset('label')
+export const envTaken: number | null = addon.envTake()
+export const envCounted: number = addon.envCount(1)
+// @ts-expect-error envCount takes a number
+addon.envCount('1')
+// @ts-expect-error a reader of strings
+addon.holdStreamReader(new ReadableStream<Uint8Array>())
 // @ts-expect-error the answer must be a number
 addon.sumAnswers(3, (i: number) => String(i))
 
@@ -38,6 +63,10 @@ export async function consume(): Promise<number[]> {
 // @ts-expect-error items are numbers
 export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)
 
+// deinit once the iteration is over (1.15)
+export const probed: AsyncIterableIterator<number> = addon.probe(3, null, null, 1)
+export const probedStream: ReadableStream<number> = addon.probeStream(3)
+export const probeDeinits: number = addon.probeDeinits()
 // Read-ahead
 export const counted: AsyncIterableIterator<number> = addon.countTo(10, 4)
 // A ReadableStream made in Zig (napi.ReadableStream, 1.11)
@@ -110,6 +139,7 @@ export const message: Promise<IteratorResult<string, number | undefined>> = inbo
 export const dropped: Promise<IteratorResult<string, number | undefined>> = inbox.return('why')
 export const survived: Promise<IteratorResult<string, number | undefined>> = inbox.throw(new Error('x'))
 export const selfIterator: addon.Inbox = inbox[Symbol.asyncIterator]()
+export const inboxParked: boolean = inbox.parked()
 export async function readInbox(): Promise<string[]> {
   const seen: string[] = []
   for await (const m of new addon.Inbox()) seen.push(m)
@@ -117,3 +147,23 @@ export async function readInbox(): Promise<string[]> {
 }
 // @ts-expect-error next takes a prefix string
 inbox.next(1)
+// napi.Latch and napi.Channel (1.15).
+const gate = new addon.Gate()
+export const gateValue: Promise<number> = gate.wait()
+export const gateBlocked: Promise<number> = gate.waitBlocking(10)
+export const gateOpened: boolean = gate.open(1)
+export const gateCurrent: number | null = gate.current()
+export async function readTicks(): Promise<addon.Tick[]> {
+  const seen: addon.Tick[] = []
+  for await (const tick of addon.ticks(3, 2, 1)) seen.push(tick)
+  return seen
+}
+export const tickProducers: number = addon.tickProducers()
+const mailbox = new addon.Mailbox(2)
+mailbox.send('a')
+export const sentLater: Promise<void> = mailbox.sendLater('b')
+export const letters: AsyncIterableIterator<string> = mailbox.messages()
+export const letterStream: ReadableStream<string> = mailbox.stream()
+export const collected: Promise<string[]> = mailbox.collect()
+// @ts-expect-error a mailbox carries strings
+mailbox.send(1)

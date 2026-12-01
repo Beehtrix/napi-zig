@@ -1,10 +1,14 @@
 // Type-level test: this file must compile against the generated index.d.ts.
 // `test/types.test.mjs` runs the TypeScript compiler over it.
 import * as addon from 'basic'
-import type { Account, Color, Command, Event, Point, Rect, Shape } from 'basic'
+import type { Account, Color, Command, Drawing, Event, Point, Rect, Shape } from 'basic'
 
 export const version: string = addon.VERSION
 export const total: number = addon.sum(1, 2)
+// A 64-bit integer parameter takes a bigint too (#23); the result is a number.
+export const wide: number = addon.addU64(2n ** 40n, 1) + addon.halveI64(-(2n ** 60n)) + addon.halveI64(7)
+// @ts-expect-error a 32-bit integer parameter takes no bigint
+addon.sum(1n, 2)
 export const big: bigint = addon.factorial(20)
 export const greeting: string = addon.greet('zig')
 export const words: string[] = addon.splitWords('a b')
@@ -19,6 +23,15 @@ export const area: number = addon.rectArea({ ...rect, fillColor: 'green' })
 export const color: Color = addon.nextColor('red')
 export const shape: Shape = addon.unitSquare()
 export const shapeArea: number = addon.shapeArea({ type: 'circle', value: 2 }) + addon.shapeArea({ type: 'empty' })
+// Nested input (1.13: errors name the failing path).
+export const drawingSize: number = addon.drawingSize({
+  lines: [{ at: { x: 0, y: 0 }, to: { x: 1, y: 1 } }],
+  layers: { base: [{ x: 1, y: 2 }] },
+  weights: new Map([['a', [1, 2]]]),
+  span: [1, { x: 0, y: 0 }],
+} satisfies Drawing)
+// @ts-expect-error a line's points are objects
+addon.drawingSize({ lines: [{ at: 1, to: 2 }] })
 export const event: Event = addon.echoEvent({ kind: 'click', x: 1, y: 2 })
 if (event.kind === 'key') {
   const code: string = event.code
@@ -31,10 +44,19 @@ export const accountName: string = account.name
 export const label: string = addon.accountLabel({ id: 1, name: 'ada' })
 export const [min, max]: [number, number] = addon.minMax([1, 2, 3])
 export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
+export const swapped: [string, number] = addon.swapPair([1, 'a'])
+// @ts-expect-error a tuple has a fixed length
+addon.swapPair([1, 'a', 'b'])
 
 export const mapped: number[] = addon.mapInts([1, 2], (value: number, index: number) => value + index)
 export const upper: string = addon.callWithGreeting((text) => text.toUpperCase())
 export const added: number = addon.makeAdder()(2, 3)
+// Optional function types and arrays of them (#17): `null` is the
+// argument, not the callback's result.
+export const applied: number = addon.applyOr(1, (x) => x + 1) + addon.applyOr(1, null) + addon.applyOr(1)
+export const appliedAll: number = addon.applyAll(1, [(x) => x * 2, null, (x: number) => x + 1])
+// @ts-expect-error a callback must return a number, not null
+addon.applyOr(1, () => null)
 export const level: addon.Level = addon.levelOf(addon.levelNumber(7))
 export const levelName: 'low' | 'high' | number = addon.levelNumber('high')
 export const anything: unknown = addon.makeObject('key', Symbol('value'))

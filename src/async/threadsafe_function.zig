@@ -47,8 +47,9 @@ const ArenaAllocator = std.heap.ArenaAllocator;
 const c = @import("napi-sys");
 const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
-const Env = @import("../core/env.zig").Env;
-const Error = @import("../core/env.zig").Error;
+const env_mod = @import("../core/env.zig");
+const Env = env_mod.Env;
+const Error = env_mod.Error;
 const Value = @import("../core/value.zig").Value;
 const waker_mod = @import("waker.zig");
 const Waker = waker_mod.Waker;
@@ -78,6 +79,10 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         raw: c.napi_threadsafe_function,
         /// The thread the function was received on (the JS thread).
         js_thread: std.Thread.Id,
+        /// The serial of its env: once the env is gone (a worker that
+        /// exited), the host has freed the function, and a call, `acquire`
+        /// or `release` must not reach it (#35).
+        env_serial: u32,
 
         const Self = @This();
         pub const Args = std.meta.ArgsTuple(Signature);
@@ -93,6 +98,8 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             args: Args,
             /// Set for a call whose result is waited for.
             reply: ?*Reply = null,
+            /// The reply's key in its env's tracked results (`live.track`).
+            key: u32 = 0,
             /// How many arguments were handed to JS.
             args_taken: usize = 0,
         };
@@ -102,10 +109,11 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             if (try env.typeOf(raw) != .function) return env.throw(.type_error, "expected a function", .{});
+            const serial = (try env.instanceData()).serial;
             const name = try env.createString("napi-zig:tsfn");
             var result: c.napi_threadsafe_function = null;
             try env.check(c.napi_create_threadsafe_function(env.raw, raw, null, name, 0, 1, null, null, null, &callJs, &result));
-            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId(), .env_serial = serial };
         }
 
         /// A thread-safe function for `js_fn` whose `finalize(data)` runs
@@ -118,11 +126,12 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             data: ?*anyopaque,
             finalize: *const fn (env: c.napi_env, data: ?*anyopaque, hint: ?*anyopaque) callconv(.c) void,
         ) Error!Self {
+            const serial = (try env.instanceData()).serial;
             const name = try env.createString("napi-zig:tsfn");
             var result: c.napi_threadsafe_function = null;
             try env.check(c.napi_create_threadsafe_function(env.raw, js_fn, null, name, 0, 1, data, finalize, null, &callJs, &result));
             _ = c.napi_unref_threadsafe_function(env.raw, result);
-            return .{ .raw = result, .js_thread = std.Thread.getCurrentId() };
+            return .{ .raw = result, .js_thread = std.Thread.getCurrentId(), .env_serial = serial };
         }
 
         /// A `Pending` for a value JS already returned (JS thread): settled
@@ -144,12 +153,12 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         /// Queues a call to the JS function; returns immediately. What it
         /// returns is ignored (an exception it throws is uncaught).
         pub fn call(self: Self, args: Args) CallError!void {
-            return self.enqueue(args, .nonblocking, null);
+            return self.enqueue(args, .nonblocking, null, 0);
         }
 
         /// Like `call`, but blocks while the queue is full.
         pub fn callBlocking(self: Self, args: Args) CallError!void {
-            return self.enqueue(args, .blocking, null);
+            return self.enqueue(args, .blocking, null, 0);
         }
 
         /// Calls the JS function and blocks the calling thread until it has
@@ -165,15 +174,70 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         pub fn start(self: Self, args: Args) CallError!Pending {
             const reply = try config.allocator.create(Reply);
             reply.* = .{ .arena = .init(config.allocator), .js_thread = self.js_thread };
-            errdefer {
+            // From here until the call runs (and while a promise it
+            // returns is pending), the env's teardown settles the reply
+            // with `Closing`: a host that never runs a call queued at
+            // teardown (Deno 2.9) must not keep its caller waiting (#44).
+            const key = env_mod.live.track(self.env_serial, &reply.settle) catch |err| {
                 reply.arena.deinit();
                 config.allocator.destroy(reply);
-            }
-            try self.enqueue(args, .nonblocking, reply);
+                return err;
+            };
+            self.enqueue(args, .nonblocking, reply, key) catch |err| {
+                // The teardown took it meanwhile: it settles it.
+                if (env_mod.live.untrack(key) == null) return .{ .reply = reply };
+                reply.arena.deinit();
+                config.allocator.destroy(reply);
+                return err;
+            };
             return .{ .reply = reply };
         }
 
-        fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply) CallError!void {
+        /// Arguments made of a few bytes of plain values (numbers, bools,
+        /// enums) travel in the data pointer of the call itself, so that a
+        /// call allocates nothing (and frees nothing on the JS thread).
+        const inline_args = @sizeOf(Args) < @sizeOf(usize) and isInlineable(Args);
+
+        fn isInlineable(comptime T: type) bool {
+            return switch (@typeInfo(T)) {
+                .int, .float, .bool => true,
+                .@"enum" => !convert.hasHook(T, "toNapi"),
+                .@"struct" => |s| blk: {
+                    if (s.layout == .@"packed" or convert.hasHook(T, "napi_sendable") or
+                        convert.hasHook(T, "toNapi") or convert.hasHook(T, "fromNapi")) break :blk false;
+                    for (s.field_types) |F| if (!isInlineable(F)) break :blk false;
+                    break :blk true;
+                },
+                else => false,
+            };
+        }
+
+        /// The data pointer for inline arguments: their bytes above a low
+        /// bit that is always set (a null pointer would mean "no data").
+        fn packInline(args: Args) *anyopaque {
+            var bits: usize = 0;
+            @memcpy(std.mem.asBytes(&bits)[0..@sizeOf(Args)], std.mem.asBytes(&args));
+            return @ptrFromInt((bits << 8) | 1);
+        }
+
+        fn unpackInline(data: *anyopaque) Args {
+            const bits = @intFromPtr(data) >> 8;
+            var args: Args = undefined;
+            @memcpy(std.mem.asBytes(&args), std.mem.asBytes(&bits)[0..@sizeOf(Args)]);
+            return args;
+        }
+
+        fn enqueue(self: Self, args: Args, mode: c.napi_threadsafe_function_call_mode, reply: ?*Reply, key: u32) CallError!void {
+            if (inline_args and reply == null) {
+                if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+                defer env_mod.live.leave(self.env_serial);
+                return switch (c.napi_call_threadsafe_function(self.raw, packInline(args), mode)) {
+                    .ok => {},
+                    .closing => error.Closing,
+                    .queue_full => error.QueueFull,
+                    else => error.Unexpected,
+                };
+            }
             const packet = try config.allocator.create(Packet);
             packet.arena = .init(config.allocator);
             errdefer {
@@ -182,7 +246,10 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             }
             packet.args = try clone(Args, packet.arena.allocator(), args);
             packet.reply = reply;
+            packet.key = key;
             packet.args_taken = 0;
+            if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+            defer env_mod.live.leave(self.env_serial);
             switch (c.napi_call_threadsafe_function(self.raw, packet, mode)) {
                 .ok => {},
                 .closing => return error.Closing,
@@ -193,17 +260,25 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
 
         /// Declares that one more thread uses the function.
         pub fn acquire(self: Self) CallError!void {
+            if (!env_mod.live.enter(self.env_serial)) return error.Closing;
+            defer env_mod.live.leave(self.env_serial);
             if (c.napi_acquire_threadsafe_function(self.raw) != .ok) return error.Closing;
         }
 
         /// Declares that the calling thread is done with the function. When
-        /// every user has released it, the function is destroyed.
+        /// every user has released it, the function is destroyed. After
+        /// its env is gone (a worker that exited) it is a no-op: the
+        /// function went with the env.
         pub fn release(self: Self) void {
+            if (!env_mod.live.enter(self.env_serial)) return;
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .release);
         }
 
         /// Releases the function and makes further `call`s fail with `Closing`.
         pub fn abort(self: Self) void {
+            if (!env_mod.live.enter(self.env_serial)) return;
+            defer env_mod.live.leave(self.env_serial);
             _ = c.napi_release_threadsafe_function(self.raw, .abort);
         }
 
@@ -218,13 +293,26 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
         }
 
         fn callJs(raw_env: c.napi_env, js_callback: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+            if (inline_args and @intFromPtr(data) & 1 != 0) {
+                if (raw_env == null or js_callback == null) return;
+                const env: Env = .{ .raw = raw_env };
+                const args = unpackInline(data.?);
+                var argv: [args.len]c.napi_value = undefined;
+                inline for (0..args.len) |i| argv[i] = convert.toJs(env, args[i]) catch return;
+                const recv = env.getUndefined() catch return;
+                // (A pending exception is reported as uncaught, as below.)
+                _ = c.napi_call_function(raw_env, recv, js_callback, argv.len, &argv, null);
+                return;
+            }
             const packet: *Packet = @ptrCast(@alignCast(data orelse return));
-            const reply = packet.reply;
             defer {
                 abandonArgs(raw_env, packet);
                 packet.arena.deinit();
                 config.allocator.destroy(packet);
             }
+            // The env's teardown has settled the reply (which may be freed
+            // by now): nobody waits for the call.
+            const reply = if (packet.reply) |r| (if (env_mod.live.untrack(packet.key) != null) r else return) else null;
             // Both are null when the env is being torn down.
             if (raw_env == null or js_callback == null) {
                 if (reply) |r| r.complete(error.Closing);
@@ -290,6 +378,10 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             arena: ArenaAllocator,
             outcome: CallError!Outcome(Result) = error.Closing,
             js_thread: std.Thread.Id,
+            /// While a promise the callback returned is pending, its env
+            /// tracks the reply (`live.track`), and settles it with
+            /// `Closing` if it is torn down first (#44).
+            settle: env_mod.live.Settle = .{ .close = closeTracked },
 
             fn lock(r: *Reply) void {
                 while (r.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
@@ -303,7 +395,7 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             /// thenable) is waited for.
             fn settleWith(r: *Reply, env: Env, value: c.napi_value) void {
                 switch (thenable(env, value)) {
-                    .yes => r.adopt(env, value) catch r.settleWithException(env),
+                    .yes => r.adopt(env, value),
                     .no => r.settleWithValue(env, value),
                     // As for `await`: a `then` getter that throws rejects.
                     .threw => r.settleWithException(env),
@@ -318,9 +410,15 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
             }
 
             /// JS thread: what is pending in the env is the outcome.
+            /// Nothing pending (or nothing that can still be held) while
+            /// JS did not run means that the env is going away - a worker
+            /// terminated in the middle of the call: `Closing` (#44).
             fn settleWithException(r: *Reply, env: Env) void {
-                const thrown = (Captured.takePending(env) catch null) orelse
-                    return r.complete(error.Unexpected);
+                const pending = Captured.takePending(env) catch |err| return r.complete(switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.PendingException => error.Closing,
+                });
+                const thrown = pending orelse return r.complete(error.Closing);
                 r.complete(.{ .threw = thrown });
             }
 
@@ -329,18 +427,41 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
                 r.complete(.{ .threw = thrown });
             }
 
+            /// Waits for the thenable `value` to settle - or for its env's
+            /// teardown, which settles the reply with `Closing` (the
+            /// JS side's hold then goes with it): a promise that never
+            /// settles must not keep a waiting thread forever (#44).
+            fn adopt(r: *Reply, env: Env, value: c.napi_value) void {
+                const data = env.existingInstanceData() orelse return r.complete(error.Closing);
+                const key = env_mod.live.track(data.serial, &r.settle) catch |err| return r.complete(err);
+                react(env, value, key) catch {
+                    // (Its settle functions will not run; this is the env's
+                    // thread, so its teardown cannot have taken it.)
+                    if (env_mod.live.untrack(key) != null) r.settleWithException(env);
+                };
+            }
+
+            fn closeTracked(settle: *env_mod.live.Settle) void {
+                const r: *Reply = @alignCast(@fieldParentPtr("settle", settle));
+                r.complete(error.Closing);
+            }
+
             /// `Promise.prototype.then.call(Promise.resolve(value),
             /// onFulfilled, onRejected)`: like `await`, a native promise is
-            /// followed without looking up its own `then`.
-            fn adopt(r: *Reply, env: Env, value: c.napi_value) Error!void {
+            /// followed without looking up its own `then`. The settle
+            /// functions carry the reply's `key`, not its address: one
+            /// called after the env's teardown settled the reply (which
+            /// may be freed by then) finds the key gone.
+            fn react(env: Env, value: c.napi_value, key: u32) Error!void {
                 const global: Value = .{ .env = env, .raw = try env.getGlobal() };
                 const promise_ctor = try global.get("Promise");
                 const promise = try (try promise_ctor.get("resolve")).call(promise_ctor, .{Value{ .env = env, .raw = value }});
                 const then = try (try promise_ctor.get("prototype")).get("then");
                 var on_fulfilled: c.napi_value = null;
                 var on_rejected: c.napi_value = null;
-                try env.check(c.napi_create_function(env.raw, "", 0, &fulfilled, r, &on_fulfilled));
-                try env.check(c.napi_create_function(env.raw, "", 0, &rejected, r, &on_rejected));
+                const data: *anyopaque = @ptrFromInt(key);
+                try env.check(c.napi_create_function(env.raw, "", 0, &fulfilled, data, &on_fulfilled));
+                try env.check(c.napi_create_function(env.raw, "", 0, &rejected, data, &on_rejected));
                 _ = try then.call(promise, .{ Value{ .env = env, .raw = on_fulfilled }, Value{ .env = env, .raw = on_rejected } });
             }
 
@@ -361,7 +482,9 @@ pub fn ThreadsafeFunction(comptime Signature: type) type {
                 var argc: usize = 1;
                 var data: ?*anyopaque = null;
                 if (c.napi_get_cb_info(raw_env, info, &argc, &argv, null, &data) != .ok) return null;
-                const r: *Reply = @ptrCast(@alignCast(data.?));
+                // Gone if the env's teardown settled it.
+                const settle = env_mod.live.untrack(@intCast(@intFromPtr(data.?))) orelse return null;
+                const r: *Reply = @alignCast(@fieldParentPtr("settle", settle));
                 if (argv[0] == null) argv[0] = (Env{ .raw = raw_env }).getUndefined() catch return null;
                 return .{ r, argv[0] };
             }
