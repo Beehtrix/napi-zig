@@ -122,7 +122,7 @@ describe('ReadableStream from Zig (napi.ReadableStream)', () => {
     const ended = new addon.Feed()
     const all = readAll(ended.stream(0))
     ended.push('x')
-    ended.pushFromThread('y')
+    ended.push('y')
     ended.end()
     assert.deepEqual(await all, ['x', 'y'])
   })
