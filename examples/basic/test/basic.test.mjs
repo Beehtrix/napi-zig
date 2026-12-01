@@ -42,6 +42,12 @@ describe('numbers and booleans', () => {
     // The largest f32, and values that round down to it, still fit.
     assert.equal(addon.echoF32(3.4028234663852886e38), 3.4028234663852886e38)
     assert.equal(addon.echoF32(-3.4028234663852886e38), -3.4028234663852886e38)
+    // Past the maximum but below the midpoint to the next power of two: rounds down.
+    assert.equal(addon.echoF32(3.4028235e38), 3.4028234663852886e38)
+    assert.equal(addon.echoF32(-3.4028235e38), -3.4028234663852886e38)
+    // Past that midpoint, rounding would reach Infinity.
+    assert.throws(() => addon.echoF32(3.4028236e38), { name: 'RangeError', message: /does not fit in f32/ })
+    assert.throws(() => addon.echoF32(-3.4028236e38), { name: 'RangeError', message: /does not fit in f32/ })
     assert.throws(() => addon.echoF32(1e39), { name: 'RangeError', message: /does not fit in f32/ })
     assert.throws(() => addon.echoF32(-1e39), { name: 'RangeError', message: /does not fit in f32/ })
     assert.throws(() => addon.echoF32(Number.MAX_VALUE), { name: 'RangeError', message: /does not fit in f32/ })
