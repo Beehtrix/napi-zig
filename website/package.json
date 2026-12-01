@@ -1,0 +1,16 @@
+{
+  "name": "napi-zig-website",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The napi-zig documentation site (VitePress); not a published package",
+  "type": "module",
+  "scripts": {
+    "sync": "node scripts/sync.mjs",
+    "docs:dev": "node scripts/sync.mjs && vitepress dev",
+    "docs:build": "node scripts/sync.mjs && vitepress build",
+    "docs:preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.4"
+  }
+}

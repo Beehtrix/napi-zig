@@ -1,0 +1,64 @@
+/* Zig orange as the brand colour. */
+:root {
+  --vp-c-brand-1: #b4690e;
+  --vp-c-brand-2: #c87a14;
+  --vp-c-brand-3: #e08d1a;
+  --vp-c-brand-soft: rgba(247, 164, 29, 0.16);
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #f7a41d 20%, #d6532b);
+  --vp-home-hero-image-background-image: linear-gradient(-45deg, #f7a41d 50%, #3c873a 50%);
+  --vp-home-hero-image-filter: blur(56px);
+}
+
+.dark {
+  --vp-c-brand-1: #f7b44a;
+  --vp-c-brand-2: #f7a41d;
+  --vp-c-brand-3: #d98e12;
+}
+
+/* Wide tables (type mapping, API reference) scroll instead of squeezing. */
+.vp-doc table {
+  display: block;
+  overflow-x: auto;
+}
+
+/* The three-step example on the home page. */
+.home-example {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 0 24px 48px;
+}
+.home-example h2 {
+  font-size: 24px;
+  font-weight: 600;
+  margin: 8px 0 4px;
+  border-top: 0;
+}
+.home-example p.lead {
+  color: var(--vp-c-text-2);
+  margin: 0 0 16px;
+}
+.home-example .steps {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: 1fr;
+}
+@media (min-width: 960px) {
+  .home-example .steps {
+    grid-template-columns: 1.15fr 1fr;
+  }
+  .home-example .steps > .step:first-child {
+    grid-row: span 2;
+  }
+}
+.home-example .step h3 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--vp-c-text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 0 0 6px;
+}
+.home-example .step div[class*='language-'] {
+  margin: 0;
+}
