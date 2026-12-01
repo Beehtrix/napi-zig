@@ -106,7 +106,7 @@ xem [docs/API.md](docs/API.md#supported-versions)).
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.15.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -118,7 +118,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.15.0
 ```
 
 `build.zig`:
@@ -1165,9 +1165,14 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 
 ## Lộ trình
 
-1.15 (chưa phát hành): generator class lên mức ổn định; generator class dùng
+1.15: generator class lên mức ổn định; generator class dùng
 được với `napi_extends` ở cả hai phía (thử nghiệm: trạng thái generator được
-tìm qua thông tin class thay vì bố cục box).
+tìm qua thông tin class thay vì bố cục box); `napi.Latch(T)` và
+`napi.Channel(T)` để chờ sự kiện mà không tự giữ waker (thử nghiệm); chờ kết
+quả của `ThreadsafeFunction` (`callWait`, `Pending`) khi worker đã thoát trả
+về `error.Closing` thay vì treo (#44); bản wasm chạy qua Vite, webpack,
+Rollup và esbuild (có test trong CI), bản threads dùng được với esbuild và
+Rollup qua `load({ worker })`.
 
 1.14: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
 thay cho `napi_set_instance_data` (thử nghiệm); `napi.Captured`,
@@ -1376,7 +1381,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.14.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.15.0
 npm install && npm run build && npm test
 ```
 
@@ -1471,10 +1476,15 @@ are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** In 1.15 (unreleased): generator classes are stable;
+**Roadmap.** Done in 1.15: generator classes are stable;
 generator classes work with `napi_extends` on either side (experimental:
 the generator state is found through the class info rather than the box
-layout). Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
+layout); `napi.Latch(T)` and `napi.Channel(T)` wait for events without
+hand-kept wakers (experimental); a wait on a thread-safe function's result
+(`callWait`, `Pending`) whose worker has gone ends with `error.Closing`
+instead of hanging (#44); the wasm packages are tested through Vite,
+webpack, Rollup and esbuild in CI, and the threaded flavour works with
+esbuild and Rollup through `load({ worker })`. Done in 1.14: `napi.InstanceData(T)`, a per-env value of the
 addon's own instead of `napi_set_instance_data` (experimental); a
 `napi.Captured`, thread-safe function, `ReadableStreamReader` or waker
 used after its worker has exited no longer touches freed memory (#35).
