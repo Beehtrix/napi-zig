@@ -15,19 +15,60 @@ const This = @import("../core/value.zig").This;
 /// The allocator handed to a synchronous call: a small buffer on the native
 /// stack, falling back to an arena. Most calls (a short string in, a short
 /// string out) never touch the heap.
+///
+/// With an env (`initIn`), the arena's heap memory is kept for the next
+/// call in that env (up to `retained_limit` bytes) instead of being given
+/// back: large blocks would otherwise be mapped and unmapped by the
+/// allocator on every call (`std.heap.smp_allocator` maps anything over
+/// 32 KiB directly), which made a 64 KiB string argument several times
+/// slower to read than with `malloc`.
 pub const CallAllocator = struct {
     buffer: [stack_size]u8 align(16) = undefined,
     used: usize = 0,
     arena: ArenaAllocator,
+    /// The env whose spare arena this call may borrow, until it has tried.
+    env: ?Env = null,
+    /// Where this call's arena goes back to (the env's slot), once the
+    /// stack buffer overflowed.
+    slot: ?*?ArenaAllocator.State = null,
 
     pub const stack_size = 1024;
+    pub const retained_limit = 1024 * 1024;
 
     pub fn init() CallAllocator {
         return .{ .arena = .init(config.allocator) };
     }
 
+    /// A call allocator that reuses the heap memory of earlier calls in `env`.
+    pub fn initIn(env: Env) CallAllocator {
+        return .{ .arena = .init(config.allocator), .env = env };
+    }
+
     pub fn deinit(self: *CallAllocator) void {
+        if (self.slot) |slot| {
+            // A nested call may have filled the slot meanwhile: keep one.
+            if (slot.* == null and self.arena.reset(.{ .retain_with_limit = retained_limit })) {
+                slot.* = self.arena.state;
+                return;
+            }
+        }
         self.arena.deinit();
+    }
+
+    /// Takes the env's spare arena, if there is one, on the first
+    /// allocation the stack buffer cannot serve.
+    fn borrow(self: *CallAllocator) void {
+        const env = self.env orelse return;
+        self.env = null;
+        // (The unit tests link no Node-API.)
+        if (@import("builtin").is_test) return;
+        const data = env.instanceDataOrNull() orelse return;
+        self.slot = &data.spare_call_arena;
+        if (data.spare_call_arena) |state| {
+            self.arena.deinit();
+            self.arena = state.promote(config.allocator);
+            data.spare_call_arena = null;
+        }
     }
 
     pub fn allocator(self: *CallAllocator) Allocator {
@@ -47,6 +88,7 @@ pub const CallAllocator = struct {
             self.used = start + len;
             return self.buffer[start..].ptr;
         }
+        if (self.env != null) self.borrow();
         return self.arena.allocator().rawAlloc(len, alignment, ret_addr);
     }
 
@@ -336,7 +378,7 @@ pub fn boundCallback(comptime func: anytype, comptime Self: ?type, comptime Boun
                 };
                 return task.start(env, arena);
             }
-            var call: CallAllocator = .init();
+            var call: CallAllocator = .initIn(env);
             defer call.deinit();
             const result = try invokeBound(func, Self, Bound, env, info, call.allocator());
             return convert.toJs(env, result);

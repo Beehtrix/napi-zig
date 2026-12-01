@@ -275,7 +275,7 @@ fn Sync(comptime T: type) type {
 
         const next = wrap(struct {
             fn f(env: Env, info: c.napi_callback_info) anyerror!c.napi_value {
-                var call_allocator: function.CallAllocator = .init();
+                var call_allocator: function.CallAllocator = .initIn(env);
                 defer call_allocator.deinit();
                 const args = try function.decodeArgs(T.next, T, env, info, call_allocator.allocator());
                 const st = state(args[0]);
@@ -294,7 +294,7 @@ fn Sync(comptime T: type) type {
                     state(try class.Class(T).unwrapThis(env, a.this)).done = true;
                     return result(env, try defined(env, a.argument), true);
                 } else {
-                    var call_allocator: function.CallAllocator = .init();
+                    var call_allocator: function.CallAllocator = .initIn(env);
                     defer call_allocator.deinit();
                     const args = try function.decodeArgs(T.ret, T, env, info, call_allocator.allocator());
                     const st = state(args[0]);
@@ -319,7 +319,7 @@ fn Sync(comptime T: type) type {
                     state(try class.Class(T).unwrapThis(env, a.this)).done = true;
                     return env.throwValue(a.argument);
                 } else {
-                    var call_allocator: function.CallAllocator = .init();
+                    var call_allocator: function.CallAllocator = .initIn(env);
                     defer call_allocator.deinit();
                     const args = try function.decodeArgs(T.throw, T, env, info, call_allocator.allocator());
                     const st = state(args[0]);
