@@ -132,7 +132,7 @@ await addon.fib(40)          // 102334155, không chặn event loop
 export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 export declare class Counter {
-  constructor(start: number)
+  constructor(start: number | bigint)
   value: number
   inc(): number
 }

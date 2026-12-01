@@ -8,7 +8,7 @@ import { typecheck } from '../../../tests/typecheck.mjs'
 test('index.d.ts is generated with names and docs from the source', () => {
   const dts = readFileSync(dtsPath, 'utf8')
   assert.match(dts, /export declare function fibAsync\(n: number\): Promise<number>/)
-  assert.match(dts, /export declare function spin\(iterations: number, signal\?: AbortSignal \| null\): Promise<number>/)
+  assert.match(dts, /export declare function spin\(iterations: number \| bigint, signal\?: AbortSignal \| null\): Promise<number>/)
   assert.match(dts, /export declare function countdown\(from: number, progress: \(arg0: number, arg1: string\) => void\): void/)
   // An async generator class (1.12): its ret hook takes a string, not the
   // final value, so it has the protocol's members without `implements`.

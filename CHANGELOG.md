@@ -55,6 +55,12 @@ what the version number covers.
   0-terminated, so any C API it was handed to read it only up to the NUL.
   It now throws `TypeError: string contains a NUL character`. `[]const
   u8` keeps taking the whole string.
+- **`.d.ts`: 64-bit integer parameters are `number | bigint`** (#23).
+  `i64`, `u64`, `isize` and `usize` parameters (and nullable ones) have
+  always taken a `bigint` as well as a safe-integer `number`, but the
+  declarations said `number`, so TypeScript refused `addU64(5n, 6)`.
+  Function, method and constructor parameters now say `number | bigint`;
+  results, fields and nested values stay `number`.
 
 ## [1.13.0]
 

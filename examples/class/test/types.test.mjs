@@ -7,9 +7,9 @@ import { typecheck } from '../../../tests/typecheck.mjs'
 
 test('index.d.ts is generated with names and docs from the source', () => {
   const dts = readFileSync(dtsPath, 'utf8')
-  assert.match(dts, /constructor\(start: number, name\?: string \| null\)/)
+  assert.match(dts, /constructor\(start: number \| bigint, name\?: string \| null\)/)
   assert.match(dts, /readonly name: string/)
-  assert.match(dts, /static withStep\(start: number, step: number\): Counter/)
+  assert.match(dts, /static withStep\(start: number \| bigint, step: number \| bigint\): Counter/)
   assert.match(dts, /export declare class Dog extends Animal \{/)
   assert.match(dts, /readonly isFreezing: boolean/)
   assert.doesNotMatch(dts, /_allocator/)

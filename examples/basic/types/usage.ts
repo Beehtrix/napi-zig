@@ -5,6 +5,10 @@ import type { Account, Color, Command, Drawing, Event, Point, Rect, Shape } from
 
 export const version: string = addon.VERSION
 export const total: number = addon.sum(1, 2)
+// A 64-bit integer parameter takes a bigint too (#23); the result is a number.
+export const wide: number = addon.addU64(2n ** 40n, 1) + addon.halveI64(-(2n ** 60n)) + addon.halveI64(7)
+// @ts-expect-error a 32-bit integer parameter takes no bigint
+addon.sum(1n, 2)
 export const big: bigint = addon.factorial(20)
 export const greeting: string = addon.greet('zig')
 export const words: string[] = addon.splitWords('a b')

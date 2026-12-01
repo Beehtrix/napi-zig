@@ -19,6 +19,9 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /export declare function fibonacci\(count: number\): IterableIterator<number>/)
   assert.match(dts, /export type Describable = string \| number \| boolean \| null\n/)
   assert.match(dts, /export declare function describeValue\(value: Describable\): string/)
+  // A 64-bit integer parameter also takes a bigint; its result is a number (#23).
+  assert.match(dts, /export declare function addU64\(a: number \| bigint, b: number \| bigint\): number\n/)
+  assert.match(dts, /export declare function halveI64\(value: number \| bigint\): number\n/)
   // A function type in a union or an array is parenthesized (#17).
   assert.match(dts, /export declare function applyOr\(value: number, f\?: \(\(arg0: number\) => number\) \| null\): number/)
   assert.match(dts, /export declare function applyAll\(value: number, fs: Array<\(\(arg0: number\) => number\) \| null>\): number/)

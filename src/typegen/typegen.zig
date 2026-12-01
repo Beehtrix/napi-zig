@@ -200,7 +200,7 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type, comptime 
     for (info.param_types, 0..) |maybe, i| {
         const P = maybe.?;
         if (function.paramKind(P, i, Self) != .js) continue;
-        list[n] = .{ .index = i, .ts = tsTypeIn(Root, P, subst), .optional = false };
+        list[n] = .{ .index = i, .ts = paramType(Root, P, subst), .optional = false };
         n += 1;
     }
     // Trailing nullable parameters may be omitted by the caller.
@@ -212,6 +212,31 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type, comptime 
     }
     const final = list[0..n].*;
     return &final;
+}
+
+/// The type of a JS argument: as `tsTypeIn`, except that a 64-bit integer
+/// (or a nullable one) also takes a `bigint`, as its conversion does
+/// (#23). Results, fields and nested values stay `number`.
+fn paramType(comptime Root: type, comptime P: type, comptime subst: ?Subst) []const u8 {
+    const I, const nullable = switch (@typeInfo(P)) {
+        .optional => |o| .{ o.child, true },
+        else => .{ P, false },
+    };
+    if (@typeInfo(I) != .int or !takesBigInt(I) or isTypeArgument(I, subst)) return tsTypeIn(Root, P, subst);
+    return if (nullable) "number | bigint | null" else "number | bigint";
+}
+
+/// An integer that converts from a `number` (a safe integer) or a
+/// `bigint`: wider than 32 bits, up to 64.
+fn takesBigInt(comptime I: type) bool {
+    const bits = @typeInfo(I).int.bits;
+    return bits > 32 and bits <= 64;
+}
+
+fn isTypeArgument(comptime T: type, comptime subst: ?Subst) bool {
+    const sub = subst orelse return false;
+    for (sub.args) |arg| if (std.mem.eql(u8, @typeName(T), arg)) return true;
+    return false;
 }
 
 fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) ClassDecl {
@@ -1307,10 +1332,10 @@ test "declarations" {
         \\}
         \\export type Shape = { type: 'circle'; value: number } | { type: 'none' }
         \\export declare class Counter {
-        \\  constructor(arg0: number, arg1?: string | null)
+        \\  constructor(arg0: number | bigint, arg1?: string | null)
         \\  value: number
         \\  readonly name: string
-        \\  inc(arg0?: number | null): number
+        \\  inc(arg0?: number | bigint | null): number
         \\  static zero(): Counter
         \\}
         \\export declare class Options {
@@ -1321,7 +1346,7 @@ test "declarations" {
         \\export declare function sum(arg0: number, arg1: number): number
         \\export declare function greet(arg0: string, arg1?: Color | null): string
         \\export declare function distance(arg0: Point, arg1: Point): number
-        \\export declare function heavy(arg0: number): Promise<number>
+        \\export declare function heavy(arg0: number | bigint): Promise<number>
         \\export declare function each(arg0: number[], arg1: (arg0: number, arg1: string) => boolean): void
         \\export declare function cross(arg0: [number, number, number], arg1: [number, number, number]): [number, number, number]
         \\export declare function pair(arg0: Buffer, arg1: bigint): [number, string | null]
