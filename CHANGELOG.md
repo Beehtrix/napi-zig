@@ -57,12 +57,41 @@ what the version number covers.
   `Countdown`, `ScaledFib`, `EvenFib`, `TaggedFib`, `Ticker`,
   `NamedTicker`, `DoubleTicker` in `examples/class`.
 
+- **`napi.Latch(T)` and `napi.Channel(T)`** (experimental): waiting for an
+  event without registering wakers by hand. `Latch(T)` is a one-shot
+  event with a value, set from any thread and awaited by a step or task
+  that takes a `napi.Waker` (`poll`), a ready-made `Async(T)` (`task()`)
+  or a blocked thread (`wait`, `timedWait`). `Channel(T)` is a bounded
+  queue from any number of senders - `send` (`Full` when full),
+  `sendWait` (blocks), `pollSend` (a step that waits for room) - to one
+  receiver, which is the state of a `napi.AsyncIterator` or
+  `napi.ReadableStream` as it is (`for await` over it), or read by a
+  blocked thread (`nextWait`); values are deep-copied, and the iteration
+  ends when the last sender goes or on `close()`. Both are
+  reference-counted handles (`share`, `deinit`) that a task owns when
+  spawned with one. `Gate`, `ticks` and `Mailbox` in `examples/async`
+  show them, tested on Node.js, Bun, Deno and threaded WebAssembly.
+
 ### Changed
 
 - **Generator classes are stable** (`napi_iterator`, 1.12): 1.13 changed
   the async flavour's prototype, 1.14 left them alone, and their suites
   passed on every system, runtime and browser. Only `napi_extends` with
   them (above) is experimental.
+
+### Fixed
+
+- **A wait on a thread-safe call whose env goes away ends** (#44).
+  `callWait`, and `start` followed by `Pending.wait` / `timedWait` /
+  `poll`, waited forever when the callback's env (a worker that exits or
+  is terminated) was torn down while a promise the callback returned
+  was still pending, and the reply leaked. The env's teardown now
+  settles every result it has yet to settle with `error.Closing` and the
+  reply is freed once, also when the promise settles as the teardown
+  runs. The same goes for a call still queued at teardown under a host
+  that never runs it (Deno), and a call whose callback could not run
+  because its worker was being terminated ends with `error.Closing`
+  rather than `error.Unexpected`.
 
 ## [1.14.0]
 

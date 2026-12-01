@@ -442,6 +442,107 @@ pub fn useHeldLate() !LateUse {
     return result;
 }
 
+// --- a wait on a call whose env goes away (#44) ---------------------------------
+
+/// A call into a worker that another thread waits for, while the worker
+/// exits (process-wide).
+var late_wait: struct {
+    mutex: std.Io.Mutex = .init,
+    /// The waiting thread, joined once it has a result.
+    thread: ?std.Thread = null,
+    /// How its wait ended: "returned", "threw" or the error's name.
+    result: ?[]const u8 = null,
+    /// A call `pollLateCall` polls.
+    pending: ?Ask.Pending = null,
+} = .{};
+
+/// How `waitOnCall` waits for the answer.
+pub const WaitMode = enum {
+    /// `callWait` on a thread of its own.
+    call_wait,
+    /// `start` here, `Pending.wait` on a thread of its own.
+    wait,
+    /// `start` here, polled by the task `pollLateCall` makes.
+    poll,
+};
+
+fn lateOutcome(outcome: anytype) []const u8 {
+    const o = outcome catch |err| return @errorName(err);
+    return switch (o) {
+        .returned => "returned",
+        .threw => |thrown| blk: {
+            thrown.deinit();
+            break :blk "threw";
+        },
+    };
+}
+
+fn lateWaitThread(ask: ?Ask, pending: ?Ask.Pending) void {
+    const result = if (pending) |p| lateOutcome(p.wait(napi.allocator)) else blk: {
+        defer ask.?.release();
+        break :blk lateOutcome(ask.?.callWait(napi.allocator, .{1}));
+    };
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    late_wait.result = result;
+}
+
+/// Calls `ask(1)` and waits for the answer on another thread (or in a
+/// task: `.poll`), however long it takes - e.g. for a promise that never
+/// settles, in a worker that exits meanwhile.
+pub fn waitOnCall(mode: WaitMode, ask: Ask) !void {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    if (mode == .call_wait) {
+        errdefer ask.release();
+        late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ ask, null });
+        return;
+    }
+    defer ask.release();
+    const pending = try ask.start(.{1});
+    if (mode == .poll) {
+        late_wait.pending = pending;
+        return;
+    }
+    errdefer pending.deinit();
+    late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ null, pending });
+}
+
+/// How the wait `waitOnCall` started on a thread ended, or null while it
+/// still waits.
+pub fn lateWaitResult() ?[]const u8 {
+    late_wait.mutex.lockUncancelable(io);
+    const result = late_wait.result orelse {
+        late_wait.mutex.unlock(io);
+        return null;
+    };
+    late_wait.result = null;
+    const thread = late_wait.thread;
+    late_wait.thread = null;
+    late_wait.mutex.unlock(io);
+    if (thread) |t| t.join();
+    return result;
+}
+
+fn pollLateWork(alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll([]const u8) {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    const pending = late_wait.pending orelse return error.NothingPending;
+    return switch (pending.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |outcome| blk: {
+            late_wait.pending = null;
+            break :blk .{ .ready = lateOutcome(outcome) };
+        },
+    };
+}
+
+/// Waits - in this env, holding no thread - for the call that
+/// `waitOnCall('poll', ...)` started; resolves with how its wait ended.
+pub fn pollLateCall() napi.Async([]const u8) {
+    return .spawn(pollLateWork, .{});
+}
+
 // --- a value of the addon's own per env (napi.InstanceData) -------------------
 
 var per_env_deinits = std.atomic.Value(u32).init(0);
@@ -1667,6 +1768,175 @@ pub fn threadWakeAsync(alloc: std.mem.Allocator, times: u32) !napi.Async(u32) {
     const runs = try alloc.create(u32);
     runs.* = 0;
     return .spawn(threadWakeWork, .{ runs, times });
+}
+
+// --- waiting for an event without wakers by hand (napi.Latch, napi.Channel, 1.15) ---
+
+/// A one-shot event JS (or another thread) opens with a value, awaited by
+/// any number of promises that hold no thread meanwhile: `napi.Latch`
+/// keeps the wakers.
+pub const Gate = struct {
+    _latch: napi.Latch(u32),
+
+    pub fn init() !Gate {
+        return .{ ._latch = try .init() };
+    }
+
+    pub fn deinit(self: *Gate) void {
+        // (Tasks that wait have handles of their own.)
+        self._latch.deinit();
+    }
+
+    /// Resolves with the value once the gate opens.
+    pub fn wait(self: *Gate) napi.Async(u32) {
+        return self._latch.task();
+    }
+
+    /// The same, from a pool thread that blocks until the gate opens -
+    /// or, with `timeout_ms`, rejects with `Timeout` after that long.
+    pub fn waitBlocking(self: *Gate, timeout_ms: ?u32) napi.Async(u32) {
+        return .spawn(gateBlockingWork, .{ self._latch.share(), timeout_ms });
+    }
+
+    /// Opens the gate; false if it was open already (the first value stays).
+    pub fn open(self: *Gate, value: u32) bool {
+        return self._latch.set(value);
+    }
+
+    /// Opens the gate from a thread of its own.
+    pub fn openFromThread(self: *Gate, value: u32) !void {
+        const latch = self._latch.share();
+        errdefer latch.deinit();
+        try napi.spawnDetached(openGateThread, .{ latch, value });
+    }
+
+    /// The value, once open.
+    pub fn current(self: *Gate) ?u32 {
+        return self._latch.get();
+    }
+
+    pub fn isOpen(self: *Gate) bool {
+        return self._latch.isSet();
+    }
+};
+
+fn gateBlockingWork(latch: napi.Latch(u32), timeout_ms: ?u32) !u32 {
+    // (The task owns the handle: it is released when the task ends.)
+    const ms = timeout_ms orelse return latch.wait();
+    return latch.timedWait(@as(u64, ms) * std.time.ns_per_ms);
+}
+
+fn openGateThread(latch: napi.Latch(u32), value: u32) void {
+    defer latch.deinit();
+    _ = latch.set(value);
+}
+
+/// What `ticks` sends: the label is formatted on the producing thread's
+/// stack, and the channel copies it.
+pub const Tick = struct { n: u32, label: []const u8 };
+const Ticks = napi.Channel(Tick);
+
+/// Ticks sent so far (what the tests watch the backpressure with).
+var ticks_sent = std.atomic.Value(u32).init(0);
+
+fn tickThread(out: Ticks, from: u32, count: u32, producer: u32) void {
+    defer out.deinit();
+    var buf: [32]u8 = undefined;
+    for (from..from + count) |i| {
+        const label = std.fmt.bufPrint(&buf, "p{d} tick {d}", .{ producer, i }) catch unreachable;
+        // Blocks while the channel is full; the reader is gone: stop.
+        out.sendWait(.{ .n = @intCast(i), .label = label }) catch return;
+        _ = ticks_sent.fetchAdd(1, .monotonic);
+    }
+}
+
+/// `count` ticks from each of `producers` threads (default 1), through a
+/// channel of `capacity` (default 2), read with `for await`. Each
+/// producer counts on from where the previous one stops.
+pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ticks.Receiver) {
+    const out: Ticks = try .init(capacity orelse 2);
+    // The last producer to finish ends the iteration.
+    defer out.deinit();
+    var receiver = try out.receiver();
+    errdefer receiver.deinit();
+    for (0..producers orelse 1) |p| {
+        const sender = out.share();
+        errdefer sender.deinit();
+        try napi.spawnDetached(tickThread, .{ sender, @as(u32, @intCast(p)) * count, count, @as(u32, @intCast(p)) });
+    }
+    return .{ .state = receiver };
+}
+
+/// How many ticks the producers have sent (and resets the count).
+pub fn ticksSent() u32 {
+    return ticks_sent.swap(0, .monotonic);
+}
+
+const Letters = napi.Channel([]const u8);
+
+/// Messages JS sends and reads back - with `for await`, as a stream or
+/// from a pool thread - through a channel of bounded capacity.
+pub const Mailbox = struct {
+    _channel: Letters,
+
+    pub fn init(capacity: ?u32) !Mailbox {
+        return .{ ._channel = try .init(capacity orelse 2) };
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        self._channel.deinit();
+    }
+
+    /// Sends now: throws `Full` when the mailbox is full, `Closed` once it
+    /// is closed or its reader is gone.
+    pub fn send(self: *Mailbox, text: []const u8) !void {
+        try self._channel.send(text);
+    }
+
+    /// Resolves once there was room for `text`; waits without a thread.
+    pub fn sendLater(self: *Mailbox, text: []const u8) napi.Async(void) {
+        // (`text` lives in the task's arena, across runs.)
+        return .spawn(sendLaterWork, .{ self._channel.share(), text });
+    }
+
+    /// No more messages: the reader ends once it has read the rest.
+    pub fn close(self: *Mailbox) void {
+        self._channel.close();
+    }
+
+    pub fn isClosed(self: *Mailbox) bool {
+        return self._channel.isClosed();
+    }
+
+    /// The mailbox's one reader (`AlreadyReceiving` the second time).
+    pub fn messages(self: *Mailbox) !napi.AsyncIterator(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// The reader as a `ReadableStream<string>`.
+    pub fn stream(self: *Mailbox) !napi.ReadableStream(Letters.Receiver) {
+        return .{ .state = try self._channel.receiver() };
+    }
+
+    /// Reads every message on a pool thread (blocking it), until the
+    /// mailbox is closed.
+    pub fn collect(self: *Mailbox) !napi.Async([]const []const u8) {
+        return .spawn(collectWork, .{try self._channel.receiver()});
+    }
+};
+
+fn sendLaterWork(waker: napi.Waker, out: Letters, text: []const u8) !napi.Poll(void) {
+    return switch (out.pollSend(waker, text)) {
+        .pending => .pending,
+        .ready => |sent| .{ .ready = try sent },
+    };
+}
+
+fn collectWork(alloc: std.mem.Allocator, receiver: Letters.Receiver) ![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    var r = receiver;
+    while (try r.nextWait(alloc)) |message| try all.append(alloc, message);
+    return all.items;
 }
 
 comptime {

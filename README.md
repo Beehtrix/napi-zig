@@ -790,6 +790,16 @@ lại hàm. Waker gọi muộn (sau khi task xong) là vô hại, nên có thể
 ở nơi gọi. Ví dụ: `latchWait` trong `examples/async`, `gateWait` trong
 `examples/wasm-threads`.
 
+**Không cần tự giữ waker (1.15, thử nghiệm).** `napi.Latch(T)` là sự kiện một
+lần mang theo giá trị: `set` từ thread bất kỳ, `task()` là `napi.Async(T)` chờ
+nó mà không giữ thread, `poll(waker)` cho hàm work hay bước stream của bạn,
+`wait` / `timedWait` cho thread native. `napi.Channel(T)` là hàng đợi có giới
+hạn từ nhiều bên gửi (`send`, `sendWait` chặn khi đầy, `pollSend` chờ như một
+bước) tới một bên nhận; bên nhận chính là state của `napi.AsyncIterator`
+(`for await`), hết khi bên gửi cuối cùng `deinit` hoặc `close()`. Cả hai là
+handle đếm tham chiếu (`share()`, `deinit()`); ví dụ: `Gate`, `ticks`,
+`Mailbox` trong `examples/async`.
+
 **Promise từ phía Zig:** `napi.Promise(T)` làm tham số (nhận promise, thenable
 hoặc giá trị thường) và `.then(ctx, onResolved, onRejected)`; `napi.Deferred(T)`
 để tự `resolve`/`reject`. `env.addCleanupHook(ctx, fn)` chạy khi env/worker tắt.
@@ -1265,10 +1275,7 @@ stream ghi và hai chiều (`napi.Sink`, `napi.Duplex`) và backpressure cho
 WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 `ExternalString`, sinh `.d.ts` theo đúng target.
 
-Tiếp theo:
-
-- Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
-  viết phần đăng ký waker.
+Tiếp theo: xem [các issue đang mở](https://github.com/hunghg255/napi-zig/issues).
 
 ---
 
@@ -1305,7 +1312,10 @@ reflects over the root file's `pub` declarations at comptime:
   `napi.Waker` (1.5; stable from 1.6), wait without holding a pool thread,
   as can an async iterator's `next` and a sink's `write` and `close`
   (1.6; stable from 1.7) and, from 1.7 (stable from 1.8), the work
-  function of a `napi.Async` task or (1.8) a `napi.spawnOnPool` job; a
+  function of a `napi.Async` task or (1.8) a `napi.spawnOnPool` job -
+  with the wakers kept for you by `napi.Latch(T)` (a one-shot event with
+  a value) and `napi.Channel(T)` (a bounded queue whose receiver is an
+  async iterator; both 1.15, experimental); a
   thread-safe function whose signature returns a value can be called and
   waited for (1.8: `callWait`, or `start` and then `wait` / `timedWait` /
   `poll` with a waker), awaiting a returned promise, with what JS threw
@@ -1550,8 +1560,8 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: a ready-made "wait for an event" helper (latch/channel) so addons
-need not write the waker bookkeeping.
+`napi.Typed`, generic classes, static accessors. Next: see the
+[open issues](https://github.com/hunghg255/napi-zig/issues).
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);
 changes are in [CHANGELOG.md](CHANGELOG.md).
