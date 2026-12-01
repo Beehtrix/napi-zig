@@ -162,6 +162,7 @@ jobs:
       - name: Generated Node-API wrappers are up to date
         run: python3 tools/gen_c_wrappers.py --check
 
+  # Every target the CLI offers (`napi-zig targets`), built from Linux.
   cross:
     name: cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -173,15 +174,26 @@ jobs:
           - aarch64-linux-gnu.2.28
           - x86_64-linux-musl
           - aarch64-linux-musl
-          - arm-linux-gnueabihf
+          - arm-linux-gnueabihf.2.28
+          - riscv64-linux-gnu.2.28
           - x86_64-macos
           - aarch64-macos
           - x86_64-windows-gnu
           - aarch64-windows-gnu
           - x86-windows-gnu
+          - x86_64-freebsd
+          - aarch64-linux-android.24
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small
+      # Zig ships no Android libc: the runner's NDK provides Bionic, through
+      # the same `zig build --libc` file the CLI writes for android-arm64.
+      - name: Android libc from the NDK
+        if: contains(matrix.target, 'android')
+        run: |
+          node -e "import('./cli/lib/targets.mjs').then((t) => process.stdout.write(t.androidLibcFile(t.androidNdk(), t.findTarget('android-arm64'))))" > "$RUNNER_TEMP/android-libc.txt"
+          cat "$RUNNER_TEMP/android-libc.txt"
+          echo "ZIG_LIBC_ARGS=--libc $RUNNER_TEMP/android-libc.txt" >> "$GITHUB_ENV"
+      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small $ZIG_LIBC_ARGS

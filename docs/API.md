@@ -205,7 +205,7 @@ the failure path pays for it.
 | `HostBinding` | `.import` (default): the functions are imported by name and bound by the loader. On Windows they are delay-loaded (1.4; stable from 1.5): the addon imports nothing from its host, and each function is resolved on first use from the executable (`node.exe`, `bun.exe`, `deno.exe`, `electron.exe`, ...) or `node.dll` / `libnode.dll`, so import-bound addons load in Bun, Deno, Electron and renamed hosts; a function the host lacks fails when called, naming it. `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in both modes on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. From 1.2 CI also loads the dynamically bound addon inside a real Electron (main, renderer and utility process) on all three systems, and from 1.5 the import-bound one too (delay-loaded from `electron.exe` on Windows). |
 | Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix. The declarations describe the addon **as built for `target`** (from 1.2 the type model is computed for the target, not the build machine), so target-specific root files and target-dependent signatures are supported. |
-| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
+| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; experimental: `riscv64-linux-gnu`, `x86_64-freebsd`, `aarch64-linux-android` (with the NDK's libc through `zig build --libc`); `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
 
 ### CLI (`@hunghg255/napi-zig-cli`)
 
@@ -233,7 +233,7 @@ import (`export default`, top-level await) and exports `load(options)`
 (1.8); `napi.wasm` (`initialMemory`, `maxMemory`) in
 `package.json` - from 1.7 an override that is no longer needed: the
 loaders read the bounds from the module; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
-environment variables.
+environment variables (and, for `android-arm64`, `ANDROID_NDK_HOME`).
 
 ### WebAssembly
 
@@ -282,6 +282,7 @@ browser entries the CLI generates for them.
 | `napiAbandon(self, env)` hook | Resource release for arguments of aborted calls and (1.13) for results of `napi.Async` tasks that a signal aborted before they were converted. |
 | Programmatic CLI API (`import { build } from '@hunghg255/napi-zig-cli'`) | Provided for build scripts; option names may be refined. |
 | `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
+| Target ids `linux-arm-gnueabihf`, `linux-riscv64-gnu`, `win32-ia32`, `freebsd-x64`, `android-arm64` (Unreleased) | New. `android-arm64` needs the Android NDK (`ANDROID_NDK_HOME`); the riscv64, FreeBSD and Android builds are only cross-compiled in CI, not run. |
 
 ## Runtimes
 

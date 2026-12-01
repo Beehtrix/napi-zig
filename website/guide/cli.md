@@ -84,6 +84,11 @@ Configuration lives in `package.json`:
 | `darwin-x64`, `darwin-arm64` | `x86_64` / `aarch64-macos` | |
 | `darwin-universal` | both of the above | merged into one fat Mach-O file (no `lipo` needed, any host) |
 | `win32-x64`, `win32-arm64` | `x86_64` / `aarch64-windows-gnu` | |
+| `linux-arm-gnueabihf` | `arm-linux-gnueabihf` | 32-bit ARM with hardware float (Raspberry Pi OS 32-bit, Node.js `linux-armv7l`); glibc >= 2.28 |
+| `linux-riscv64-gnu` | `riscv64-linux-gnu` | glibc >= 2.28; Node.js from distributions or unofficial builds |
+| `win32-ia32` | `x86-windows-gnu` | 32-bit Windows: Node.js 22 and older |
+| `freebsd-x64` | `x86_64-freebsd` | |
+| `android-arm64` | `aarch64-linux-android.24` | Termux's Node.js; needs the Android NDK (below) |
 | `wasm32-wasi` | `wasm32-wasi` | any platform, through emnapi ([WebAssembly](/guide/webassembly)) |
 | `wasm32-wasi-threads` | `wasm32-wasi` + atomics | as above, with threads |
 
@@ -107,6 +112,11 @@ installs only the matching one from `optionalDependencies`.
 
 - `NAPI_ZIG_ZIG`: the `zig` executable to use (default: `zig` on `PATH`).
 - `NAPI_ZIG_NPM`: the `npm` executable `publish` uses.
+- `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`, `ANDROID_NDK_LATEST_HOME`,
+  `ANDROID_NDK`): the Android NDK for `android-arm64`. Zig ships no
+  Android libc, so the build points `zig build --libc` at the NDK's
+  sysroot (API level 24). GitHub's Ubuntu runners have an NDK and set
+  `ANDROID_NDK_LATEST_HOME`.
 
 ## CI
 

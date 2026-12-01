@@ -13,8 +13,17 @@ napi-zig targets                          list supported targets
 
 `build` cross-compiles out of the box - Zig ships the libc headers and
 linkers for every target, so `napi-zig build --all` on one machine produces
-the binaries for Linux (glibc and musl), macOS (also as one universal file)
-and Windows, plus WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`).
+the binaries for Linux (glibc and musl; x64, arm64, 32-bit ARM, riscv64),
+macOS (also as one universal file), Windows (x64, arm64, 32-bit x86),
+FreeBSD and Android, plus WebAssembly (`wasm32-wasi`,
+`wasm32-wasi-threads`). `napi-zig targets` lists the ids. Zig ships no
+Android libc: `android-arm64` takes Bionic (API 24) from the Android NDK
+named by `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`,
+`ANDROID_NDK_LATEST_HOME`, as on GitHub's Ubuntu runners), through a
+`zig build --libc` file. `win32-ia32` is for Node.js 22 and older, the last
+with official 32-bit Windows builds; the generated `index.js` looks for
+`linux-arm-gnueabihf` on 32-bit ARM. The riscv64, FreeBSD and Android
+targets are cross-compiled in CI but not run there.
 With `--target` or `--all` each binary is built for an explicit, portable
 triple - baseline CPU, glibc 2.28 for `*-gnu` - the host platform's too, so
 what you publish runs on other machines. A plain `napi-zig build` (no

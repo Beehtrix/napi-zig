@@ -864,6 +864,11 @@ trước, gói chính sau cùng.
 | `darwin-x64`, `darwin-arm64` | |
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
+| `linux-arm-gnueabihf` | ARM 32-bit (Raspberry Pi OS 32-bit, Node.js `linux-armv7l`) |
+| `linux-riscv64-gnu` | RISC-V 64-bit (Node.js từ bản phân phối hoặc bản build không chính thức) |
+| `win32-ia32` | Windows 32-bit: Node.js 22 trở xuống |
+| `freebsd-x64` | FreeBSD |
+| `android-arm64` | Node.js trên Termux; cần Android NDK (`ANDROID_NDK_HOME`) vì Zig không kèm libc của Android |
 | `wasm32-wasi` | chạy qua emnapi trên mọi nền tảng — xem [examples/wasm](examples/wasm/README.md). Ổn định (trong CLI từ 1.6) |
 | `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
@@ -891,7 +896,7 @@ gói `<name>-wasm32-wasi` (file `.wasm`, loader là `main`, phụ thuộc
 `@emnapi/core` và `@emnapi/runtime`; bản threads thêm worker và
 `@emnapi/wasi-threads`). Gói wasm không giới hạn `os`/`cpu` nên cài được ở
 mọi nơi, và `index.js` thử binary native của nền tảng trước, rồi
-`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên FreeBSD hay một CPU
+`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên một nền tảng hay CPU
 không có bản build. Từ 1.7 loader đọc giới hạn bộ nhớ của bản threads
 (`wasm_initial_memory` / `wasm_max_memory` trong `build.zig`) từ chính file
 `.wasm`, nên không cần khai báo lại; `"napi": { "wasm": { "initialMemory",
@@ -1271,8 +1276,9 @@ npm install && npm run build && npm test
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
 platform-specific addons get correct types from any host - and cross-compiles
-to Linux (glibc/musl),
-macOS (including universal binaries) and Windows from any host, and to
+to Linux (glibc/musl; x64, arm64, 32-bit ARM, riscv64),
+macOS (including universal binaries), Windows (x64, arm64, 32-bit x86),
+FreeBSD and Android (with the NDK's libc) from any host, and to
 WebAssembly through emnapi (stable from 1.5; single-threaded, or threaded
 with a pool for `Async` and streams; the native examples' suites run on it
 under Node.js, Bun and Deno, and the wasm examples in Chromium, Firefox and

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import * as zlib from 'node:zlib'
 import { crc32, fingerprint, zigName } from '../lib/new.mjs'
 import { buildsNative, optimizeMode, zigBuildArgs } from '../lib/build.mjs'
-import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
+import { ANDROID_API, TARGETS, androidLibcFile, findTarget, hostTargetId, targetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
 import { npmCommand } from '../lib/publish.mjs'
 import { wasmMemoryImport } from '../lib/wasm-memory.mjs'
@@ -59,6 +59,88 @@ describe('helpers', () => {
     assert.equal(zigTriple(findTarget('linux-x64-gnu')), 'x86_64-linux-gnu.2.28')
     assert.equal(zigTriple(findTarget('darwin-arm64')), 'aarch64-macos')
     assert.throws(() => findTarget('plan9-x64'), /unknown target/)
+  })
+
+  test('more targets: 32-bit ARM and x86, riscv64, FreeBSD, Android', () => {
+    const fields = (id) => {
+      const { os, cpu, libc } = findTarget(id)
+      return { os, cpu, libc, triple: zigTriple(findTarget(id)) }
+    }
+    assert.deepEqual(fields('linux-arm-gnueabihf'), { os: 'linux', cpu: ['arm'], libc: 'glibc', triple: 'arm-linux-gnueabihf.2.28' })
+    assert.deepEqual(fields('linux-riscv64-gnu'), { os: 'linux', cpu: ['riscv64'], libc: 'glibc', triple: 'riscv64-linux-gnu.2.28' })
+    assert.deepEqual(fields('win32-ia32'), { os: 'win32', cpu: ['ia32'], libc: undefined, triple: 'x86-windows-gnu' })
+    assert.deepEqual(fields('freebsd-x64'), { os: 'freebsd', cpu: ['x64'], libc: undefined, triple: 'x86_64-freebsd' })
+    assert.deepEqual(fields('android-arm64'), { os: 'android', cpu: ['arm64'], libc: undefined, triple: `aarch64-linux-android.${ANDROID_API}` })
+    // The id the generated index.js computes for each platform (process.platform, process.arch).
+    assert.equal(targetId('linux', 'arm'), 'linux-arm-gnueabihf')
+    assert.equal(targetId('linux', 'riscv64'), 'linux-riscv64-gnu')
+    assert.equal(targetId('linux', 'x64', true), 'linux-x64-musl')
+    assert.equal(targetId('win32', 'ia32'), 'win32-ia32')
+    assert.equal(targetId('freebsd', 'x64'), 'freebsd-x64')
+    assert.equal(targetId('android', 'arm64'), 'android-arm64')
+    // Every native target is reachable that way: os, cpu and libc agree with its id.
+    for (const target of TARGETS.filter((t) => !t.wasm && !t.merge)) {
+      assert.equal(targetId(target.os, target.cpu[0], target.libc === 'musl'), target.id)
+    }
+  })
+
+  test('android: a zig --libc file for the NDK', () => {
+    const ndk = mkdtempSync(join(tmpdir(), 'napi-zig-ndk-'))
+    try {
+      const android = findTarget('android-arm64')
+      assert.throws(() => androidLibcFile(ndk, android), /does not look like an Android NDK/)
+      const sysroot = join(ndk, 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'sysroot')
+      mkdirSync(join(sysroot, 'usr', 'include', 'aarch64-linux-android'), { recursive: true })
+      assert.throws(() => androidLibcFile(ndk, android, 'linux'), new RegExp(`no API ${ANDROID_API} libraries`))
+      const crt = join(sysroot, 'usr', 'lib', 'aarch64-linux-android', String(ANDROID_API))
+      mkdirSync(crt, { recursive: true })
+      const lines = Object.fromEntries(androidLibcFile(ndk, android, 'linux').trim().split('\n').map((l) => l.split('=')))
+      assert.deepEqual(lines, {
+        include_dir: join(sysroot, 'usr', 'include'),
+        sys_include_dir: join(sysroot, 'usr', 'include', 'aarch64-linux-android'),
+        crt_dir: crt,
+        cc_dir: crt,
+        msvc_lib_dir: '',
+        kernel32_lib_dir: '',
+        darwin_sdk_dir: '',
+      })
+      // (Whatever the build machine: the NDK's only host directory is used.)
+      assert.equal(androidLibcFile(ndk, android, 'darwin').includes(crt), true)
+    } finally {
+      rmSync(ndk, { recursive: true, force: true })
+    }
+  })
+
+  test('the generated index.js resolves every native target', () => {
+    const template = readFileSync(join(here, '..', 'template', 'index.js.tmpl'), 'utf8')
+      .replaceAll('{{ADDON_NAME}}', 'demo')
+      .replaceAll('{{PACKAGE_NAME}}', '@acme/demo')
+    // Runs index.js as a given platform, with nothing installed: the error
+    // names the packages it looked for.
+    const lookups = (platform, arch, glibc) => {
+      const requested = []
+      const fakeRequire = (name) => {
+        if (name === 'node:fs') return { existsSync: () => false }
+        if (name === 'node:path') return { join: (...parts) => parts.join('/') }
+        requested.push(name)
+        throw new Error(`Cannot find module '${name}'`)
+      }
+      const fakeProcess = { platform, arch, report: { getReport: () => ({ header: glibc ? { glibcVersionRuntime: glibc } : {} }) } }
+      const module = { exports: {} }
+      assert.throws(
+        () => new Function('require', 'module', 'exports', '__dirname', 'process', template)(fakeRequire, module, module.exports, '/x', fakeProcess),
+        /no binary found/,
+      )
+      return requested
+    }
+    for (const target of TARGETS.filter((t) => !t.wasm && !t.merge)) {
+      for (const arch of target.cpu) {
+        const requested = lookups(target.os, arch, target.libc === 'glibc' ? '2.31' : null)
+        assert.ok(requested.includes(`@acme/demo-${target.id}`), `${target.id}: looked for ${requested.join(', ')}`)
+      }
+    }
+    assert.deepEqual(lookups('linux', 'arm', '2.36'), ['@acme/demo-linux-arm-gnueabihf', '@acme/demo-wasm32-wasi-threads', '@acme/demo-wasm32-wasi'])
+    assert.ok(lookups('darwin', 'arm64').includes('@acme/demo-darwin-universal'))
   })
 })
 
@@ -116,6 +198,45 @@ describe('portable builds', () => {
       assert.ok(calls(['build', '--target', host.id])[0].includes(hostTriple))
       // A plain build stays native, for local development.
       assert.ok(!calls(['build'])[0].some((arg) => arg.startsWith('-Dtarget=')))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('android-arm64 builds against the NDK through --libc', { skip: process.platform === 'win32' && 'needs an executable script as zig' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'napi-zig-android-'))
+    try {
+      const log = join(dir, 'zig-args.jsonl')
+      const fakeZig = join(dir, 'fake-zig.mjs')
+      // Records its arguments and the --libc file it was given.
+      writeFileSync(fakeZig, [
+        `#!${process.execPath}`,
+        "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'",
+        'const args = process.argv.slice(2)',
+        "const libc = args.includes('--libc') ? readFileSync(args[args.indexOf('--libc') + 1], 'utf8') : null",
+        `appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, libc }) + '\\n')`,
+        "writeFileSync(args[args.indexOf('--prefix') + 1] + '/demo.node', '')",
+        '',
+      ].join('\n'))
+      chmodSync(fakeZig, 0o755)
+      const ndk = join(dir, 'ndk')
+      const crt = join(ndk, 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'sysroot', 'usr', 'lib', 'aarch64-linux-android', String(ANDROID_API))
+      mkdirSync(crt, { recursive: true })
+      const project = join(dir, 'demo')
+      mkdirSync(project)
+      writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'demo' }))
+      const env = { NAPI_ZIG_ZIG: fakeZig, ANDROID_NDK_HOME: '', ANDROID_NDK_ROOT: '', ANDROID_NDK_LATEST_HOME: '', ANDROID_NDK: '' }
+
+      const without = napiZig(['build', '--target', 'android-arm64'], project, env)
+      assert.equal(without.status, 1)
+      assert.match(without.stderr, /android-arm64 needs the Android NDK: set ANDROID_NDK_HOME/)
+
+      const result = napiZig(['build', '--target', 'android-arm64'], project, { ...env, ANDROID_NDK_HOME: ndk })
+      assert.equal(result.status, 0, result.output)
+      const [call] = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+      assert.ok(call.args.includes(`-Dtarget=aarch64-linux-android.${ANDROID_API}`), call.args.join(' '))
+      assert.ok(call.libc.split('\n').includes(`crt_dir=${crt}`), call.libc)
+      assert.ok(existsSync(join(project, 'demo.android-arm64.node')))
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

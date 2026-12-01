@@ -118,8 +118,8 @@ function main() {
     case 'targets':
       for (const target of TARGETS) {
         const how = target.merge ? `(${target.merge.join(' + ')})` : target.zig
-        const notes = [target.id === hostTargetId() && 'host', target.wasm && 'any platform, through emnapi'].filter(Boolean)
-        console.log(`${target.id.padEnd(20)} ${how}${notes.length ? `  [${notes.join(', ')}]` : ''}`)
+        const notes = [target.id === hostTargetId() && 'host', target.wasm && 'any platform, through emnapi', target.note].filter(Boolean)
+        console.log(`${target.id.padEnd(20)} ${how.padEnd(26)}${notes.length ? ` [${notes.join(', ')}]` : ''}`.trimEnd())
       }
       break
     default:

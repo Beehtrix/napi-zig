@@ -7,6 +7,24 @@ what the version number covers.
 
 ## [Unreleased]
 
+### Added
+
+- **More CLI targets** (#34): `linux-arm-gnueabihf` (32-bit ARM, glibc),
+  `linux-riscv64-gnu`, `win32-ia32` (32-bit Windows, for Node.js 22 and
+  older), `freebsd-x64` and `android-arm64` (experimental). Each gets the
+  npm `os` / `cpu` / `libc` fields Node.js reports (`arm`, `riscv64`,
+  `ia32`, `freebsd`, `android`), `napi-zig targets` lists them with a note
+  where one applies, and `build` / `artifacts` handle them like the others.
+  Zig ships no Android libc, so `android-arm64` (API level 24, for
+  Termux's Node.js) takes Bionic from the Android NDK named by
+  `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT` / `ANDROID_NDK_LATEST_HOME` /
+  `ANDROID_NDK`) through a `zig build --libc` file the CLI writes. The
+  generated `index.js` looks for `linux-arm-gnueabihf` on 32-bit ARM
+  Linux (projects made before should copy that line from a new project);
+  a CLI test runs it as every native target. CI cross-compiles the
+  examples for all of them, `riscv64-linux-gnu`, `x86_64-freebsd` and
+  `aarch64-linux-android` (with the runner's NDK) included.
+
 ### Fixed
 
 - **Timing-dependent async tests** (#28). Tests in `examples/async` that
