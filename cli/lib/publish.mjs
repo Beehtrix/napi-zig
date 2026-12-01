@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
@@ -75,8 +76,43 @@ export function publishPlan(project) {
 }
 
 /**
+ * Whether `name@version` is already on the registry, asked with `npm view`
+ * in `cwd` (so that npm reads the same configuration as `npm publish`
+ * there). "Not found" (E404: no such package yet) is false; any other
+ * failure - network, authentication - throws, as nothing can be concluded.
+ */
+export function isPublished(name, version, { cwd, registry } = {}) {
+  const args = ['view', `${name}@${version}`, 'version', '--json']
+  if (registry) args.push('--registry', registry)
+  const [command, argv, spawnOptions] = npmCommand(args)
+  const result = spawnSync(command, argv, { ...spawnOptions, cwd, encoding: 'utf8' })
+  if (result.error) throw result.error.code === 'ENOENT' ? new Error(`'${command}' was not found in PATH`) : result.error
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
+  if (result.status !== 0) {
+    if (/\bE404\b/.test(output)) return false
+    throw new Error(`could not check whether ${name}@${version} is published: npm ${args.join(' ')} exited with code ${result.status}\n${output.trim()}`)
+  }
+  // An existing package without that version prints nothing.
+  const text = (result.stdout ?? '').trim()
+  if (!text) return false
+  let found
+  try {
+    found = JSON.parse(text)
+  } catch {
+    found = text
+  }
+  return [found].flat().includes(version)
+}
+
+/**
  * Publishes the platform packages and then the main package with
  * `npm publish`. With `dryRun`, npm packs and reports but uploads nothing.
+ *
+ * Resumable: a package whose version is already on the registry is skipped,
+ * so after a partial failure (a network error, a rate limit) the same
+ * command publishes the rest. The main package goes last, once every
+ * platform package is there - it only becomes installable with them.
+ * Returns the directories published (with `dryRun`: that would be).
  */
 export function publish(options) {
   const project = loadProject(resolve(options.cwd ?? '.'))
@@ -88,15 +124,33 @@ export function publish(options) {
   if (options.provenance) args.push('--provenance')
   if (options.dryRun) args.push('--dry-run')
 
+  const pending = []
+  const skipped = []
   for (const dir of dirs) {
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+    const registry = manifest.publishConfig?.registry
+    if (isPublished(manifest.name, manifest.version, { cwd: dir, registry })) {
+      console.log(`napi-zig: ${manifest.name}@${manifest.version} is already published, skipping`)
+      skipped.push(dir)
+    } else {
+      pending.push(dir)
+    }
+  }
+  if (!pending.length) {
+    console.log(`napi-zig: all ${dirs.length} packages are already published, nothing to do`)
+    return []
+  }
+
+  for (const dir of pending) {
     console.log(`napi-zig: ${options.dryRun ? '[dry run] ' : ''}npm ${args.join(' ')}  (in ${dir})`)
     const [command, argv, spawnOptions] = npmCommand(args)
     run(command, argv, { ...spawnOptions, cwd: dir })
   }
+  const already = skipped.length ? ` (${skipped.length} already published, skipped)` : ''
   console.log(
     options.dryRun
-      ? `napi-zig: dry run complete, ${dirs.length} packages checked, nothing was uploaded`
-      : `napi-zig: published ${dirs.length} packages`,
+      ? `napi-zig: dry run complete, ${pending.length} packages checked, nothing was uploaded${already}`
+      : `napi-zig: published ${pending.length} packages${already}`,
   )
-  return dirs
+  return pending
 }

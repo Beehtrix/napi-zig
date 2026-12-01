@@ -856,7 +856,8 @@ napi-zig publish --dry-run  # kiểm tra; bỏ --dry-run để publish thật
 Bố cục giống các addon prebuilt phổ biến: gói chính chứa `index.js` (loader
 chọn binary theo nền tảng) và `index.d.ts`; mỗi nền tảng là một gói
 `<name>-<target>` trong `optionalDependencies`. `publish` đẩy các gói nền tảng
-trước, gói chính sau cùng.
+trước, gói chính sau cùng; gói nào đã có trên registry (`npm view`) thì bỏ
+qua, nên nếu publish dừng giữa chừng (lỗi mạng, rate limit) chỉ cần chạy lại.
 
 | Target | Ghi chú |
 | --- | --- |
@@ -1292,7 +1293,8 @@ fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
 a minimal browser WASI; stable from 1.8, and `napi-zig artifacts` points
 `browser.mjs` at the flavour in `napi.targets`) selected by the package's `exports`
 for browsers while Node.js keeps the native-then-wasm loader - and
-publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
+publishes them (`napi-zig publish --dry-run` to rehearse; a publish that
+stopped halfway resumes when run again, skipping what is on the registry). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on

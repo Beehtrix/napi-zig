@@ -180,7 +180,7 @@ khớp với máy người dùng.
 ```sh
 npx napi-zig artifacts          # npm/<target>/package.json (os, cpu, libc) + optionalDependencies
 npx napi-zig publish --dry-run  # kiểm tra; không upload gì
-npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng
+npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng; chạy lại để làm tiếp
 ```
 
 `npm run release` làm cả ba bước. Thực tế bạn để CI làm: workflow

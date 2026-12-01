@@ -61,7 +61,7 @@ napi-zig targets
 | `new` | scaffolds a project: `src/lib.zig`, `build.zig`, the `index.js` loader, `browser.mjs`, tests, a GitHub Actions workflow |
 | `build` | runs `zig build` and writes `<name>.<target>.node` (+ `index.d.ts`) next to `package.json`; defaults to the host platform, optimized (`fast`) |
 | `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies`; takes the binaries from `--out-dir` if `build` wrote them there; reports packages of targets no longer in `napi.targets`, and `--clean` removes them |
-| `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing |
+| `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing. A package whose version is already on the registry (`npm view`) is skipped, so after a partial failure - a network error, a rate limit - running it again publishes the rest; the main package goes out only once every platform package is there |
 | `targets` | lists the target ids |
 
 Configuration lives in `package.json`:

@@ -10,7 +10,7 @@ import { crc32, fingerprint, zigName } from '../lib/new.mjs'
 import { buildsNative, optimizeMode, zigBuildArgs } from '../lib/build.mjs'
 import { ANDROID_API, TARGETS, androidLibcFile, findTarget, hostTargetId, targetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
-import { npmCommand } from '../lib/publish.mjs'
+import { isPublished, npmCommand } from '../lib/publish.mjs'
 import { wasmMemoryImport } from '../lib/wasm-memory.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -433,7 +433,14 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
     const total = platforms + 1
     assert.match(result.stdout, new RegExp(`dry run complete, ${total} packages checked, nothing was uploaded`))
 
-    const calls = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    const all = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    // First npm view for each package (this one answers nothing: not
+    // published), then npm publish.
+    const views = all.filter((call) => call.args[0] === 'view')
+    assert.equal(views.length, total)
+    assert.ok(all.slice(0, total).every((call) => call.args[0] === 'view'), 'everything is checked before anything is published')
+    assert.deepEqual(views.at(-1).args, ['view', '@acme/hello-zig@0.1.0', 'version', '--json'])
+    const calls = all.filter((call) => call.args[0] === 'publish')
     assert.equal(calls.length, total)
     for (const call of calls) assert.deepEqual(call.args, ['publish', '--access', 'public', '--tag', 'next', '--dry-run'])
     for (const call of calls.slice(0, -1)) assert.match(call.cwd, /npm[\\/]/)
@@ -441,8 +448,12 @@ require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: 
   })
 
   test('publish stops at the first failing package', () => {
+    // npm view says "not found"; npm publish fails.
     const failingNpm = join(tmp, 'failing-npm.cjs')
-    writeFileSync(failingNpm, '#!/usr/bin/env node\nprocess.exit(1)\n')
+    writeFileSync(failingNpm, `#!/usr/bin/env node
+if (process.argv[2] === 'view') { console.error('npm error code E404'); process.exit(1) }
+process.exit(1)
+`)
     chmodSync(failingNpm, 0o755)
     const result = napiZig(['publish'], project, { NAPI_ZIG_NPM: failingNpm })
     assert.equal(result.status, 1)
@@ -704,5 +715,59 @@ process.exit(2)
     // Unknown target ids fail before anything is written.
     assert.equal(napiZig(['artifacts', '--target', 'plan9-x64'], project).status, 1)
     assert.ok(!existsSync(join(project, 'npm', 'plan9-x64')))
+  })
+
+  test('publish is resumable: what is on the registry is skipped, the main package goes last', () => {
+    const platforms = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8')).napi.targets.map((id) => `@acme/demo-${id}@1.2.3`)
+    rmSync(log, { force: true })
+    // Stops after two packages, as a rate limit would.
+    const first = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm, FAKE_NPM_PUBLISHES: '2' })
+    assert.equal(first.status, 1)
+    assert.match(first.stderr, /exited with code 1/)
+    assert.equal(publishedNames().length, 2)
+    assert.ok(!publishedNames().includes('@acme/demo@1.2.3'), 'the main package is not published without its platform packages')
+    // Every package was checked, against the publishConfig registry.
+    const views = calls().filter((c) => c.args[0] === 'view')
+    assert.equal(views.length, platforms.length + 1)
+    for (const call of views) assert.deepEqual(call.args.slice(2), ['version', '--json', '--registry', 'https://registry.example.test/'])
+
+    // Run again: the two that went out are skipped, the rest follows.
+    rmSync(log, { force: true })
+    const second = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(second.status, 0, second.output)
+    assert.match(second.stdout, /published 2 packages \(2 already published, skipped\)/)
+    assert.equal((second.stdout.match(/is already published, skipping/g) ?? []).length, 2)
+    const publishes = calls().filter((c) => c.args[0] === 'publish')
+    assert.equal(publishes.length, 2)
+    assert.ok(publishes.at(-1).cwd.endsWith('demo'), 'the main package goes last')
+    assert.deepEqual(publishedNames().sort(), [...platforms, '@acme/demo@1.2.3'].sort())
+
+    // Once more: nothing left to do.
+    rmSync(log, { force: true })
+    const third = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(third.status, 0, third.output)
+    assert.match(third.stdout, /all 4 packages are already published, nothing to do/)
+    assert.equal(calls().filter((c) => c.args[0] === 'publish').length, 0)
+  })
+
+  test('publish stops if npm view fails for another reason than "not found"', () => {
+    rmSync(log, { force: true })
+    const result = napiZig(['publish'], project, { NAPI_ZIG_NPM: fakeNpm, FAKE_NPM_VIEW_FAILS: '1' })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /could not check whether @acme\/demo-\S+@1\.2\.3 is published/)
+    assert.equal(calls().filter((c) => c.args[0] === 'publish').length, 0)
+  })
+
+  test('isPublished reads npm view', () => {
+    const saved = process.env.NAPI_ZIG_NPM
+    process.env.NAPI_ZIG_NPM = fakeNpm
+    try {
+      assert.equal(isPublished('@acme/demo', '1.2.3', { cwd: project }), true)
+      assert.equal(isPublished('@acme/demo', '9.9.9', { cwd: project }), false)
+      assert.equal(isPublished('@acme/never', '1.0.0', { cwd: project }), false)
+    } finally {
+      if (saved === undefined) delete process.env.NAPI_ZIG_NPM
+      else process.env.NAPI_ZIG_NPM = saved
+    }
   })
 })

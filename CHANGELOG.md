@@ -25,6 +25,20 @@ what the version number covers.
   examples for all of them, `riscv64-linux-gnu`, `x86_64-freebsd` and
   `aarch64-linux-android` (with the runner's NDK) included.
 
+### Changed
+
+- **`napi-zig publish` is resumable** (#33). Before uploading anything it
+  asks the registry (`npm view <name>@<version>`, against the package's
+  `publishConfig.registry` if it has one) which packages are already
+  there, and skips them, so after a partial failure - a network error, a
+  rate limit after some platform packages went out - running it again
+  publishes the rest instead of failing on the first one. The main
+  package still goes last, and only after every platform package
+  published or was found; once everything is there, `publish` says so and
+  does nothing. A "not found" (E404) means not published; any other
+  failure of `npm view` stops before anything is uploaded. `--dry-run`
+  checks the registry the same way.
+
 ### Fixed
 
 - **`napi-zig artifacts` ignored `--out-dir` and kept stale packages**

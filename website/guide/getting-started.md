@@ -181,7 +181,7 @@ only the one that matches the user's machine.
 ```sh
 npx napi-zig artifacts          # npm/<target>/package.json (os, cpu, libc) + optionalDependencies
 npx napi-zig publish --dry-run  # check everything; uploads nothing
-npx napi-zig publish            # platform packages first, the main package last
+npx napi-zig publish            # platform packages first, the main package last; rerun to resume
 ```
 
 `npm run release` does all three steps. In practice you let CI do it: the

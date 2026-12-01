@@ -8,6 +8,8 @@ napi-zig new <name> [--napi-path <dir>]   scaffold a project (with a CI workflow
 napi-zig build [--target <id>]... [--all] build <name>.<target>.node + index.d.ts
 napi-zig artifacts [--out-dir <dir>] [--clean]  create npm/<target>/ packages
 napi-zig publish [--dry-run]              npm publish the platform packages, then the main one
+                                          (skips what is already on the registry: run it again
+                                          after a partial failure)
 napi-zig targets                          list supported targets
 ```
 

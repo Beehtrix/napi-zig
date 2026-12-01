@@ -42,7 +42,9 @@ Usage:
 
   napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
       Verify the npm/<target>/ packages, then "npm publish" each of them and
-      finally the main package. --dry-run uploads nothing.
+      finally the main package. A package whose version is already on the
+      registry ("npm view") is skipped, so a publish that stopped halfway
+      can be run again. --dry-run uploads nothing.
 
   napi-zig targets
       List the supported targets.
