@@ -202,15 +202,52 @@ fn invokeBound(
     arena: Allocator,
 ) anyerror!Payload(@TypeOf(func)) {
     const F = @TypeOf(func);
+    var argv: [boundJsParamCount(F, Self, Bound)]c.napi_value = undefined;
+    var args = try decodeInto(func, Self, Bound, env, info, arena, &argv);
+    const result = @call(.auto, func, args);
+    if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
+    return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
+}
+
+/// The decoded arguments of a call to `func` (a method of `Self`, or a
+/// free function), without calling it: the receiver is checked and every
+/// JS argument converted first, so a caller that keeps state (a generator,
+/// 1.12) changes nothing when this fails. Release resources the arguments
+/// hold with `abandonArgs` if the function is then not called.
+pub fn decodeArgs(
+    comptime func: anytype,
+    comptime Self: ?type,
+    env: Env,
+    info: c.napi_callback_info,
+    arena: Allocator,
+) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
+    var argv: [jsParamCount(@TypeOf(func), Self)]c.napi_value = undefined;
+    return decodeInto(func, Self, null, env, info, arena, &argv);
+}
+
+/// Gives back what decoded arguments acquired (see `decodeArgs`).
+pub fn abandonArgs(env: Env, args: anytype) void {
+    inline for (args) |arg| abandon(env, arg);
+}
+
+fn decodeInto(
+    comptime func: anytype,
+    comptime Self: ?type,
+    comptime Bound: ?type,
+    env: Env,
+    info: c.napi_callback_info,
+    arena: Allocator,
+    argv: *[boundJsParamCount(@TypeOf(func), Self, Bound)]c.napi_value,
+) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
+    const F = @TypeOf(func);
     const fn_info = @typeInfo(F).@"fn";
     if (fn_info.is_generic) @compileError("napi: generic functions cannot be exported");
 
     const js_count = comptime boundJsParamCount(F, Self, Bound);
-    var argv: [js_count]c.napi_value = undefined;
     var argc: usize = js_count;
     var this: c.napi_value = null;
     var data: ?*anyopaque = null;
-    try env.check(c.napi_get_cb_info(env.raw, info, &argc, if (js_count == 0) null else &argv, &this, if (Bound == null) null else &data));
+    try env.check(c.napi_get_cb_info(env.raw, info, &argc, if (js_count == 0) null else argv, &this, if (Bound == null) null else &data));
 
     var args: std.meta.ArgsTuple(F) = undefined;
     comptime var js_index: usize = 0;
@@ -236,10 +273,7 @@ fn invokeBound(
             },
         }
     }
-
-    const result = @call(.auto, func, args);
-    if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
-    return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
+    return args;
 }
 
 /// WebAssembly: emnapi hands native code a copy of a JS buffer's contents
