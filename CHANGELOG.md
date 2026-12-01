@@ -39,6 +39,16 @@ what the version number covers.
   is converted, with `RangeError: invalid date` (also for `?napi.Date`;
   nested values name their path), so a `Date` from JS always has a time.
   `Date.isValid()` and `Date.max_ms` are new, for dates made in Zig.
+- **Converting a large array kept a handle per element** (#36). An array
+  or slice converted to or from JS created a handle (or two) per element
+  in the call's single handle scope, and the engine kept each handle's
+  value - a boxed number, say - until the call returned: converting 4M
+  numbers in took 26 bytes an element beyond the copy. Arrays longer than
+  1024 elements are now converted a chunk of 1024 at a time, each in a
+  handle scope of its own (from JS, when the element type holds no
+  handles itself), so the memory stays flat: 8 bytes an element, the
+  copy. Short arrays are unchanged; `zig build bench-handles` measures
+  it, and `bench` has 1M-element rows.
 - **A root file without `napi.module(@This())` built an addon Node.js
   could not load** (#24), with nothing but `Module did not
   self-register` to go on. The `.d.ts` step now stops the build: `error:

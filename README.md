@@ -935,6 +935,10 @@ Chi phí gọi hàm cách C viết tay khoảng 25% (napi-zig kiểm tra kiểu/
 giá trị của mọi đối số) và nhanh hơn hoặc ngang napi-rs 3 ở hầu hết các
 workload (ngoại lệ: xem bench/README.md).
 
+Mảng lớn được chuyển đổi theo từng khối 1024 phần tử, mỗi khối trong một
+handle scope riêng, nên bộ nhớ handle không tăng theo độ dài mảng (#36;
+`zig build bench-handles` đo điều này).
+
 ## Kiến trúc và bố cục repo
 
 Thư viện chia thành các tầng, tầng trên chỉ phụ thuộc tầng dưới:
@@ -1298,7 +1302,10 @@ publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on
-almost every workload measured ([benchmarks](bench/README.md)).
+almost every workload measured ([benchmarks](bench/README.md)). Large
+arrays are converted 1024 elements at a time, each chunk in a handle scope
+of its own, so their handle memory stays flat (#36; `zig build
+bench-handles`).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build

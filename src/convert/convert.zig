@@ -516,11 +516,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
                 try arena.allocSentinel(p.child, len, s)
             else
                 try arena.alloc(p.child, len);
-            for (out, 0..) |*slot, i| {
-                var element: c.napi_value = null;
-                try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
-                slot.* = fromJs(p.child, env, element, arena) catch |err| return atPath(env, err, .{ .index = i });
-            }
+            try elementsFromJs(p.child, env, value, out, arena);
             return out;
         },
         .array => |a| {
@@ -529,11 +525,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             try env.check(c.napi_get_array_length(env.raw, value, &len));
             if (len != a.len) return env.throw(.type_error, "expected an array of length {d}, got length {d}", .{ a.len, len });
             var out: T = undefined;
-            for (&out, 0..) |*slot, i| {
-                var element: c.napi_value = null;
-                try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
-                slot.* = fromJs(a.child, env, element, arena) catch |err| return atPath(env, err, .{ .index = i });
-            }
+            try elementsFromJs(a.child, env, value, &out, arena);
             return out;
         },
         .@"enum" => |e| {
@@ -661,6 +653,78 @@ fn setObjectFields(env: Env, object: c.napi_value, value: anytype) Error!void {
     }
     try env.check(c.napi_define_properties(env.raw, object, descs.len, &descs));
 }
+
+/// How many elements of a large array are converted inside one handle
+/// scope (#36). Every element takes a handle or two - and the engine keeps
+/// what they refer to, such as a boxed number - until its scope closes;
+/// without scopes of their own, converting a million elements kept a
+/// million handles until the call returned.
+pub const handle_scope_chunk = 1024;
+
+/// Whether a Zig value converted from JS holds no JS handles, so that the
+/// handles made while converting it may go once it is converted. Types
+/// with their own conversion are not looked into.
+fn holdsNoHandles(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => true,
+        .optional => |o| holdsNoHandles(o.child),
+        .array => |a| holdsNoHandles(a.child),
+        .pointer => |p| p.size == .slice and holdsNoHandles(p.child),
+        .@"union" => |u| blk: {
+            if (hasHook(T, "fromNapi") or u.tag_type == null) break :blk false;
+            for (u.field_types) |F| if (!holdsNoHandles(F)) break :blk false;
+            break :blk true;
+        },
+        .@"struct" => |s| switch (structKind(T)) {
+            .hooked, .class => false,
+            .tuple, .object => blk: {
+                for (s.field_types) |F| if (!holdsNoHandles(F)) break :blk false;
+                break :blk true;
+            },
+        },
+        else => false,
+    };
+}
+
+/// Converts the elements of the JS array `value` into `out`. A long array
+/// of values that hold no handles is converted a chunk at a time, each in
+/// a handle scope of its own (#36); short arrays, the common case, pay
+/// nothing for it.
+fn elementsFromJs(comptime Child: type, env: Env, value: c.napi_value, out: []Child, arena: Allocator) Error!void {
+    // (One loop for both, so that the conversion of the element type is
+    // not compiled twice.)
+    const chunked = (comptime holdsNoHandles(Child)) and out.len > handle_scope_chunk;
+    const step = if (chunked) handle_scope_chunk else out.len;
+    var start: usize = 0;
+    while (true) {
+        const end = @min(out.len, start + step);
+        const scope: ?HandleScope = if (chunked) try HandleScope.open(env) else null;
+        defer if (scope) |s| s.close(env);
+        for (out[start..end], start..) |*slot, i| {
+            var element: c.napi_value = null;
+            try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
+            slot.* = fromJs(Child, env, element, arena) catch |err| return atPath(env, err, .{ .index = i });
+        }
+        if (end == out.len) return;
+        start = end;
+    }
+}
+
+/// A handle scope around part of a conversion. Closing it leaves a pending
+/// exception pending: the engine keeps that outside of any scope.
+const HandleScope = struct {
+    raw: c.napi_handle_scope,
+
+    fn open(env: Env) Error!HandleScope {
+        var raw: c.napi_handle_scope = null;
+        try env.check(c.napi_open_handle_scope(env.raw, &raw));
+        return .{ .raw = raw };
+    }
+
+    fn close(scope: HandleScope, env: Env) void {
+        _ = c.napi_close_handle_scope(env.raw, scope.raw);
+    }
+};
 
 fn isArray(env: Env, value: c.napi_value) Error!bool {
     var result = false;
@@ -913,11 +977,23 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
 
 fn sliceToJs(env: Env, slice: anytype) Error!c.napi_value {
     const result = try env.createArray(slice.len);
-    for (slice, 0..) |item, i| {
-        const element = try toJs(env, item);
-        try env.check(c.napi_set_element(env.raw, result, @intCast(i), element));
+    // Each element's handle is only needed until it is stored in the
+    // array: a long slice is converted in chunks, each in a handle scope
+    // of its own (#36). (One loop for both, so that the conversion of the
+    // element type is not compiled twice.)
+    const chunked = slice.len > handle_scope_chunk;
+    var start: usize = 0;
+    while (true) {
+        const end = @min(slice.len, start + handle_scope_chunk);
+        const scope: ?HandleScope = if (chunked) try HandleScope.open(env) else null;
+        defer if (scope) |s| s.close(env);
+        for (slice[start..end], start..) |item, i| {
+            const element = try toJs(env, item);
+            try env.check(c.napi_set_element(env.raw, result, @intCast(i), element));
+        }
+        if (end == slice.len) return result;
+        start = end;
     }
-    return result;
 }
 
 /// The last component of a fully qualified type name (`lib.Counter` -> `Counter`).

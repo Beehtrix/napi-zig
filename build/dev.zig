@@ -547,4 +547,15 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
         run.has_side_effects = true;
         b.step(runner.step, runner.description).dependOn(&run.step);
     }
+
+    // The memory one call takes to convert a large array (#36).
+    const handles = b.addSystemCommand(&.{"node"});
+    handles.addFileArg(b.path("bench/handles.mjs"));
+    handles.addArg("--zig");
+    handles.addFileArg(bench_zig.node_file);
+    handles.addArg("--c");
+    handles.addFileArg(bench_c_node);
+    handles.addPassthruArgs();
+    handles.has_side_effects = true;
+    b.step("bench-handles", "Measure the peak memory of converting arrays of up to 4M elements (handle scopes)").dependOn(&handles.step);
 }

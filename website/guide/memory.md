@@ -22,6 +22,14 @@ The arguments themselves (decoded strings, slices, structs) live in the
 same arena. Small calls do not even touch the heap: the arena first serves
 allocations from a 1 KiB buffer on the native stack.
 
+Handles are not memory you manage, but they cost some: every element of
+an array converted to or from JS takes one, and the engine keeps what it
+refers to until its scope closes. napi-zig converts arrays longer than
+1024 elements a chunk at a time, each in a handle scope of its own, so a
+million-element argument or result takes no more handle memory than a
+thousand-element one. (Elements that are themselves JS handles -
+`napi.Value`, `napi.Function`, ... - keep theirs for the whole call.)
+
 For a [`napi.Async`](/guide/async) task the arena is handed over to the
 task and lives until the promise settles - across every run of a work
 function that polls - so arguments stay valid on the pool thread and the

@@ -272,6 +272,35 @@ alternating builds in one process):
   a packet on the calling thread that the JS thread freed. Arguments of a
   few bytes of plain values now travel in the data pointer.
 
+## Handle memory of large arrays
+
+`zig build bench-handles` runs `handles.mjs`: for each case and length a
+fresh process builds its input, then calls the addon once, and the table
+shows how much the process's peak resident memory grew during the call,
+per element. It measures the handles a conversion keeps (#36). Every
+element read or written takes a handle - and the engine keeps what it
+refers to, such as a number boxed for it - until its handle scope
+closes; napi-zig converts arrays longer than 1024 elements a chunk of
+1024 at a time, each in a handle scope of its own, so this stays flat
+as arrays grow. `sumArray` copies its numbers into the call's arena
+(8 bytes each), so 8 is its floor; `makeArray`'s result array holds a
+number per element, and napi-zig also builds the slice in Zig first (8
+bytes each). The C version keeps every handle until the call returns.
+
+Node.js 22, linux-x64, Zig 0.17.1, before -> after (bytes per element):
+
+| Call | 100k | 1M | 4M | C, 4M |
+| --- | ---: | ---: | ---: | ---: |
+| `sumArray` | 14.4 -> 9.2 | 21.9 -> 9.7 | 26.2 -> 8.0 | 18.2 |
+| `makeArray` | 31.5 -> 24.9 | 39.5 -> 31.5 | 40.5 -> 32.5 | 32.5 |
+
+The scopes cost nothing measurable where they are not needed:
+`add(1, 2)`, `midpoint`, `sumArray(1000)` (one chunk, no scope) and
+`makeOrders(100)` (many short arrays) stayed within the noise of the two
+builds measured alternately in one process (about 3%, CPU time), and
+100k-element arrays in and out were 3-10% faster. `bench` has rows for
+1M-element arrays in and out (`sumArray(1M numbers)`, `makeArray(1M)`).
+
 ## Files
 
 `results/*.json` are the raw runs behind the tables (`--json` output);
