@@ -7,6 +7,12 @@ describe('constants', () => {
     assert.equal(addon.VERSION, '0.1.0')
     assert.equal(addon.MAX_ITEMS, 1024)
   })
+
+  test('napi_init adds exports a declaration cannot name (1.10)', () => {
+    assert.equal(addon[Symbol.for('basic.initialized')], true)
+    assert.equal('napi_init' in addon, false)
+    assert.equal('napiInit' in addon, false)
+  })
 })
 
 describe('numbers and booleans', () => {
@@ -136,6 +142,47 @@ describe('structs, enums, unions, tuples', () => {
     assert.equal(addon.shapeArea({ type: 'empty' }), 0)
     assert.deepEqual(addon.unitSquare(), { type: 'square', value: 1 })
     assert.throws(() => addon.shapeArea({ type: 'hexagon' }), TypeError)
+  })
+
+  test('napi_union: a custom tag and flattened payload fields', () => {
+    const click = { kind: 'click', x: 1, y: 2, button: 'left' }
+    assert.deepEqual(addon.echoEvent(click), click)
+    assert.deepEqual(addon.echoEvent({ kind: 'click', x: 3, y: 4 }), { kind: 'click', x: 3, y: 4, button: null })
+    assert.deepEqual(addon.echoEvent({ kind: 'key', code: 'KeyA' }), { kind: 'key', code: 'KeyA', repeat: false })
+    assert.deepEqual(addon.echoEvent({ kind: 'close' }), { kind: 'close' })
+    assert.equal(Object.getPrototypeOf(addon.echoEvent({ kind: 'close' })), Object.prototype)
+    assert.equal(addon.describeEvent({ kind: 'key', code: 'Enter', repeat: true }), 'key Enter (repeat)')
+    assert.equal(addon.describeEvent({ kind: 'click', x: -1, y: 0, extra: true }), 'click -1,0 -')
+    // The payload type is anonymous: errors name the union and the variant.
+    assert.throws(() => addon.echoEvent({ kind: 'click', x: 1 }), { name: 'TypeError', message: /missing property 'y' \(Event\.click\)/ })
+    assert.throws(() => addon.echoEvent({ kind: 'scroll' }), { name: 'TypeError', message: /invalid kind 'scroll' for union Event/ })
+    assert.throws(() => addon.echoEvent({ type: 'close' }), { name: 'TypeError', message: /missing property 'kind' \(Event\)/ })
+    assert.throws(() => addon.echoEvent({ kind: 1 }), { name: 'TypeError', message: /expected string, got number/ })
+    assert.throws(() => addon.echoEvent('close'), { name: 'TypeError', message: /expected an object \(Event\)/ })
+  })
+
+  test('napi_union: a custom tag with the payload under value', () => {
+    assert.deepEqual(addon.shout({ op: 'say', value: 'hi' }), { op: 'say', value: 'HI' })
+    assert.deepEqual(addon.shout({ op: 'stop' }), { op: 'stop' })
+    assert.throws(() => addon.shout({ type: 'stop' }), { name: 'TypeError', message: /missing property 'op' \(Command\)/ })
+  })
+
+  test('napi_members renames plain object fields and sets their attributes', () => {
+    const account = addon.openAccount(7, 'ada')
+    assert.deepEqual(Object.keys(account), ['id', 'name'])
+    assert.equal(account.pinHash, (7 * 2654435761) % 2 ** 32)
+    const id = Object.getOwnPropertyDescriptor(account, 'id')
+    assert.deepEqual(id, { value: 7, writable: false, enumerable: true, configurable: false })
+    assert.deepEqual(Object.getOwnPropertyDescriptor(account, 'pinHash'), { value: account.pinHash, writable: true, enumerable: false, configurable: true })
+    assert.deepEqual(Object.getOwnPropertyDescriptor(account, 'name'), { value: 'ada', writable: true, enumerable: true, configurable: true })
+    assert.throws(() => {
+      'use strict'
+      account.id = 8
+    }, TypeError)
+    // Input reads the same keys; attributes do not matter there.
+    assert.equal(addon.accountLabel(account), `#7 ada (${account.pinHash})`)
+    assert.equal(addon.accountLabel({ id: 1, name: 'bob' }), '#1 bob (0)')
+    assert.throws(() => addon.accountLabel({ id: 1, displayName: 'bob' }), { name: 'TypeError', message: /missing property 'name' \(Account\)/ })
   })
 
   test('tuples and fixed-size arrays', () => {

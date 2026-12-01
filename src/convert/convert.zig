@@ -49,6 +49,128 @@ pub fn structKind(comptime T: type) StructKind {
     return .object;
 }
 
+/// A field of a plain struct as a property of a JS object: its key and the
+/// attributes it is defined with on output. From `napi_members` (1.10):
+/// `.name`, `.writable`, `.enumerable`, `.configurable`; the defaults are
+/// the camelCase name and an ordinary data property. A class's fields
+/// (read by its field-wise constructor) keep the camelCase name: the
+/// class's own `napi_members` describes its accessors.
+pub const ObjectField = struct {
+    js_name: [:0]const u8,
+    attributes: c.napi_property_attributes = c.napi_default_jsproperty,
+
+    /// Whether the property needs `napi_define_properties` rather than a
+    /// plain assignment.
+    pub fn isPlain(f: ObjectField) bool {
+        return f.attributes == c.napi_default_jsproperty;
+    }
+
+    pub fn isWritable(f: ObjectField) bool {
+        return f.attributes & c.napi_writable != 0;
+    }
+};
+
+const object_member_options = [_][]const u8{ "name", "writable", "enumerable", "configurable" };
+
+pub fn objectField(comptime T: type, comptime name: []const u8) ObjectField {
+    comptime {
+        var field: ObjectField = .{ .js_name = naming.jsName(name) };
+        if (class.isClass(T) or !@hasDecl(T, "napi_members")) return field;
+        validateObjectMembers(T);
+        if (!@hasField(@TypeOf(T.napi_members), name)) return field;
+        const options = @field(T.napi_members, name);
+        const O = @TypeOf(options);
+        if (@hasField(O, "name")) {
+            const js: []const u8 = options.name;
+            field.js_name = js ++ "";
+        }
+        for (.{ .{ "writable", c.napi_writable }, .{ "enumerable", c.napi_enumerable }, .{ "configurable", c.napi_configurable } }) |pair| {
+            if (@hasField(O, pair[0])) {
+                const on: bool = @field(options, pair[0]);
+                if (on) field.attributes |= pair[1] else field.attributes &= ~@as(c.napi_property_attributes, pair[1]);
+            }
+        }
+        return field;
+    }
+}
+
+/// Whether any field of the plain struct `T` has other attributes than an
+/// ordinary data property.
+pub fn hasObjectAttributes(comptime T: type) bool {
+    comptime {
+        for (@typeInfo(T).@"struct".field_names) |name| {
+            if (!objectField(T, name).isPlain()) return true;
+        }
+        return false;
+    }
+}
+
+/// `napi_members` of a plain struct names fields, with the options that
+/// mean something for a data property of a plain object.
+fn validateObjectMembers(comptime T: type) void {
+    const s = @typeInfo(T).@"struct";
+    for (@typeInfo(@TypeOf(T.napi_members)).@"struct".field_names) |name| {
+        const known = for (s.field_names, s.field_attrs) |f, attrs| {
+            if (std.mem.eql(u8, f, name) and !attrs.@"comptime") break true;
+        } else false;
+        if (!known) @compileError("napi: " ++ @typeName(T) ++ ".napi_members." ++ name ++ " does not name a field of the plain struct " ++ @typeName(T));
+        for (@typeInfo(@TypeOf(@field(T.napi_members, name))).@"struct".field_names) |option| {
+            const ok = for (object_member_options) |o| {
+                if (std.mem.eql(u8, o, option)) break true;
+            } else false;
+            if (!ok) @compileError("napi: unknown option ." ++ option ++ " in " ++ @typeName(T) ++ ".napi_members." ++ name ++
+                " (a plain object's field takes .name, .writable, .enumerable or .configurable)");
+        }
+    }
+}
+
+/// How a `union(enum)` crosses the boundary, from `pub const napi_union =
+/// .{ .tag = "kind", .flatten = true }` (1.10): the name of the property
+/// holding the variant name (default `type`), and whether the payload's
+/// fields sit next to it (`{ kind: 'move', x: 1 }`) instead of under
+/// `value` (`{ type: 'move', value: { x: 1 } }`). A flattened union's
+/// payloads are plain structs or `void`.
+pub const UnionLayout = struct {
+    tag: [:0]const u8 = "type",
+    flatten: bool = false,
+};
+
+pub fn unionLayout(comptime T: type) UnionLayout {
+    comptime {
+        var layout: UnionLayout = .{};
+        if (!@hasDecl(T, "napi_union")) return layout;
+        const options = T.napi_union;
+        for (@typeInfo(@TypeOf(options)).@"struct".field_names) |option| {
+            if (!std.mem.eql(u8, option, "tag") and !std.mem.eql(u8, option, "flatten")) {
+                @compileError("napi: unknown option ." ++ option ++ " in " ++ @typeName(T) ++ ".napi_union (expected .tag or .flatten)");
+            }
+        }
+        if (@hasField(@TypeOf(options), "tag")) {
+            const tag: []const u8 = options.tag;
+            if (tag.len == 0) @compileError("napi: " ++ @typeName(T) ++ ".napi_union.tag is empty");
+            layout.tag = tag ++ "";
+        }
+        if (@hasField(@TypeOf(options), "flatten")) layout.flatten = options.flatten;
+        if (!layout.flatten) return layout;
+        const u = @typeInfo(T).@"union";
+        for (u.field_names, u.field_types) |variant, F| {
+            if (F == void) continue;
+            if (@typeInfo(F) != .@"struct" or structKind(F) != .object) {
+                @compileError("napi: " ++ @typeName(T) ++ " is flattened (napi_union), so the payload of ." ++ variant ++
+                    " must be a plain struct or void, not '" ++ @typeName(F) ++ "'");
+            }
+            for (@typeInfo(F).@"struct".field_names, @typeInfo(F).@"struct".field_attrs) |name, attrs| {
+                if (attrs.@"comptime") continue;
+                if (std.mem.eql(u8, objectField(F, name).js_name, layout.tag)) {
+                    @compileError("napi: the payload of " ++ @typeName(T) ++ "." ++ variant ++ " has a field '" ++ layout.tag ++
+                        "', the tag property of the flattened union (rename one with napi_union.tag or napi_members)");
+                }
+            }
+        }
+        return layout;
+    }
+}
+
 /// Whether `T` can cross the JS boundary. Used to decide which struct fields
 /// of a class are exposed as properties.
 pub fn isSupported(comptime T: type) bool {
@@ -295,23 +417,31 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
         },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError("napi: untagged union '" ++ @typeName(T) ++ "' cannot be converted; use union(enum)");
-            try expect(env, value, .object);
+            const layout = comptime unionLayout(T);
+            if (try env.typeOf(value) != .object) return env.throw(.type_error, "expected an object (" ++ shortName(T) ++ ")", .{});
             var tag_value: c.napi_value = null;
-            try env.check(c.napi_get_named_property(env.raw, value, "type", &tag_value));
-            try expect(env, tag_value, .string);
+            try env.check(c.napi_get_named_property(env.raw, value, layout.tag.ptr, &tag_value));
             var buf: [256]u8 = undefined;
             var len: usize = 0;
-            try env.check(c.napi_get_value_string_utf8(env.raw, tag_value, &buf, buf.len, &len));
+            if (c.napi_get_value_string_utf8(env.raw, tag_value, &buf, buf.len, &len) != .ok) {
+                if ((env.typeOf(tag_value) catch .object) == .undefined) {
+                    return env.throw(.type_error, "missing property '" ++ layout.tag ++ "' (" ++ shortName(T) ++ ")", .{});
+                }
+                return mismatch(env, tag_value, "string");
+            }
             const str = buf[0..len];
             inline for (u.field_names, u.field_types) |name, F| {
                 if (std.mem.eql(u8, str, name)) {
                     if (F == void) return @unionInit(T, name, {});
+                    if (layout.flatten) {
+                        return @unionInit(T, name, try objectFromJsAs(F, shortName(T) ++ "." ++ name, env, value, arena));
+                    }
                     var payload: c.napi_value = null;
                     try env.check(c.napi_get_named_property(env.raw, value, "value", &payload));
                     return @unionInit(T, name, try fromJs(F, env, payload, arena));
                 }
             }
-            return env.throw(.type_error, "invalid type '{s}' for union " ++ shortName(T), .{str});
+            return env.throw(.type_error, "invalid " ++ layout.tag ++ " '{s}' for union " ++ shortName(T), .{str});
         },
         .@"struct" => |s| switch (comptime structKind(T)) {
             .hooked => @compileError("napi: '" ++ @typeName(T) ++ "' declares toNapi but not fromNapi, so it cannot be used as an input"),
@@ -334,12 +464,18 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
 
 /// Builds a plain struct from the properties of a JS object.
 pub fn objectFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator) Error!T {
+    return objectFromJsAs(T, shortName(T), env, value, arena);
+}
+
+/// `objectFromJs`, naming the struct `label` in errors (the variant of a
+/// flattened union, whose payload type is usually anonymous).
+fn objectFromJsAs(comptime T: type, comptime label: []const u8, env: Env, value: c.napi_value, arena: Allocator) Error!T {
     const s = @typeInfo(T).@"struct";
-    if (try env.typeOf(value) != .object) return env.throw(.type_error, "expected an object (" ++ shortName(T) ++ ")", .{});
+    if (try env.typeOf(value) != .object) return env.throw(.type_error, "expected an object (" ++ label ++ ")", .{});
     var out: T = undefined;
     inline for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| {
         if (attrs.@"comptime") continue;
-        const js_name = comptime naming.jsName(name);
+        const js_name = comptime objectField(T, name).js_name;
         var prop: c.napi_value = null;
         try env.check(c.napi_get_named_property(env.raw, value, js_name.ptr, &prop));
         if (comptime attrs.defaultValue(F) != null) {
@@ -355,13 +491,34 @@ pub fn objectFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allo
             @field(out, name) = fromJs(F, env, prop, arena) catch |err| {
                 if (err == error.PendingException and (env.typeOf(prop) catch .object) == .undefined) {
                     _ = env.takeException();
-                    return env.throw(.type_error, "missing property '" ++ js_name ++ "' (" ++ shortName(T) ++ ")", .{});
+                    return env.throw(.type_error, "missing property '" ++ js_name ++ "' (" ++ label ++ ")", .{});
                 }
                 return err;
             };
         }
     }
     return out;
+}
+
+/// Sets the fields of the plain struct `value` as properties of `object`:
+/// assignments, or one `napi_define_properties` when `napi_members` gives
+/// a field other attributes.
+fn setObjectFields(env: Env, object: c.napi_value, value: anytype) Error!void {
+    const T = @TypeOf(value);
+    const s = @typeInfo(T).@"struct";
+    if (comptime !hasObjectAttributes(T)) {
+        inline for (s.field_names) |name| {
+            const prop = try toJs(env, @field(value, name));
+            try env.check(c.napi_set_named_property(env.raw, object, comptime objectField(T, name).js_name.ptr, prop));
+        }
+        return;
+    }
+    var descs: [s.field_names.len]c.napi_property_descriptor = undefined;
+    inline for (s.field_names, 0..) |name, i| {
+        const field = comptime objectField(T, name);
+        descs[i] = .{ .utf8name = field.js_name.ptr, .value = try toJs(env, @field(value, name)), .attributes = field.attributes };
+    }
+    try env.check(c.napi_define_properties(env.raw, object, descs.len, &descs));
 }
 
 fn isArray(env: Env, value: c.napi_value) Error!bool {
@@ -506,12 +663,17 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
         .@"enum" => return env.createString(@tagName(value)),
         .@"union" => |u| {
             if (u.tag_type == null) @compileError("napi: untagged union '" ++ @typeName(T) ++ "' cannot be converted; use union(enum)");
+            const layout = comptime unionLayout(T);
             result = try env.createObject();
             const tag = try env.createString(@tagName(value));
-            try env.check(c.napi_set_named_property(env.raw, result, "type", tag));
+            try env.check(c.napi_set_named_property(env.raw, result, layout.tag.ptr, tag));
             switch (value) {
                 inline else => |payload| {
-                    if (@TypeOf(payload) != void) {
+                    if (@TypeOf(payload) == void) {
+                        // (no payload)
+                    } else if (layout.flatten) {
+                        try setObjectFields(env, result, payload);
+                    } else {
                         const js_payload = try toJs(env, payload);
                         try env.check(c.napi_set_named_property(env.raw, result, "value", js_payload));
                     }
@@ -530,10 +692,7 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
             },
             .object => {
                 result = try env.createObject();
-                inline for (s.field_names) |name| {
-                    const prop = try toJs(env, @field(value, name));
-                    try env.check(c.napi_set_named_property(env.raw, result, comptime naming.jsName(name).ptr, prop));
-                }
+                try setObjectFields(env, result, value);
             },
         },
         // An `Error` whose message and `code` are the error's name (1.8).

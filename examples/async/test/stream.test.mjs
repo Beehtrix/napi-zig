@@ -219,6 +219,53 @@ describe('Duplex', () => {
     assert.deepEqual(await lines, ['a', 'bc', 'd'])
   })
 
+  test('a side reachable only through the other one is not collected', async () => {
+    // Settles `promise` or fails after a while: a promise whose settling
+    // side was collected never settles.
+    const settled = (promise, what) => {
+      let timer
+      const late = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} never settled`)), 5000)
+      })
+      return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+    }
+    // Made in functions of their own so that no frame of the test holds the
+    // side that is not returned.
+    {
+      // A read waits for input; only the writer is held.
+      const { lines, writer } = (() => {
+        const { readable, writable } = addon.lineSplitter()
+        return { lines: readAll(readable), writer: writable.getWriter() }
+      })()
+      await collectUntil(() => false)
+      await writer.write('a\nb')
+      await writer.close()
+      assert.deepEqual(await settled(lines, 'the read'), ['a', 'b'])
+    }
+    {
+      // A write waits for the reader (nothing is read ahead); only the
+      // reader is held.
+      const { written, reader } = (() => {
+        const { readable, writable } = addon.lineSplitter(0)
+        const writer = writable.getWriter()
+        const written = (async () => {
+          await writer.write('a\nb')
+          await writer.close()
+        })()
+        return { written, reader: readable.getReader() }
+      })()
+      await collectUntil(() => false)
+      const lines = []
+      for (;;) {
+        const { value, done } = await settled(reader.read(), 'a read')
+        if (done) break
+        lines.push(value)
+      }
+      assert.deepEqual(lines, ['a', 'b'])
+      await settled(written, 'the writes')
+    }
+  })
+
   test('pipeThrough and stream.pipeline', async () => {
     const text = Array.from({ length: 100 }, (_, i) => `line ${i}`).join('\n')
     const source = new Blob([text]).stream()

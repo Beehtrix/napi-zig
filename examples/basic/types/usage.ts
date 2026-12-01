@@ -1,7 +1,7 @@
 // Type-level test: this file must compile against the generated index.d.ts.
 // `test/types.test.mjs` runs the TypeScript compiler over it.
 import * as addon from 'basic'
-import type { Color, Point, Rect, Shape } from 'basic'
+import type { Account, Color, Command, Event, Point, Rect, Shape } from 'basic'
 
 export const version: string = addon.VERSION
 export const total: number = addon.sum(1, 2)
@@ -19,6 +19,16 @@ export const area: number = addon.rectArea({ ...rect, fillColor: 'green' })
 export const color: Color = addon.nextColor('red')
 export const shape: Shape = addon.unitSquare()
 export const shapeArea: number = addon.shapeArea({ type: 'circle', value: 2 }) + addon.shapeArea({ type: 'empty' })
+export const event: Event = addon.echoEvent({ kind: 'click', x: 1, y: 2 })
+if (event.kind === 'key') {
+  const code: string = event.code
+  void code
+}
+export const closed: string = addon.describeEvent({ kind: 'close' })
+export const command: Command = addon.shout({ op: 'say', value: 'hi' })
+export const account: Account = addon.openAccount(1, 'ada')
+export const accountName: string = account.name
+export const label: string = addon.accountLabel({ id: 1, name: 'ada' })
 export const [min, max]: [number, number] = addon.minMax([1, 2, 3])
 export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
 
@@ -45,6 +55,12 @@ addon.nextColor('pink')
 addon.midpoint({ x: 1 }, point)
 // @ts-expect-error unknown union tag
 addon.shapeArea({ type: 'hexagon' })
+// @ts-expect-error flattened payload fields are checked per variant
+addon.echoEvent({ kind: 'key', x: 1, y: 2 })
+// @ts-expect-error the tag is `kind`, not `type`
+addon.echoEvent({ type: 'close' })
+// @ts-expect-error napi_members renames display_name to name
+addon.accountLabel({ id: 1, displayName: 'ada' })
 // @ts-expect-error fixed-size array of the wrong length
 addon.dot([1, 2], [3, 4, 5])
 // @ts-expect-error results are typed

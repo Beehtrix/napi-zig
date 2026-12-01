@@ -511,11 +511,13 @@ fn objectFields(comptime Root: type, comptime T: type, comptime subst: ?Subst) [
     var n: usize = 0;
     for (s.field_names, s.field_types, s.field_attrs) |name, F, attrs| {
         if (attrs.@"comptime") continue;
+        const field = convert.objectField(T, name);
         list[n] = .{
             .zig_name = name,
-            .js_name = naming.jsName(name),
+            .js_name = field.js_name,
             .ts = tsTypeIn(Root, F, subst),
             .optional = attrs.default_value_ptr != null or @typeInfo(F) == .optional,
+            .readonly = !field.isWritable(),
         };
         n += 1;
     }
@@ -643,10 +645,18 @@ fn structuralType(comptime Root: type, comptime T: type, comptime subst: ?Subst)
             return if (out.len == 0) "never" else out;
         },
         .@"union" => |u| {
+            // A discriminated union, keyed by `napi_union.tag` (1.10).
+            const layout = convert.unionLayout(T);
             var out: []const u8 = "";
             for (u.field_names, u.field_types, 0..) |name, F, i| {
-                out = out ++ (if (i == 0) "" else " | ") ++ "{ type: '" ++ name ++ "'";
-                if (F != void) out = out ++ "; value: " ++ tsTypeIn(Root, F, subst);
+                out = out ++ (if (i == 0) "" else " | ") ++ "{ " ++ layout.tag ++ ": '" ++ name ++ "'";
+                if (F == void) {
+                    // (no payload)
+                } else if (layout.flatten) {
+                    for (objectFields(Root, F, subst)) |f| out = out ++ "; " ++ inlineField(f);
+                } else {
+                    out = out ++ "; value: " ++ tsTypeIn(Root, F, subst);
+                }
                 out = out ++ " }";
             }
             return if (out.len == 0) "never" else out;
@@ -654,12 +664,17 @@ fn structuralType(comptime Root: type, comptime T: type, comptime subst: ?Subst)
         .@"struct" => {
             var out: []const u8 = "{ ";
             for (objectFields(Root, T, subst), 0..) |f, i| {
-                out = out ++ (if (i == 0) "" else "; ") ++ f.js_name ++ (if (f.optional) "?: " else ": ") ++ f.ts;
+                out = out ++ (if (i == 0) "" else "; ") ++ inlineField(f);
             }
             return out ++ " }";
         },
         else => unreachable,
     }
+}
+
+/// A member of an inline object type: `readonly name?: T`.
+fn inlineField(comptime f: Field) []const u8 {
+    return (if (f.readonly) "readonly " else "") ++ f.js_name ++ (if (f.optional) "?: " else ": ") ++ f.ts;
 }
 
 fn functionType(comptime Root: type, comptime Signature: type, comptime returns_void: bool, comptime subst: ?Subst) []const u8 {
@@ -840,7 +855,7 @@ fn renderDecls(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInf
             try w.print("export interface {s} {{\n", .{iface.name});
             for (iface.fields) |f| {
                 try renderDoc(w, source, iface.name, f.zig_name, "  ");
-                try w.print("  {s}{s}: {s}\n", .{ f.js_name, if (f.optional) "?" else "", f.ts });
+                try w.print("  {s}{s}{s}: {s}\n", .{ if (f.readonly) "readonly " else "", f.js_name, if (f.optional) "?" else "", f.ts });
             }
             try w.writeAll("}\n");
         },

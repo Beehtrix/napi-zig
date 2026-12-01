@@ -19,6 +19,9 @@ const Value = napi.Value;
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
+/// napi-rs's async errors carry the caller's stack; napi-zig's are opt-in.
+pub const napi_async_stack_traces = true;
+
 fn sleepMs(ms: i64) void {
     io.sleep(.fromMilliseconds(ms), .awake) catch {};
 }
@@ -355,7 +358,109 @@ pub fn enumToI32(e: i32) i32 {
     return e;
 }
 
+// --- structured enums (napi_union, 1.10) -----------------------------------------------
+// napi-rs `#[napi(discriminant = "type2")] enum` with struct and tuple
+// variants: a flattened tagged union with a custom tag. napi-rs leaves
+// `None` fields out of the object (napi-zig sets `null`), and words its
+// errors about the tag its own way: both are done by hand here.
+
+pub const StructuredKind = union(enum) {
+    pub const napi_union = .{ .tag = "type2", .flatten = true };
+
+    Hello,
+    Greeting: struct { name: []const u8 },
+    Optional: struct { name: ?[]const u8 = null },
+    Birthday: struct { name: []const u8, age: u8 },
+    Tuple: struct { field0: u32, field1: u32 },
+};
+
+/// `#[napi(discriminant_case = "lowercase")]`: the variants are lowercase
+/// in Zig too, tagged by the default `type`.
+pub const StructuredKindLowercase = union(enum) {
+    pub const napi_union = .{ .flatten = true };
+
+    hello,
+    greeting: struct { name: []const u8 },
+    optional: struct { name: ?[]const u8 = null },
+    birthday: struct { name: []const u8, age: u8 },
+    tuple: struct { field0: u32, field1: u32 },
+};
+
+pub fn validateStructuredEnum(env: Env, alloc: Allocator, kind: napi.Typed(Value, "StructuredKind")) !Value {
+    const tag = try kind.value.get("type2");
+    switch (try tag.typeOf()) {
+        .string => {},
+        .undefined => return throwCode(env, "InvalidArg", "Missing field `type2`"),
+        else => {
+            const text = try std.fmt.allocPrintSentinel(alloc, "Failed to convert JavaScript value `{s} {s} ` into rust type `String` on StructuredKind.type2", .{
+                jsTypeName(try tag.typeOf()), try coerceToString(alloc, tag),
+            }, 0);
+            return throwCode(env, "StringExpected", text);
+        },
+    }
+    return withoutNulls(try napi.Value.from(env, try kind.value.as(StructuredKind, alloc)));
+}
+
+pub fn validateStructuredEnumLowercase(env: Env, alloc: Allocator, kind: StructuredKindLowercase) !Value {
+    _ = alloc;
+    return withoutNulls(try napi.Value.from(env, kind));
+}
+
+fn jsTypeName(t: c.napi_valuetype) []const u8 {
+    return switch (t) {
+        .number => "Number",
+        .boolean => "Boolean",
+        .object => "Object",
+        .null => "Null",
+        .bigint => "BigInt",
+        .symbol => "Symbol",
+        .function => "Function",
+        else => "Unknown",
+    };
+}
+
+fn coerceToString(alloc: Allocator, value: Value) ![]const u8 {
+    var result: c.napi_value = null;
+    try value.env.check(c.napi_coerce_to_string(value.env.raw, value.raw, &result));
+    return (Value{ .env = value.env, .raw = result }).as([]const u8, alloc);
+}
+
+/// Deletes the own properties of `object` that are `null`.
+fn withoutNulls(object: Value) !Value {
+    const env = object.env;
+    var keys: c.napi_value = null;
+    try env.check(c.napi_get_property_names(env.raw, object.raw, &keys));
+    const names: Value = .{ .env = env, .raw = keys };
+    const count = try names.len();
+    for (0..count) |i| {
+        const key = try names.at(@intCast(i));
+        var prop: c.napi_value = null;
+        try env.check(c.napi_get_property(env.raw, object.raw, key.raw, &prop));
+        if (try env.typeOf(prop) == .null) {
+            var deleted = false;
+            try env.check(c.napi_delete_property(env.raw, object.raw, key.raw, &deleted));
+        }
+    }
+    return object;
+}
+
 // --- objects ----------------------------------------------------------------------
+
+/// napi-rs `#[napi(object, object_to_js)]` with a serde_json value; the
+/// test only checks the prototype. `napi_members` renames a field to a key
+/// Zig cannot spell.
+pub const ObjectOnlyToJs = struct {
+    name: u32,
+    dependencies: struct {
+        pub const napi_members = .{ .cli = .{ .name = "@napi-rs/cli" } };
+        cli: []const u8,
+        rollup: []const u8,
+    },
+};
+
+pub fn returnObjectOnlyToJs() ObjectOnlyToJs {
+    return .{ .name = 42, .dependencies = .{ .cli = "^3.0.0", .rollup = "^4.0.0" } };
+}
 
 /// Fields that are `null` are left out of the object (napi-rs's default
 /// for `Option` fields), unlike napi-zig's conversion of `?T` (`null`).
@@ -3093,3 +3198,190 @@ pub const deep = struct {
         };
     };
 };
+
+// --- classes and accessors defined at run time (napi.defineClass, 1.10) ----------------
+// napi-rs `Env::define_class` and `Property::with_getter_closure` /
+// `with_setter_closure`. A napi-zig run-time property binds one piece of
+// data to its getter and setter (a Node-API property has one data
+// pointer), so napi-rs's two captured `DropCounter`s live in one bound
+// value that counts both when the env releases it.
+
+fn rustClassConstructor(this: napi.This, value: i32) !void {
+    try this.value.set("dynamicValue", value);
+}
+
+fn rustClassMethod(this: napi.This) !i32 {
+    return (try this.value.get("dynamicValue")).as(i32, undefined);
+}
+
+pub fn defineClass(env: Env) !napi.Typed(Value, "typeof DynamicRustClass") {
+    return .{ .value = try napi.defineClass(env, "DynamicRustClass", rustClassConstructor, &[_]napi.Property{
+        .method("rustMethod", rustClassMethod, null),
+    }) };
+}
+
+var closure_drops: std.atomic.Value(u32) = .init(0);
+
+/// What napi-rs's getter and setter closures capture: a counter each.
+const ClosureCounters = struct {
+    getter_value: u32 = 42,
+    setter_value: u32 = 0,
+
+    pub fn deinit(self: *ClosureCounters) void {
+        _ = self;
+        _ = closure_drops.fetchAdd(2, .seq_cst);
+    }
+};
+
+fn closureGet(counters: *const ClosureCounters) u32 {
+    return counters.getter_value;
+}
+
+fn closureSet(counters: *const ClosureCounters, this: napi.This, value: u32) !void {
+    try this.value.set("lastSet", value + counters.setter_value);
+}
+
+fn closureProperties(env: Env) ![1]napi.Property {
+    const counters = try napi.bind(env, ClosureCounters{});
+    return .{.accessor("value", closureGet, closureSet, counters)};
+}
+
+fn noConstructor() void {}
+
+const closure_class_ts = "new () => { value: number; readonly lastSet?: number }";
+
+pub fn defineClassWithClosures(env: Env) !napi.Typed(Value, closure_class_ts) {
+    const properties = try closureProperties(env);
+    return .{ .value = try napi.defineClass(env, "ClosureAccessorClass", noConstructor, &properties) };
+}
+
+pub fn defineClassTwiceWithClosures(env: Env) ![2]napi.Typed(Value, closure_class_ts) {
+    const properties = try closureProperties(env);
+    return .{
+        .{ .value = try napi.defineClass(env, "ClosureAccessorClassA", noConstructor, &properties) },
+        .{ .value = try napi.defineClass(env, "ClosureAccessorClassB", noConstructor, &properties) },
+    };
+}
+
+pub fn definePropertiesTwiceWithClosures(env: Env) ![2]napi.Typed(Value, "{ value: number; readonly lastSet?: number }") {
+    const properties = try closureProperties(env);
+    const first = try newObject(env);
+    try napi.defineProperties(first, &properties);
+    const second = try newObject(env);
+    try napi.defineProperties(second, &properties);
+    return .{ .{ .value = first }, .{ .value = second } };
+}
+
+pub fn closureDropCount() u32 {
+    return closure_drops.load(.seq_cst);
+}
+
+/// Accessors defined on the instance by its constructor.
+pub const GetterSetterWithClosures = struct {
+    pub fn init(env: Env, this: napi.This) !GetterSetterWithClosures {
+        const age_symbol = try napi.Symbol.create(env, "age");
+        try napi.defineProperties(this.value, &[_]napi.Property{
+            .accessor("name", getClosureName, setClosureName, null),
+            .accessor("age", getAge, null, null),
+            .accessor(age_symbol, getAge, null, null),
+        });
+        try this.value.set("ageSymbol", age_symbol);
+        return .{};
+    }
+
+    fn getClosureName(this: napi.This) !Value {
+        return this.value.get("_name");
+    }
+
+    fn setClosureName(alloc: Allocator, this: napi.This, value: []const u8) !void {
+        try this.value.set("_name", try std.fmt.allocPrint(alloc, "I'm {s}", .{value}));
+    }
+
+    fn getAge() f64 {
+        return 0.3;
+    }
+};
+
+/// napi-rs `#[napi(module_exports)]`: adds a value to the exports.
+pub fn napi_init(env: Env, exports: Value) !void {
+    try exports.set("NAPI_RS_SYMBOL", try napi.Symbol.forKey(env, "NAPI_RS_SYMBOL"));
+}
+
+// --- type tags (type-tag.spec) ------------------------------------------------------------
+// napi-zig tags every instance with its class and checks the tag for
+// receivers and arguments; only the error text is napi-rs's here.
+
+pub const TypeTagA = struct {
+    value: i32,
+
+    pub fn init(value: i32) TypeTagA {
+        return .{ .value = value };
+    }
+
+    pub fn fromValue(value: i32) TypeTagA {
+        return .{ .value = value };
+    }
+
+    pub fn getValue(self: *const TypeTagA) i32 {
+        return self.value;
+    }
+
+    pub fn addOther(self: *const TypeTagA, alloc: Allocator, other: napi.Typed(Value, "TypeTagB")) !i32 {
+        return self.value + (try tagged(TypeTagB, "TypeTagB", alloc, other.value)).value;
+    }
+
+    pub fn bumpOther(self: *const TypeTagA, alloc: Allocator, other: napi.Typed(Value, "TypeTagB")) !i32 {
+        const b = try tagged(TypeTagB, "TypeTagB", alloc, other.value);
+        b.value += 1;
+        return self.value + b.value;
+    }
+};
+
+pub const TypeTagB = struct {
+    value: i32,
+
+    pub fn init(value: i32) TypeTagB {
+        return .{ .value = value };
+    }
+
+    pub fn getValue(self: *const TypeTagB) i32 {
+        return self.value;
+    }
+};
+
+pub fn makeTypeTagA(value: i32) TypeTagA {
+    return .{ .value = value };
+}
+
+/// The instance of `T` in `value`, or napi-rs's error.
+fn tagged(comptime T: type, comptime name: []const u8, alloc: Allocator, value: Value) !*T {
+    return value.as(*T, alloc) catch |err| {
+        if (err != error.PendingException) return err;
+        _ = value.env.takeException();
+        return throwCode(value.env, "InvalidArg", "Value is not an instance of class " ++ name);
+    };
+}
+
+// --- typed-array-input-gc.spec ---------------------------------------------------------
+
+/// napi-rs `Either<Uint16Array, Float64Array>`: the first variant that
+/// converts (a failed attempt keeps nothing alive).
+pub fn eitherUint16OrFloat64Array(alloc: Allocator, input: napi.Typed(Value, "Uint16Array | Float64Array")) ![]const u8 {
+    if (input.value.as(napi.TypedArray(u16), alloc)) |array| {
+        return debugList(alloc, "Uint16Array", array.data);
+    } else |err| {
+        if (err != error.PendingException) return err;
+        _ = input.value.env.takeException();
+    }
+    const array = try input.value.as(napi.TypedArray(f64), alloc);
+    return debugList(alloc, "Float64Array", array.data);
+}
+
+/// Rust's `{:?}` of a slice: `Name [1, 2.5]`.
+fn debugList(alloc: Allocator, name: []const u8, items: anytype) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    try out.writer.print("{s} [", .{name});
+    for (items, 0..) |item, i| try out.writer.print("{s}{d}", .{ if (i == 0) "" else ", ", item });
+    try out.writer.writeAll("]");
+    return out.written();
+}

@@ -47,7 +47,7 @@ gap or not ported passes (so the manifest stays honest).
 | `copy-from.spec.ts` | 0 | 0 | 15 | 0 | 0 |
 | `deferred-abandon-release.spec.ts` | 0 | 0 | 10 | 0 | 0 |
 | `deferred-drop.spec.ts` | 0 | 0 | 27 | 0 | 0 |
-| `define-class-closure.spec.ts` | 0 | 4 | 0 | 0 | 0 |
+| `define-class-closure.spec.ts` | 4 | 0 | 0 | 0 | 0 |
 | `error-msg.spec.ts` | 0 | 0 | 1 | 0 | 0 |
 | `external.spec.ts` | 5 | 0 | 6 | 0 | 0 |
 | `generator.spec.ts` | 0 | 0 | 0 | 24 | 0 |
@@ -57,20 +57,20 @@ gap or not ported passes (so the manifest stays honest).
 | `property-names.spec.ts` | 0 | 0 | 4 | 0 | 0 |
 | `strict.spec.ts` | 0 | 0 | 0 | 18 | 0 |
 | `symbol-for.spec.mjs` | 12 | 0 | 1 | 0 | 0 |
-| `type-tag.spec.ts` | 0 | 0 | 0 | 6 | 0 |
-| `typed-array-input-gc.spec.ts` | 0 | 0 | 0 | 2 | 0 |
+| `type-tag.spec.ts` | 5 | 0 | 0 | 1 | 0 |
+| `typed-array-input-gc.spec.ts` | 1 | 0 | 1 | 0 | 0 |
 | `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
-| `values.spec.ts` | 164 | 6 | 43 | 5 | 1 |
+| `values.spec.ts` | 170 | 0 | 43 | 5 | 1 |
 | `well-known-symbol.spec.ts` | 10 | 0 | 1 | 0 | 0 |
-| **Total** | **193** | **10** | **125** | **94** | **4** |
+| **Total** | **209** | **0** | **126** | **87** | **4** |
 
 `values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
 sets, enums, objects, classes, callbacks, promises, async tasks, abort
 signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
-handle scopes, ...): of its 177 tests that are not specific to Rust or
-napi-rs, 164 pass, 6 hit a gap and 5 are not ported yet (144, 27 and 6
-before napi-zig 1.9; 126, 45 and 6 before 1.8 - see the gaps closed
-below).
+handle scopes, ...): of its 175 tests that are not specific to Rust or
+napi-rs, 170 pass and 5 are not ported yet, with no gap left (164, 6 and 5
+before napi-zig 1.10; 144, 27 and 6 before 1.9; 126, 45 and 6 before 1.8 -
+see the gaps closed below).
 
 Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
 own WebAssembly loader and packaging), issue reproductions of napi-rs
@@ -102,6 +102,14 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
   them out;
 - **Either / untagged unions**: a `napi.Value` (typed with `napi.Typed`) the
   function dispatches on;
+- **structured enums** (`#[napi(discriminant = "type2")]`): a flattened
+  `napi_union` with that tag (1.10); napi-rs's tag error texts and its
+  omission of `None` fields are done by hand;
+- **`Env::define_class`, `Property::with_getter_closure`**:
+  `napi.defineClass` / `napi.defineProperties` with functions bound to
+  `napi.bind` data (1.10). A Node-API property has one data pointer, so
+  napi-rs's separate getter and setter captures live in one bound value;
+- **`#[napi(module_exports)]`**: `napi_init` (1.10);
 - **numeric enums** (`Kind.Dog === 0`): exported as constant objects
   (napi-zig's enums are string unions);
 - **`Set`**, **`Uint8ClampedArray` results**, **objects without `null`
@@ -115,6 +123,26 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
   recoverable).
 
 ## Gaps, by value
+
+Closed in napi-zig 1.10 (with tests in the regular suites; 10 more copied
+tests pass, and 6 newly ported ones):
+
+- **Run-time classes and accessors from closures** (6): `napi.defineClass`,
+  `napi.defineProperties`, `napi.Property`, `napi.bind` - all four
+  `define-class-closure` scenarios (closures released once per env, kept
+  after the class is collected, usable at exit) and the two
+  `values.spec` tests;
+- **Flattened tagged unions with a custom tag name** (2): `napi_union`
+  (`.tag`, `.flatten`);
+- **A module-init hook** (1): `napi_init`;
+- **Async errors with the caller's stack** (1): recorded when a
+  `napi.Async` task starts;
+- **Per-member attributes for plain objects**: `napi_members` on a plain
+  struct (no copied test needs it; `returnObjectOnlyToJs` uses it to name
+  the key `@napi-rs/cli`);
+- newly ported: `type-tag` (5 of 6; napi-zig already tags every instance,
+  only napi-rs's error text is reproduced) and `typed-array-input-gc` (1;
+  the other asserts napi-rs's error texts).
 
 Closed in napi-zig 1.9 (with tests in the regular suites; 20 more copied
 tests pass):
@@ -146,21 +174,17 @@ tests pass):
 - **Per-member property attributes** (2): `napi_members` with
   `.writable` / `.enumerable` / `.configurable`.
 
-Still open, roadmap candidates, most valuable first (count = copied tests
-that hit it):
+No gap is open. Candidates for the not-ported files, most valuable first:
 
-1. **Run-time classes and accessors from closures** (6): napi-rs
-   `Env::define_class`, getters/setters defined in a constructor.
-2. **Flattened tagged unions with a custom tag name** (2): `{ type2:
-   'Birthday', name, age }` instead of `{ type, value }` (the test also
-   asserts napi-rs's conversion error texts).
-3. **A module-init hook** to add values to the exports (`module exports`,
-   1).
-4. **Async errors with the caller's stack** (1).
-5. **Per-member attributes for plain objects**: `napi_members` applies to
-   classes (and `.name` to namespaces); a plain struct converted to an
-   object always gets ordinary data properties (no copied test needs it).
-6. **Static data for `napi.ExternalString`** (0 failing, worked around):
+1. **Creating a JS `ReadableStream` from Zig** (3 in `values.spec`): today
+   a `napi.AsyncIterator` handed to `ReadableStream.from` in JS;
+2. **Generator classes** (`generator`, 24; `hidden-property`, 3, mostly
+   napi-rs's generator object shape): `napi.Iterator` /
+   `napi.AsyncIterator` are the napi-zig equivalents, without `throw`;
+3. **`AsyncTask` settle modes and teardown** (`async-task-settle`, 31;
+   `async-exit`, 1), **strict mode** (`strict`, 18, mostly napi-rs error
+   texts), **multiple envs** (`multi-env`, 4);
+4. **Static data for `napi.ExternalString`** (0 failing, worked around):
    it always frees what it is given, so static text must be copied first
    (napi-rs `from_static`); handing it a no-op allocator is not enough,
    since `Allocator.free` scribbles over the memory in safe builds.

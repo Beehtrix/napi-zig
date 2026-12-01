@@ -16,18 +16,14 @@
 // Every entry carries a reason; README.md summarizes them.
 export const manifest = {
   'values.spec.ts': {
-    "structured enum": { status: 'gap', reason: "union(enum) maps to { type, value }: no flattened payload fields and no custom tag name (`type2`); also asserts napi-rs's conversion error texts" },
-    "objects created from Rust have Object.prototype": { status: 'gap', reason: "needs validateStructuredEnum (flattened tagged union, see \"structured enum\") and serde_json values" },
     "mutable receiver is borrowed after reentrant input conversion": { status: 'na', reason: "napi-rs's RefCell-style borrow tracking of `&mut self`; napi-zig hands out plain pointers and has no borrow checker at run time" },
     "shared receiver borrow is held across return-value conversion": { status: 'na', reason: "same: napi-rs's run-time borrow errors ('cannot be borrowed mutably while another borrow is active')" },
-    "define class": { status: 'gap', reason: "no way to define a class at run time from Zig (napi-rs `Env::define_class` with closures)" },
     "class factory": { status: 'na', reason: "only napi-rs's error text is asserted now: napi-zig's factory-only classes (napi_constructor = false, 1.9) throw a TypeError naming the class instead of 'Class contains no `constructor`, can not new it!'" },
     "should be able to into_reference": { status: 'not-ported', reason: "CssStyleSheet / CssRuleList (WeakReference to the parent instance) not implemented yet" },
     "PromiseRaw callbacks survive a double-invoking thenable": { status: 'na', reason: "napi-rs calls `then` on the thenable itself; napi.Promise adopts thenables through Promise.resolve, so a callback can never run twice (no error to throw)" },
     "PromiseRaw callback survives GC of the thenable return value": { status: 'na', reason: "same: the thenable's `then` receives a Promise.resolve reaction, not the native callback" },
     "object": { status: 'na', reason: "asserts napi-rs's conversion error texts and codes ('Object property ... type mismatch', 'StringExpected')" },
     "Result": { status: 'na', reason: "napi::Error semantics: cloning errors off the JS thread, cause reconstruction, JsError wrappers" },
-    "Async error with stack trace": { status: 'gap', reason: "a rejected napi.Async carries no JS stack of the call site (the error is created when the task settles)" },
     "should throw if object type is not matched": { status: 'na', reason: "asserts napi-rs's conversion error texts ('into rust type `String`', 'Missing field')" },
     "serde-json": { status: 'na', reason: "serde / serde_json" },
     "serde-json-ref": { status: 'na', reason: "serde / serde_json" },
@@ -58,7 +54,6 @@ export const manifest = {
     "napi::Error from a JS sync throw can be dropped on another thread": { status: 'na', reason: "napi::Error drop semantics" },
     "ThreadsafeFunction creation pins the addon image": { status: 'na', reason: "napi-rs's module-retention counter (moduleRetentionRequests)" },
     "capturing a JS value into an Error pins the addon image": { status: 'na', reason: "napi-rs's module-retention counter" },
-    "Class with getter setter closures": { status: 'gap', reason: "no accessors defined at run time from closures, and no symbol-keyed accessors" },
     "get module file name": { status: 'na', reason: "asserts napi-rs's binary file name ('example.<platform>-<arch>')" },
     "a kept cancel handle does not keep the waker of a finished reader": { status: 'na', reason: "counts the clones of a Rust `Waker` (Arc strong counts) napi-rs keeps; a napi.Waker is a plain value pointing to a pooled hub, with nothing to count or leak" },
     "create readable stream from channel": { status: 'not-ported', reason: "napi.AsyncIterator / ReadableStream.from can produce it; createReadableStream not implemented yet" },
@@ -68,7 +63,6 @@ export const manifest = {
     "should be able to recursively hidden lifetime": { status: 'na', reason: "Rust lifetimes (esmResolve returning a PromiseRaw tied to a lifetime)" },
     "should be able to correct lifetime of spawn_future_lifetime": { status: 'na', reason: "Rust lifetimes / tokio spawn_future" },
     "extends javascript error": { status: 'not-ported', reason: "extendsJavascriptError (Reflect.construct of a JS Error subclass with a native stack) not implemented yet" },
-    "module exports": { status: 'gap', reason: "no module-init hook to add arbitrary values (a Symbol.for) to the exports (napi-rs `#[napi(module_exports)]`)" },
     "struct with js_name and methods only (no constructor)": { status: 'na', reason: "a TypeScript-only check: it never calls the addon (passes vacuously)" },
   },
   "property-names.spec.ts": { '*': { status: 'na', reason: "TypeScript-only: checks how the generated .d.ts quotes property names; at run time it never calls the addon (passes vacuously)" } },
@@ -77,7 +71,9 @@ export const manifest = {
   "multi-env.spec.ts": { '*': { status: 'not-ported', reason: "loads the addon into several envs (workers) and checks per-env state of napi-rs fixtures; not implemented yet", run: false } },
   "async-exit.spec.ts": { '*': { status: 'not-ported', reason: "child-process regression test of napi-rs async fn teardown; fixtures not implemented yet", run: false } },
   "async-generator-gc.spec.ts": { '*': { status: 'not-ported', reason: "regression test of napi-rs async generators under GC; generator classes not implemented yet", run: false } },
-  "type-tag.spec.ts": { '*': { status: 'not-ported', reason: "TypeTagA/TypeTagB fixtures not implemented yet (napi-zig tags every instance; worth porting)", run: false } },
+  "type-tag.spec.ts": {
+    "manually-wrapped (wrap_and_tag) instance round-trips its own accessor": { status: 'not-ported', reason: "ReentrantBorrowOrderTest and its manual-wrap helpers (napi-rs wrap_and_tag) not implemented yet" },
+  },
   "strict.spec.ts": { '*': { status: 'not-ported', reason: "napi-rs strict-mode argument validation fixtures not implemented yet (most assertions are napi-rs error texts)", run: false } },
   "hidden-property.spec.ts": { '*': { status: 'not-ported', reason: "passes vacuously when CounterRepro is missing; CounterRepro (an async-iterable class) not implemented yet", run: false } },
   "well-known-symbol.spec.ts": {
@@ -97,8 +93,9 @@ export const manifest = {
   "constructor-typedef.spec.ts": { '*': { status: 'na', reason: "type-checks napi-rs generated declarations with tsc" } },
   "copy-from.spec.ts": { '*': { status: 'na', reason: "pins napi-rs copy_from constructors of its typed-array wrappers" } },
   "typed-array-sync.spec.ts": { '*': { status: 'na', reason: "pins napi-rs TypedArray::sync (napi-zig borrows the JS memory directly: there is nothing to sync)" } },
-  "typed-array-input-gc.spec.ts": { '*': { status: 'not-ported', reason: "eitherUint16OrFloat64Array and the GC probes not implemented yet", run: false } },
-  "define-class-closure.spec.ts": { '*': { status: 'gap', reason: "no classes defined at run time from closures (napi-rs Env::define_class)", run: false } },
+  "typed-array-input-gc.spec.ts": {
+    "a typed array argument that fails conversion can be collected": { status: 'na', reason: "asserts napi-rs's conversion error texts ('Expected Uint32Array, got Float64Array', 'Get TypedArray info failed'); napi-zig keeps no reference to an argument that fails conversion either" },
+  },
   "deferred-drop.spec.ts": { '*': { status: 'na', reason: "regression test of napi-rs JsDeferred dropped unsettled (thread-safe function bookkeeping)" } },
   "deferred-abandon-release.spec.ts": { '*': { status: 'na', reason: "regression test of napi-rs JsDeferred dropped unsettled" } },
   "async-arg-refs.spec.ts": { '*': { status: 'na', reason: "regression test of the references a napi-rs async fn holds to its &T arguments" } },

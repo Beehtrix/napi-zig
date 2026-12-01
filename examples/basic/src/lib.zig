@@ -132,6 +132,71 @@ pub fn unitSquare() Shape {
     return .{ .square = 1 };
 }
 
+/// An input event: `napi_union` keys it by `kind` and puts each payload's
+/// fields next to it (`{ kind: 'click', x: 1, y: 2 }`).
+pub const Event = union(enum) {
+    pub const napi_union = .{ .tag = "kind", .flatten = true };
+
+    click: struct { x: i32, y: i32, button: ?[]const u8 = null },
+    key: Key,
+    close,
+};
+
+pub const Key = struct {
+    code: []const u8,
+    repeat: bool = false,
+};
+
+/// Returns the event it is given, converted to Zig and back.
+pub fn echoEvent(event: Event) Event {
+    return event;
+}
+
+pub fn describeEvent(alloc: std.mem.Allocator, event: Event) ![]const u8 {
+    return switch (event) {
+        .click => |c| std.fmt.allocPrint(alloc, "click {d},{d} {s}", .{ c.x, c.y, c.button orelse "-" }),
+        .key => |k| std.fmt.allocPrint(alloc, "key {s}{s}", .{ k.code, if (k.repeat) " (repeat)" else "" }),
+        .close => "close",
+    };
+}
+
+/// A union with another tag name, payload under `value`.
+pub const Command = union(enum) {
+    pub const napi_union = .{ .tag = "op" };
+
+    say: []const u8,
+    stop,
+};
+
+pub fn shout(alloc: std.mem.Allocator, command: Command) !Command {
+    return switch (command) {
+        .say => |text| .{ .say = try std.ascii.allocUpperString(alloc, text) },
+        .stop => .stop,
+    };
+}
+
+/// A plain object whose properties `napi_members` renames and defines
+/// with other attributes.
+pub const Account = struct {
+    pub const napi_members = .{
+        .id = .{ .writable = false, .configurable = false },
+        .display_name = .{ .name = "name" },
+        .pin_hash = .{ .enumerable = false },
+    };
+
+    id: u32,
+    display_name: []const u8,
+    pin_hash: u32 = 0,
+};
+
+pub fn openAccount(id: u32, name: []const u8) Account {
+    return .{ .id = id, .display_name = name, .pin_hash = id *% 2654435761 };
+}
+
+pub fn accountLabel(alloc: std.mem.Allocator, account: Account) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "#{d} {s} ({d})", .{ account.id, account.display_name, account.pin_hash });
+}
+
 pub fn minMax(values: []const i32) struct { i32, i32 } {
     var min: i32 = std.math.maxInt(i32);
     var max: i32 = std.math.minInt(i32);
@@ -533,3 +598,9 @@ pub const version = struct {
         return major >= m;
     }
 };
+
+/// Runs once per env after the declarations are exported (1.10): adds an
+/// export a declaration cannot name.
+pub fn napi_init(env: napi.Env, exports: napi.Value) !void {
+    try exports.setProperty(try napi.Symbol.forKey(env, "basic.initialized"), true);
+}

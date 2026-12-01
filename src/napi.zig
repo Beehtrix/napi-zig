@@ -72,8 +72,20 @@ pub const Reference = @import("binding/class.zig").Reference;
 pub const module = @import("binding/module.zig").module;
 
 /// A JS function created at run time from a Zig function, converted like
-/// an export: `try napi.createFunction(env, "name", func)`. (unreleased)
+/// an export: `try napi.createFunction(env, "name", func)`. (1.8)
 pub const createFunction = @import("binding/function.zig").create;
+
+/// A property defined at run time: a method, accessor or value, whose
+/// functions may be bound to data (closures). (1.10)
+pub const Property = @import("binding/property.zig").Property;
+/// A class defined at run time from a constructor and `napi.Property`
+/// members (1.10).
+pub const defineClass = @import("binding/property.zig").defineClass;
+/// Defines `napi.Property` members on an object (1.10).
+pub const defineProperties = @import("binding/property.zig").defineProperties;
+/// Moves a value into memory owned by the env, for run-time properties to
+/// be bound to; released at env teardown (1.10).
+pub const bind = @import("binding/property.zig").bind;
 
 pub const convert = @import("convert/convert.zig");
 pub const fromJs = convert.fromJs;

@@ -127,6 +127,11 @@ pub const Task = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
     /// Only valid between `cancelOn` and `start` (the same native call).
     pending_signal: c.napi_value = null,
+    /// An `Error` made as the task started (1.10): the JS frames of the
+    /// call, for a rejection that has none of its own (see `withCallerStack`).
+    caller_stack: c.napi_ref = null,
+    /// The rejection is a Zig error of the work function, made by `settle`.
+    zig_error: bool = false,
     signal_ref: c.napi_ref = null,
     listener_ref: c.napi_ref = null,
     /// Threaded WebAssembly only: how the task's thread reports back.
@@ -237,8 +242,10 @@ pub const Task = struct {
     fn free(task: *Task, env: Env) void {
         if (task.signal_ref != null) _ = c.napi_delete_reference(env.raw, task.signal_ref);
         if (task.listener_ref != null) _ = c.napi_delete_reference(env.raw, task.listener_ref);
+        if (task.caller_stack != null) _ = c.napi_delete_reference(env.raw, task.caller_stack);
         task.signal_ref = null;
         task.listener_ref = null;
+        task.caller_stack = null;
         if (task.work != null) _ = c.napi_delete_async_work(env.raw, task.work);
         if (task.hub) |hub| hub.release(env, task);
         const arena = task.arena;
@@ -355,8 +362,72 @@ pub const Task = struct {
         if (settlement == .rejected and settlement.rejected == null) return;
         _ = switch (settlement) {
             .resolved => |v| c.napi_resolve_deferred(env.raw, task.deferred, v),
-            .rejected => |v| c.napi_reject_deferred(env.raw, task.deferred, v),
+            .rejected => |v| c.napi_reject_deferred(env.raw, task.deferred, task.withCallerStack(env, v)),
         };
+    }
+
+    /// Records the JS frames of the call that starts the task: an `Error`
+    /// whose stack trace the engine captures now and formats only if it is
+    /// read, which `withCallerStack` does only for a rejection. Capturing
+    /// costs a few microseconds per task on V8 (about 4.5 us in a loop of
+    /// trivial tasks, against 14 us for the task itself), so it is off unless
+    /// a root file turns it on: `pub const napi_async_stack_traces = true;`.
+    fn captureCallerStack(task: *Task, env: Env) Error!void {
+        var err: c.napi_value = null;
+        try env.check(c.napi_create_error(env.raw, null, try env.createString(""), &err));
+        try env.check(c.napi_create_reference(env.raw, err, 1, &task.caller_stack));
+    }
+
+    /// A task settles from the event loop, with no JS on the stack, so an
+    /// error made then (a Zig error, an exception thrown while converting
+    /// the result) has no frames: it gets those of the call that started
+    /// the task, so that the rejection says where it came from. An error
+    /// that has frames of its own - thrown by JS, such as the value of a
+    /// `napi.Outcome` or `signal.reason` - is left alone. On WebAssembly
+    /// every error has frames (emnapi makes them in JS), so there only a
+    /// Zig error of the work function gets the caller's. Best effort: on
+    /// any failure the rejection goes out as it is.
+    fn withCallerStack(task: *Task, env: Env, rejection: c.napi_value) c.napi_value {
+        if (task.caller_stack == null) return rejection;
+        if (config.is_wasm and !task.zig_error) return rejection;
+        var is_error = false;
+        if (c.napi_is_error(env.raw, rejection, &is_error) != .ok or !is_error) return rejection;
+        const arena = (task.arena orelse return rejection).allocator();
+        attachStack(env, arena, rejection, task.caller_stack) catch {
+            _ = env.takeException();
+        };
+        return rejection;
+    }
+
+    fn attachStack(env: Env, arena: Allocator, rejection: c.napi_value, caller_ref: c.napi_ref) !void {
+        const err: Value = .{ .env = env, .raw = rejection };
+        const own_value = try err.get("stack");
+        const own = switch (try own_value.typeOf()) {
+            .string => try own_value.as([]const u8, arena),
+            .undefined => "",
+            else => return,
+        };
+        var caller_raw: c.napi_value = null;
+        try env.check(c.napi_get_reference_value(env.raw, caller_ref, &caller_raw));
+        const caller_value = try (Value{ .env = env, .raw = caller_raw }).get("stack");
+        if (try caller_value.typeOf() != .string) return;
+        const caller = try caller_value.as([]const u8, arena);
+        // V8 starts a stack with the error's `toString()` ("Error" for the
+        // capture), then "\n    at ..." frames; Bun writes the same for
+        // errors made through Node-API, but no `stack` at all for one made
+        // with no JS running. JavaScriptCore's own stacks (Bun running
+        // emnapi) are frames only, "fn@file:line:column".
+        const v8_style = std.mem.startsWith(u8, caller, "Error\n");
+        if (!config.is_wasm) {
+            // Natively, an error made as the task settles has no frames.
+            if (!v8_style or std.mem.indexOf(u8, own, "\n    at ") != null) return;
+        } else if (!v8_style) {
+            return err.set("stack", caller);
+        }
+        var header: c.napi_value = null;
+        try env.check(c.napi_coerce_to_string(env.raw, rejection, &header));
+        const text = try (Value{ .env = env, .raw = header }).as([]const u8, arena);
+        try err.set("stack", try std.mem.concat(arena, u8, &.{ text, caller["Error".len..] }));
     }
 };
 
@@ -495,6 +566,7 @@ pub fn Async(comptime T: type) type {
                 }
                 try task.listen(env, signal);
             }
+            if (config.async_stack_traces) try task.captureCallerStack(env);
             try task.launch(env);
             return promise;
         }
@@ -587,6 +659,7 @@ pub fn Async(comptime T: type) type {
                     if (job.result) |value| {
                         return .{ .resolved = try convert.toJs(env, value) };
                     } else |err| {
+                        task.zig_error = true;
                         return .{ .rejected = try env.createZigError(err) };
                     }
                 }

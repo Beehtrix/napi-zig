@@ -431,3 +431,108 @@ pub const Voucher = struct {
         return issue();
     }
 };
+
+// --- classes defined at run time (1.10) ----------------------------------------
+
+/// What the accessors of a run-time unit class are bound to (`napi.bind`):
+/// the env owns it and releases it at teardown.
+const Scale = struct {
+    factor: f64,
+
+    pub fn deinit(self: *Scale) void {
+        _ = self;
+        _ = scales_released.fetchAdd(1, .monotonic);
+    }
+};
+
+var scales_released: std.atomic.Value(u32) = .init(0);
+
+fn constructUnit(this: napi.This, symbol: []const u8, ratio: f64) !void {
+    try this.value.set("symbol", symbol);
+    try this.value.set("ratio", ratio);
+}
+
+fn ratioOf(this: napi.This) !f64 {
+    return (try this.value.get("ratio")).as(f64, undefined);
+}
+
+fn toBase(this: napi.This, amount: f64) !f64 {
+    return amount * try ratioOf(this);
+}
+
+fn scaledRatio(scale: *const Scale, this: napi.This) !f64 {
+    return scale.factor * try ratioOf(this);
+}
+
+fn setFactor(scale: *Scale, factor: f64) !void {
+    if (!(factor > 0)) return error.FactorMustBePositive;
+    scale.factor = factor;
+}
+
+fn baseUnit(scale: *const Scale, alloc: std.mem.Allocator) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "base x{d}", .{scale.factor});
+}
+
+/// A class made at run time (napi.defineClass), named `name`: instances
+/// get `symbol` and `ratio` from the constructor, `toBase(amount)` is a
+/// method, and `scaled` an accessor bound to a scale shared by the class
+/// (setting it changes the factor for every instance); `Class.base()` is
+/// static.
+pub fn defineUnitClass(env: napi.Env, name: []const u8, factor: f64) !napi.Typed(napi.Value, "UnitClass") {
+    const scale = try napi.bind(env, Scale{ .factor = factor });
+    return .{
+        .value = try napi.defineClass(env, name, constructUnit, &[_]napi.Property{
+            .method("toBase", toBase, null),
+            .accessor("scaled", scaledRatio, setFactor, scale),
+            // (A call on a decl literal needs the type spelled out.)
+            napi.Property.method("base", baseUnit, scale).with(.{ .static = true }),
+            .value("system", try env.createString("metric")),
+            napi.Property.value("version", try napi.toJs(env, @as(u32, 1))).with(.{ .static = true, .writable = false }),
+        }),
+    };
+}
+
+/// The constructor `defineUnitClass` returns.
+pub const UnitClass = napi.Typed(napi.Value, "{ new (symbol: string, ratio: number): Unit; base(): string; readonly version: number }");
+
+/// An instance of a class `defineUnitClass` made.
+pub const Unit = napi.Typed(napi.Value, "{ symbol: string; ratio: number; scaled: number; system: string; toBase(amount: number): number }");
+
+/// How many scales bound by `defineUnitClass` were released: each env
+/// releases its own when it is torn down.
+pub fn releasedScales() u32 {
+    return scales_released.load(.monotonic);
+}
+
+fn labelOf(label: *const Label) []const u8 {
+    return label.text;
+}
+
+/// Owns its text: freed with the env, like any data bound with napi.bind.
+const Label = struct {
+    text: []const u8,
+
+    pub fn deinit(self: *Label) void {
+        napi.allocator.free(self.text);
+    }
+};
+
+fn tagged(this: napi.This) !bool {
+    return try (try this.value.get("tag")).typeOf() != .undefined;
+}
+
+/// Adds properties to `object` at run time (napi.defineProperties): a
+/// `label` getter bound to a copy of `text`, a symbol-keyed getter, and a
+/// hidden method.
+pub fn decorate(env: napi.Env, object: napi.Value, text: []const u8) !void {
+    const copy = try napi.allocator.dupe(u8, text);
+    const label = napi.bind(env, Label{ .text = copy }) catch |err| {
+        napi.allocator.free(copy);
+        return err;
+    };
+    try napi.defineProperties(object, &[_]napi.Property{
+        .accessor("label", labelOf, null, label),
+        napi.Property.accessor(try napi.Symbol.forKey(env, "class.example.label"), labelOf, null, label).with(.{ .enumerable = false }),
+        napi.Property.method("isTagged", tagged, null).with(.{ .writable = false }),
+    });
+}
