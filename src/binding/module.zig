@@ -92,6 +92,7 @@ fn validateClass(comptime Root: type, comptime T: type) void {
         if (class.memberKind(T, name) == .skip) continue;
         function.validate("method '" ++ type_name ++ "." ++ name ++ "'", @TypeOf(@field(T, name)), T, Root);
     }
+    @import("generator.zig").validate(T, Root);
 }
 
 /// Dynamic host binding and delay loading (Windows import binding): makes

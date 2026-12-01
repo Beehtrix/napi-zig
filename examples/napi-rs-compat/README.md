@@ -37,9 +37,10 @@ yet (not run); **skipped upstream** - `test.skip` / `skipIf` in napi-rs.
 The runner fails if a test expected to pass fails, or if a test marked as a
 gap or not ported passes (so the manifest stays honest).
 
+| Spec file | Pass | Gap (fails) | N/A (skipped) | Not ported | Skipped upstream |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `async-arg-refs.spec.ts` | 0 | 0 | 6 | 0 | 0 |
-| `async-exit.spec.ts` | 0 | 0 | 0 | 1 | 0 |
+| `async-exit.spec.ts` | 1 | 0 | 0 | 0 | 0 |
 | `async-generator-gc.spec.ts` | 0 | 0 | 0 | 0 | 3 |
 | `async-task-settle.spec.ts` | 0 | 0 | 31 | 0 | 0 |
 | `constructor-typedef.spec.ts` | 0 | 0 | 3 | 0 | 0 |
@@ -49,26 +50,26 @@ gap or not ported passes (so the manifest stays honest).
 | `define-class-closure.spec.ts` | 4 | 0 | 0 | 0 | 0 |
 | `error-msg.spec.ts` | 0 | 0 | 1 | 0 | 0 |
 | `external.spec.ts` | 5 | 0 | 6 | 0 | 0 |
-| `generator.spec.ts` | 0 | 0 | 0 | 24 | 0 |
-| `hidden-property.spec.ts` | 0 | 0 | 1 | 2 | 0 |
+| `generator.spec.ts` | 24 | 0 | 0 | 0 | 0 |
+| `hidden-property.spec.ts` | 2 | 0 | 1 | 0 | 0 |
 | `multi-env.spec.ts` | 1 | 0 | 3 | 0 | 0 |
 | `object-attr.spec.ts` | 2 | 0 | 0 | 0 | 0 |
 | `property-names.spec.ts` | 0 | 0 | 4 | 0 | 0 |
 | `strict.spec.ts` | 1 | 0 | 17 | 0 | 0 |
 | `symbol-for.spec.mjs` | 12 | 0 | 1 | 0 | 0 |
-| `type-tag.spec.ts` | 5 | 0 | 0 | 1 | 0 |
+| `type-tag.spec.ts` | 5 | 0 | 1 | 0 | 0 |
 | `typed-array-input-gc.spec.ts` | 1 | 0 | 1 | 0 | 0 |
 | `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
-| `values.spec.ts` | 173 | 0 | 43 | 2 | 1 |
+| `values.spec.ts` | 175 | 0 | 43 | 0 | 1 |
 | `well-known-symbol.spec.ts` | 10 | 0 | 1 | 0 | 0 |
-| **Total** | **214** | **0** | **178** | **30** | **4** |
+| **Total** | **243** | **0** | **179** | **0** | **4** |
 
 `values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
 sets, enums, objects, classes, callbacks, promises, async tasks, abort
 signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
-handle scopes, ...): of its 175 tests that are not specific to Rust or
-napi-rs, 173 pass and 2 are not ported yet, with no gap left (170, 0 and 5
-before napi-zig 1.11; 164, 6 and 5 before 1.10; 144, 27 and 6 before 1.9; 126, 45 and 6 before 1.8 -
+handle scopes, ...): all 175 of its tests that are not specific to Rust or
+napi-rs pass (173, with 2 not ported, before napi-zig 1.12; 170, 0 and 5
+before 1.11; 164, 6 and 5 before 1.10; 144, 27 and 6 before 1.9; 126, 45 and 6 before 1.8 -
 see the gaps closed below).
 
 Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
@@ -122,6 +123,33 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
   recoverable).
 
 ## Gaps, by value
+
+Closed in napi-zig 1.12 (with tests in the regular suites; 29 more copied
+tests pass, and nothing is left to port):
+
+- **Generator classes** (26): `pub const napi_iterator = .sync` / `.async`
+  - `Fib`, `Fib2` (factory-only), `Fib3`, `Fib4` (object items, a
+  `toJSON` member, JS subclasses), `AsyncFib`, `DelayedCounter` (blocking
+  sleeps on the pool, counted by `SleepOverlapProbe`; a `ret` hook so that
+  `return(123)` fails conversion as in napi-rs), `AsyncDataSource`,
+  `FailingGenerator` / `FailingAsyncGenerator` (napi-rs's conversion error
+  codes and texts - with NUL bytes - from `fromNapi` / `toNapi` hooks of
+  the argument and item types; the `throw` hook is napi-rs's `catch`), and
+  `CounterRepro`, whose `[Symbol.asyncIterator]()` returns, by hand, an
+  object of its own with enumerable `next` / `return` / `throw` bound to
+  the instance (napi-zig's returns the instance itself). `async-generator-gc`
+  is skipped upstream except on macOS arm64; its three tests pass when run
+  here, so they are no longer marked as not ported;
+- **`CssStyleSheet` / `CssRuleList`** (1): a rule list created on first
+  use and kept with a `napi.Ref`, its parent held with a `napi.WeakRef`;
+- **`extendsJavascriptError`** (1): constructs the given `Error` subclass;
+- **`fetch`** (`async-exit`, 1): an HTTP/1.0 GET over `std.Io.net` in a
+  `napi.Async` task, the result made into a `Response` as the task
+  settles - only what the test needs (a plain `http://<ip>:<port>/` URL),
+  against the test's own local server;
+- `type-tag`'s manual-wrap test is N/A: it drives napi-rs's `wrap_and_tag`
+  and its factory flag on a constructed instance (napi-zig wraps and tags
+  in one call, and has no manual wrap of a class instance).
 
 Closed in napi-zig 1.11 (with tests in the regular suites; 5 more copied
 tests pass, and 52 more are N/A once read test by test):
@@ -201,25 +229,15 @@ tests pass):
 - **Per-member property attributes** (2): `napi_members` with
   `.writable` / `.enumerable` / `.configurable`.
 
-No gap is open. What is left to port, most valuable first:
+No gap is open and nothing is left to port. Worked around rather than
+expressed directly:
 
-1. **Generator classes** (`generator`, 24; `hidden-property`, 2): an
-   instance that is itself an iterator (its prototype inherits
-   `Iterator.prototype`, so the iterator helpers work) with `next(value)`,
-   `return(value)`, `throw(error)`, and the async flavour. `napi.Iterator`
-   / `napi.AsyncIterator` are today's equivalents, as separate objects and
-   without `throw`. A framework feature (a class marker plus typegen), not
-   a fixture;
-2. **`fetch`** (`async-exit`, 1): an HTTP client returning a `Response`
-   whose body is a `napi.ReadableStream` - the stream part exists now, the
-   HTTP client is a fixture of its own;
-3. `values.spec` (2): `CssStyleSheet` / `CssRuleList` (a weak reference to
-   the parent instance) and `extendsJavascriptError`; `type-tag` (1):
-   napi-rs's manual wrap helpers;
-4. **Static data for `napi.ExternalString`** (0 failing, worked around):
-   it always frees what it is given, so static text must be copied first
-   (napi-rs `from_static`); handing it a no-op allocator is not enough,
-   since `Allocator.free` scribbles over the memory in safe builds.
+- **Static data for `napi.ExternalString`**: it always frees what it is
+  given, so static text must be copied first (napi-rs `from_static`);
+  handing it a no-op allocator is not enough, since `Allocator.free`
+  scribbles over the memory in safe builds;
+- **an async generator's `[Symbol.asyncIterator]()` returning another
+  object** (`CounterRepro`): done by hand, as napi-zig's returns `this`.
 
 Fixed in napi-zig along the way (with tests in the regular suites):
 

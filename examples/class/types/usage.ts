@@ -91,3 +91,17 @@ export const kmInBase: number = km.toBase(2) + km.scaled + Meter.version
 export const meterBase: string = Meter.base()
 // @ts-expect-error the constructor takes a symbol and a ratio
 new Meter(1)
+
+// Generator classes (1.12): instances are iterators.
+const fib = new addon.Fib(10)
+const step: IteratorResult<number, string | undefined> = fib.next(2)
+export const fibValue: number | string | undefined = step.value
+export const ended: IteratorResult<number, string | undefined> = fib.return('done')
+export const restarted: IteratorResult<number, string | undefined> = new addon.Fib().throw(new Error('x'))
+export const fibs: number[] = [...new addon.Fib(5)]
+export const asIterator: Iterator<number, string | undefined, number> = fib
+export const self: addon.Fib = fib[Symbol.iterator]()
+export const letters: string[] = Array.from(new addon.Letters('abc'))
+for (const letter of new addon.Letters('xyz')) letter.toUpperCase()
+// @ts-expect-error next takes a number
+fib.next('2')

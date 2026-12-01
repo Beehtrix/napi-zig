@@ -849,8 +849,10 @@ const Channel = struct {
                 self.messages.clearRetainingCapacity();
                 self.head = 0;
             }
-            // A write may be waiting for the room.
-            waker.wake();
+            // A write may be waiting for the room - unless this read is
+            // about to fail: the error tears the stream down and ends that
+            // write with it, whereas a wake could let it complete first.
+            if (!std.mem.eql(u8, message, "boom")) waker.wake();
             break :taken message;
         };
         defer napi.allocator.free(message);
@@ -1573,3 +1575,130 @@ pub const StreamCounter = struct {
         return self._cancel.isEnded();
     }
 };
+
+// --- throw() on an async iterator (1.12) ------------------------------------------
+
+const Retrying = struct {
+    next_value: u32 = 0,
+    limit: u32,
+    retries: u32 = 0,
+
+    pub fn next(self: *Retrying) ?u32 {
+        if (self.next_value == self.limit) return null;
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+
+    /// `throw(error)`: starts again from 0 the first two times; then the
+    /// error ends the iteration (the promise rejects with it).
+    pub fn throw(self: *Retrying, thrown: napi.Captured) napi.Outcome(?u32) {
+        if (self.retries == 2) return .{ .threw = thrown };
+        thrown.deinit();
+        self.retries += 1;
+        self.next_value = 1;
+        return .{ .returned = 0 };
+    }
+};
+
+/// Counts to `limit`; `throw()` restarts it twice (a `throw` hook).
+pub fn retrying(limit: u32) napi.AsyncIterator(Retrying) {
+    return .{ .state = .{ .limit = limit } };
+}
+
+// --- an async generator class (napi_iterator = .async, 1.12) ----------------------
+
+var live_inboxes = std.atomic.Value(i32).init(0);
+
+/// Messages pushed from JS, read with `for await` from the instance itself.
+/// `next`, `ret` and `throw` run on the thread pool, one at a time, while
+/// `push` and `end` run on the JS thread: what they share is behind a lock.
+pub const Inbox = struct {
+    _mutex: std.Io.Mutex = .init,
+    _messages: std.ArrayList([]u8) = .empty,
+    _ended: bool = false,
+    _waker: ?napi.Waker = null,
+    /// Steps that ran (atomic: read on the JS thread while one runs).
+    _steps: std.atomic.Value(u32) = .init(0),
+    /// `throw()` with an error is survived this many times.
+    _tolerance: u32,
+
+    pub const napi_iterator = .async;
+
+    pub fn init(tolerance: ?u32) Inbox {
+        _ = live_inboxes.fetchAdd(1, .monotonic);
+        return .{ ._tolerance = tolerance orelse 0 };
+    }
+
+    pub fn deinit(self: *Inbox) void {
+        for (self._messages.items) |message| napi.allocator.free(message);
+        self._messages.deinit(napi.allocator);
+        _ = live_inboxes.fetchSub(1, .monotonic);
+    }
+
+    /// The next message, with `prefix` (if given) in front; waits for one
+    /// without holding a thread.
+    pub fn next(self: *Inbox, alloc: std.mem.Allocator, waker: napi.Waker, prefix: ?[]const u8) !napi.Poll(?[]const u8) {
+        _ = self._steps.fetchAdd(1, .monotonic);
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        if (self._messages.items.len == 0) {
+            if (self._ended) return .{ .ready = null };
+            self._waker = waker;
+            return .pending;
+        }
+        const message = self._messages.orderedRemove(0);
+        defer napi.allocator.free(message);
+        if (std.mem.eql(u8, message, "fail")) return error.BadMessage;
+        return .{ .ready = try std.mem.concat(alloc, u8, &.{ prefix orelse "", message }) };
+    }
+
+    /// `return(reason)`: drops the unread messages; the final value is how
+    /// many there were, or null for a `reason` of "quiet".
+    pub fn ret(self: *Inbox, reason: ?[]const u8) ?u32 {
+        _ = self._steps.fetchAdd(1, .monotonic);
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        const unread: u32 = @intCast(self._messages.items.len);
+        for (self._messages.items) |message| napi.allocator.free(message);
+        self._messages.clearRetainingCapacity();
+        self._ended = true;
+        if (reason) |r| if (std.mem.eql(u8, r, "quiet")) return null;
+        return unread;
+    }
+
+    /// `throw(error)`: survived `tolerance` times (the step answers
+    /// "recovered"); after that the error ends the iteration.
+    pub fn throw(self: *Inbox, alloc: std.mem.Allocator, thrown: napi.Captured) !napi.Outcome(?[]const u8) {
+        _ = self._steps.fetchAdd(1, .monotonic);
+        if (self._tolerance == 0) return .{ .threw = thrown };
+        thrown.deinit();
+        self._tolerance -= 1;
+        return .{ .returned = try alloc.dupe(u8, "recovered") };
+    }
+
+    /// JS thread, concurrently with a step.
+    pub fn push(self: *Inbox, text: []const u8) !void {
+        const owned = try napi.allocator.dupe(u8, text);
+        errdefer napi.allocator.free(owned);
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        try self._messages.append(napi.allocator, owned);
+        if (self._waker) |waker| waker.wake();
+    }
+
+    /// No more messages: the iteration ends once the rest are read.
+    pub fn end(self: *Inbox) void {
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        self._ended = true;
+        if (self._waker) |waker| waker.wake();
+    }
+
+    pub fn steps(self: *const Inbox) u32 {
+        return self._steps.load(.monotonic);
+    }
+};
+
+pub fn liveInboxes() i32 {
+    return live_inboxes.load(.monotonic);
+}

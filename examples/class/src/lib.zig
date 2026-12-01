@@ -536,3 +536,98 @@ pub fn decorate(env: napi.Env, object: napi.Value, text: []const u8) !void {
         napi.Property.method("isTagged", tagged, null).with(.{ .writable = false }),
     });
 }
+
+// --- generator classes (1.12) -----------------------------------------------
+
+var live_fibs = std.atomic.Value(i32).init(0);
+
+/// Fibonacci numbers. `napi_iterator = .sync` makes instances iterators:
+/// `next`, `ret` and `throw` are the generator's hooks, not methods.
+pub const Fib = struct {
+    current: u64 = 0,
+    following: u64 = 1,
+    /// Ends the sequence after this many numbers (0: never).
+    limit: u32 = 0,
+    produced: u32 = 0,
+    /// What `return()` and `throw()` did, for the tests.
+    log: std.ArrayList(u8) = .empty,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(limit: ?u32) Fib {
+        _ = live_fibs.fetchAdd(1, .monotonic);
+        return .{ .limit = limit orelse 0 };
+    }
+
+    pub fn deinit(self: *Fib) void {
+        self.log.deinit(napi.allocator);
+        _ = live_fibs.fetchSub(1, .monotonic);
+    }
+
+    /// The next number; `next(n)` first skips `n` numbers.
+    pub fn next(self: *Fib, skip: ?u32) !?u64 {
+        for (0..skip orelse 0) |_| _ = try self.advance() orelse return null;
+        return self.advance();
+    }
+
+    fn advance(self: *Fib) !?u64 {
+        if (self.limit != 0 and self.produced == self.limit) return null;
+        if (self.current > 1 << 50) return error.TooBig;
+        self.produced += 1;
+        const value = self.following;
+        self.following += self.current;
+        self.current = value;
+        return value;
+    }
+
+    /// `return(reason)`: the final value is the reason, upper-cased.
+    pub fn ret(self: *Fib, alloc: std.mem.Allocator, reason: ?[]const u8) !?[]const u8 {
+        try self.log.appendSlice(napi.allocator, "return;");
+        const text = reason orelse return null;
+        return try std.ascii.allocUpperString(alloc, text);
+    }
+
+    /// `throw(error)`: a string restarts the sequence, anything else is
+    /// thrown back (and closes the generator).
+    pub fn throw(self: *Fib, env: napi.Env, thrown: napi.Captured) !napi.Outcome(?u64) {
+        try self.log.appendSlice(napi.allocator, "throw;");
+        if (try (try thrown.value(env)).typeOf() != .string) return .{ .threw = thrown };
+        thrown.deinitOnJsThread(env);
+        self.* = .{ .limit = self.limit, .log = self.log };
+        return .{ .returned = try self.advance() };
+    }
+
+    pub fn history(self: *const Fib) []const u8 {
+        return self.log.items;
+    }
+
+    pub fn toJSON(self: *const Fib) [2]u64 {
+        return .{ self.current, self.following };
+    }
+};
+
+pub fn liveFibs() i32 {
+    return live_fibs.load(.monotonic);
+}
+
+/// A generator without `ret` / `throw` hooks: the defaults close it.
+pub const Letters = struct {
+    text: []u8,
+    at: usize = 0,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(text: []const u8) !Letters {
+        return .{ .text = try napi.allocator.dupe(u8, text) };
+    }
+
+    pub fn deinit(self: *Letters) void {
+        napi.allocator.free(self.text);
+    }
+
+    pub fn next(self: *Letters, alloc: std.mem.Allocator) !?[]const u8 {
+        if (self.at == self.text.len) return null;
+        self.at += 1;
+        return try alloc.dupe(u8, self.text[self.at - 1 .. self.at]);
+    }
+};

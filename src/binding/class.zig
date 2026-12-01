@@ -55,6 +55,7 @@ const c = @import("napi-sys");
 const config = @import("../core/config.zig");
 const convert = @import("../convert/convert.zig");
 const function = @import("function.zig");
+const generator = @import("generator.zig");
 const naming = @import("../core/naming.zig");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
@@ -201,6 +202,9 @@ pub const MemberKind = enum { method, static_method, skip };
 
 pub fn memberKind(comptime T: type, comptime name: []const u8) MemberKind {
     if (isReserved(name)) return .skip;
+    // (`next`, `ret`, `throw` of a generator class become its iterator
+    // methods.)
+    if (generator.isHook(T, name)) return .skip;
     const D = @TypeOf(@field(T, name));
     const info = switch (@typeInfo(D)) {
         .@"fn" => |f| f,
@@ -242,6 +246,7 @@ pub fn baseOf(comptime T: type) ?type {
     if (!@hasDecl(T, "napi_extends")) return null;
     const B: type = T.napi_extends;
     if (!isClass(B)) @compileError("napi: " ++ @typeName(T) ++ ".napi_extends must name a class struct");
+    if (generator.flavorOf(B) != null) @compileError("napi: " ++ @typeName(T) ++ " extends " ++ @typeName(B) ++ ", a generator class (napi_iterator), which cannot be extended with napi_extends");
     _ = baseFieldName(T, B);
     return B;
 }
@@ -342,6 +347,8 @@ pub fn Class(comptime T: type) type {
         const Box = struct {
             header: Header,
             value: T,
+            /// A generator class's iteration state (1.12).
+            gen: generator.State(T) = if (generator.State(T) == void) {} else .{},
         };
 
         pub const info: ClassInfo = .{
@@ -386,7 +393,7 @@ pub fn Class(comptime T: type) type {
 
         fn propertyCount(comptime O: type) usize {
             const s = @typeInfo(O).@"struct";
-            const own = s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len;
+            const own = s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len + generator.memberCount(O);
             return own + if (baseOf(O)) |B| propertyCount(B) else 0;
         }
 
@@ -401,7 +408,7 @@ pub fn Class(comptime T: type) type {
         /// so they also work on instances of classes derived from `O`.
         fn ownProperties(comptime O: type) []const Prop {
             const s = @typeInfo(O).@"struct";
-            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len]Prop = undefined;
+            var list: [s.field_names.len + s.decl_names.len + accessorNames(O).len + staticAccessorNames(O).len + generator.memberCount(O)]Prop = undefined;
             var n: usize = 0;
             const accessor_defaults = c.napi_enumerable | c.napi_configurable;
             for (s.field_names, s.field_types) |name, F| {
@@ -447,6 +454,21 @@ pub fn Class(comptime T: type) type {
                     .utf8name = named(spec.key),
                     .method = function.callback(@field(O, name), O),
                     .attributes = if (kind == .static_method) attributes | c.napi_static else attributes,
+                } };
+                n += 1;
+            }
+            // A generator class's iterator methods (1.12), after the
+            // struct's own members, which take precedence.
+            for (generator.members(O)) |member| {
+                const key: MemberKey = switch (member.key) {
+                    .name => |name| .{ .name = name },
+                    .iterator => .{ .well_known = .iterator },
+                    .async_iterator => .{ .well_known = .async_iterator },
+                };
+                list[n] = .{ .key = key, .desc = .{
+                    .utf8name = named(key),
+                    .method = member.method,
+                    .attributes = c.napi_default_method,
                 } };
                 n += 1;
             }
@@ -507,6 +529,7 @@ pub fn Class(comptime T: type) type {
                 &ctor,
             ));
             if (Base) |B| try inherit(env, ctor, try if (Root) |R| Class(B).defineIn(env, R) else Class(B).define(env));
+            try generator.linkPrototype(T, env, ctor);
 
             var ref: c.napi_ref = null;
             try env.check(c.napi_create_reference(env.raw, ctor, 1, &ref));
@@ -623,6 +646,18 @@ pub fn Class(comptime T: type) type {
             config.allocator.destroy(box);
         }
 
+        /// The iteration state of a generator class's instance (1.12).
+        pub fn generatorState(ptr: *T) *generator.State(T) {
+            const box: *Box = @alignCast(@fieldParentPtr("value", ptr));
+            return &box.gen;
+        }
+
+        /// Releases an instance whose JS object is gone (an async
+        /// generator's engine calls this once its last step is over).
+        pub fn destroyValue(env: Env, ptr: *T) void {
+            destroy(env, @alignCast(@fieldParentPtr("value", ptr)));
+        }
+
         /// Runs the most derived `deinit` there is: a class without one
         /// falls back to its base's.
         fn deinitValue(comptime O: type, env: Env, ptr: *O) void {
@@ -645,6 +680,10 @@ pub fn Class(comptime T: type) type {
                 }
             }.remove);
             if (self_ref) |ref| _ = c.napi_delete_reference(raw_env, ref);
+            if (comptime generator.flavorOf(T) == .async) {
+                // A step may still use the value: the engine releases it.
+                if (box.gen.engine) |engine| return generator.AsyncEngine(T).detach(env, engine);
+            }
             destroy(env, box);
         }
 

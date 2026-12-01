@@ -13,6 +13,7 @@ const convert = @import("../convert/convert.zig");
 const class = @import("../binding/class.zig");
 const function = @import("../binding/function.zig");
 const module = @import("../binding/module.zig");
+const generator = @import("../binding/generator.zig");
 
 pub const SourceInfo = @import("source.zig").SourceInfo;
 
@@ -22,6 +23,9 @@ pub const Param = struct {
     index: usize,
     ts: []const u8,
     optional: bool,
+    /// The name to print when the source has none (a member typegen
+    /// adds, such as a generator's `throw(e)`).
+    name: ?[]const u8 = null,
 };
 
 pub const Func = struct {
@@ -63,6 +67,9 @@ pub const ClassDecl = struct {
     /// For an instantiation of a type function: the generic interface it
     /// implements, with this instantiation's type arguments.
     generic: ?GenericRef = null,
+    /// Another interface it implements (a generator class's
+    /// `Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>`, 1.12).
+    implements: ?[]const u8 = null,
 };
 
 pub const GenericRef = struct {
@@ -249,7 +256,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
     }
     const final_statics = statics[0..static_count].*;
 
-    var methods: [s.decl_names.len]Func = undefined;
+    var methods: [s.decl_names.len + generator.memberCount(T)]Func = undefined;
     var method_count: usize = 0;
     for (s.decl_names) |name| {
         const kind = class.memberKind(T, name);
@@ -258,6 +265,21 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         methods[method_count].js_name = class.memberTsName(T, name) orelse continue;
         methods[method_count].static = kind == .static_method;
         method_count += 1;
+    }
+
+    var implements: ?[]const u8 = null;
+    if (generator.flavorOf(T)) |flavor| {
+        const iterator = generatorMembers(Root, T, flavor, subst);
+        implements = iterator.implements;
+        for (iterator.methods) |m| {
+            // (A member the struct declares itself takes precedence.)
+            const declared = for (methods[0..method_count]) |earlier| {
+                if (!earlier.static and std.mem.eql(u8, earlier.js_name, m.js_name)) break true;
+            } else false;
+            if (declared) continue;
+            methods[method_count] = m;
+            method_count += 1;
+        }
     }
 
     const final_fields = fields[0..field_count].*;
@@ -273,7 +295,49 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
         .factory_only = class.isFactoryOnly(T),
         .fields = &final_fields,
         .methods = &final_methods,
+        .implements = implements,
     };
+}
+
+/// The iterator protocol of a generator class (1.12): `next`, `return`,
+/// `throw` and `[Symbol.iterator]` (`[Symbol.asyncIterator]`), and the
+/// `Iterator<Y, R, N>` (`AsyncIterator<Y, R, N>`) the class implements.
+fn generatorMembers(comptime Root: type, comptime T: type, comptime flavor: generator.Flavor, comptime subst: ?Subst) struct { implements: ?[]const u8, methods: [4]Func } {
+    const Sig = generator.Signature(T);
+    const item = tsTypeIn(Root, Sig.Item, subst);
+    const final = if (Sig.Final) |F| tsTypeIn(Root, F, subst) ++ " | undefined" else "undefined";
+    const next_param = hookParam(Root, T, "next", subst);
+    const sent = if (next_param.len == 0) "undefined" else next_param[0].ts;
+    const step = "IteratorResult<" ++ item ++ ", " ++ final ++ ">";
+    const answer = if (flavor == .async) "Promise<" ++ step ++ ">" else step;
+    const thrown: []const Param = if (@hasDecl(T, "throw") and hookParam(Root, T, "throw", subst).len == 1)
+        hookParam(Root, T, "throw", subst)
+    else
+        &.{.{ .index = std.math.maxInt(usize), .ts = "unknown", .optional = true, .name = "e" }};
+    // `return(value)` takes a `TReturn` in the protocol's types: a class
+    // whose `ret` hook takes something else only has the members.
+    const ret_param = if (@hasDecl(T, "ret")) hookParam(Root, T, "ret", subst) else &.{};
+    const conforms = ret_param.len == 0 or (Sig.Final != null and std.mem.eql(u8, ret_param[0].ts, tsTypeIn(Root, Sig.Final.?, subst)));
+    return .{
+        .implements = if (!conforms) null else (if (flavor == .async) "AsyncIterator<" else "Iterator<") ++ item ++ ", " ++ final ++ ", " ++ sent ++ ">",
+        .methods = .{
+            .{ .zig_name = "next", .js_name = "next", .params = next_param, .ret = answer },
+            .{ .zig_name = "ret", .js_name = "return", .params = ret_param, .ret = answer },
+            .{ .zig_name = "throw", .js_name = "throw", .params = thrown, .ret = answer },
+            .{ .zig_name = "", .js_name = if (flavor == .async) "[Symbol.asyncIterator]" else "[Symbol.iterator]", .params = &.{}, .ret = "this" },
+        },
+    };
+}
+
+/// The JS argument of a generator hook, always optional (the protocol
+/// calls `next()` without one); a nullable type is spelled without `null`.
+fn hookParam(comptime Root: type, comptime T: type, comptime hook: []const u8, comptime subst: ?Subst) []const Param {
+    const value = generator.valueParam(T, @TypeOf(@field(T, hook))) orelse return &.{};
+    const V = switch (@typeInfo(value.type)) {
+        .optional => |o| o.child,
+        else => value.type,
+    };
+    return &.{.{ .index = value.index, .ts = tsTypeIn(Root, V, subst), .optional = true }};
 }
 
 /// `Stack` for `lib.Stack(i32)`, `Counter` for `lib.Counter`.
@@ -814,6 +878,7 @@ fn renderDecls(w: *std.Io.Writer, decls: []const Decl, source: ?*const SourceInf
                 }
                 try w.writeAll(">");
             }
+            if (cls.implements) |iface| try w.print("{s} {s}", .{ if (cls.generic == null) " implements" else ",", iface });
             try w.writeAll(" {\n");
             if (cls.factory_only) {
                 try w.writeAll("  private constructor()\n");
@@ -921,6 +986,8 @@ fn renderParams(
 fn writeParamName(w: *std.Io.Writer, names: []const []const u8, p: Param, i: usize) std.Io.Writer.Error!void {
     if (p.index < names.len and names[p.index].len != 0 and !std.mem.eql(u8, names[p.index], "_")) {
         try w.writeAll(names[p.index]);
+    } else if (p.name) |name| {
+        try w.writeAll(name);
     } else {
         try w.print("arg{d}", .{i});
     }

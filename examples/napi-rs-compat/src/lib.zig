@@ -3459,3 +3459,636 @@ fn debugList(alloc: Allocator, name: []const u8, items: anytype) ![]const u8 {
     try out.writer.writeAll("]");
     return out.written();
 }
+
+// --- generator classes (napi_iterator, 1.12) -------------------------------------
+//
+// napi-rs's `#[napi(iterator)]` / `#[napi(async_iterator)]` classes. Their
+// argument and yield conversion errors carry napi-rs's codes and texts
+// (with explicit lengths: some contain NUL bytes), done by hand with types
+// that have `fromNapi` / `toNapi` hooks.
+
+/// Throws an `Error` with `code` and a message of any bytes.
+fn throwExact(env: Env, code: []const u8, message: []const u8) error{PendingException} {
+    var err: c.napi_value = null;
+    const code_value = env.createString(code) catch return error.PendingException;
+    const message_value = env.createString(message) catch return error.PendingException;
+    if (c.napi_create_error(env.raw, code_value, message_value, &err) != .ok) return error.PendingException;
+    return env.throwValue(err);
+}
+
+/// napi-rs's name for a value's type in conversion errors.
+fn napiRsTypeName(env: Env, raw: c.napi_value) []const u8 {
+    return switch (env.typeOf(raw) catch return "Unknown") {
+        .undefined => "Undefined",
+        .null => "Null",
+        .boolean => "Boolean",
+        .number => "Number",
+        .string => "String",
+        .symbol => "Symbol",
+        .object => "Object",
+        .function => "Function",
+        .external => "External",
+        .bigint => "BigInt",
+        else => "Unknown",
+    };
+}
+
+/// napi-rs's `Option<i32>` generator argument.
+const I32Arg = struct {
+    value: ?i32,
+
+    pub const napi_ts = .{ .literal = "number" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) !I32Arg {
+        switch (try env.typeOf(raw)) {
+            .undefined, .null => return .{ .value = null },
+            .number => {
+                var n: i32 = 0;
+                try env.check(c.napi_get_value_int32(env.raw, raw, &n));
+                return .{ .value = n };
+            },
+            else => {
+                var buffer: [96]u8 = undefined;
+                const message = std.fmt.bufPrint(&buffer, "Failed to convert napi value {s} into rust type `i32`", .{napiRsTypeName(env, raw)}) catch unreachable;
+                return throwExact(env, "NumberExpected", message);
+            },
+        }
+    }
+};
+
+/// One step of napi-rs's example Fibonacci generators: `next(n)` restarts
+/// the sequence at `n`.
+fn fibStep(current: *u32, following: *u32, value: I32Arg) u32 {
+    if (value.value) |n| {
+        current.* = @bitCast(n);
+        following.* = @as(u32, @bitCast(n)) +% 1;
+    } else {
+        const next_value = following.*;
+        following.* = current.* +% next_value;
+        current.* = next_value;
+    }
+    return current.*;
+}
+
+pub const Fib = struct {
+    _current: u32 = 0,
+    _next: u32 = 1,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init() Fib {
+        return .{};
+    }
+
+    pub fn next(self: *Fib, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+pub const Fib2 = struct {
+    _current: u32,
+    _next: u32,
+
+    pub const napi_iterator = .sync;
+    pub const napi_constructor = false;
+
+    pub fn create(seed: u32) Fib2 {
+        return .{ ._current = seed, ._next = seed + 1 };
+    }
+
+    pub fn next(self: *Fib2, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+pub const Fib3 = struct {
+    current: u32,
+    next_num: u32,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(current: u32, next_num: u32) Fib3 {
+        return .{ .current = current, .next_num = next_num };
+    }
+
+    pub fn next(self: *Fib3, value: I32Arg) ?u32 {
+        return fibStep(&self.current, &self.next_num, value);
+    }
+};
+
+const FibNumber = struct { number: u32 };
+
+pub const Fib4 = struct {
+    current: u32,
+    next_item: u32,
+
+    pub const napi_iterator = .sync;
+
+    pub fn init(current: u32, next_item: u32) Fib4 {
+        return .{ .current = current, .next_item = next_item };
+    }
+
+    pub fn next(self: *Fib4, value: I32Arg) ?FibNumber {
+        return .{ .number = fibStep(&self.current, &self.next_item, value) };
+    }
+
+    pub fn toJSON(self: *const Fib4) [2]u32 {
+        return .{ self.current, self.next_item };
+    }
+};
+
+pub const AsyncFib = struct {
+    _current: u32 = 0,
+    _next: u32 = 1,
+
+    pub const napi_iterator = .async;
+
+    pub fn init() AsyncFib {
+        return .{};
+    }
+
+    pub fn next(self: *AsyncFib, value: I32Arg) ?u32 {
+        return fibStep(&self._current, &self._next, value);
+    }
+};
+
+/// How many `DelayedCounter` sleeps are pending at once (shared by the
+/// probe and the counters made with it).
+const SleepCounts = struct {
+    in_flight: std.atomic.Value(u32) = .init(0),
+    max_in_flight: std.atomic.Value(u32) = .init(0),
+    refs: std.atomic.Value(u32) = .init(1),
+
+    fn retain(self: *SleepCounts) *SleepCounts {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *SleepCounts) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) napi.allocator.destroy(self);
+    }
+
+    fn enter(self: *SleepCounts) void {
+        const now = self.in_flight.fetchAdd(1, .seq_cst) + 1;
+        _ = self.max_in_flight.fetchMax(now, .seq_cst);
+    }
+
+    fn exit(self: *SleepCounts) void {
+        _ = self.in_flight.fetchSub(1, .seq_cst);
+    }
+};
+
+/// Counts how many `DelayedCounter` sleeps are pending at the same time.
+pub const SleepOverlapProbe = struct {
+    _counts: *SleepCounts,
+
+    pub const napi_accessors = .{ .max_in_flight = .{ .get = getMaxInFlight } };
+
+    pub fn init() !SleepOverlapProbe {
+        const counts = try napi.allocator.create(SleepCounts);
+        counts.* = .{};
+        return .{ ._counts = counts };
+    }
+
+    pub fn deinit(self: *SleepOverlapProbe) void {
+        self._counts.release();
+    }
+
+    fn getMaxInFlight(self: *const SleepOverlapProbe) u32 {
+        return self._counts.max_in_flight.load(.seq_cst);
+    }
+};
+
+/// napi-rs's `String` generator argument (`Option<String>`).
+const StringArg = struct {
+    value: ?[]const u8,
+
+    pub const napi_ts = .{ .literal = "string" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) !StringArg {
+        switch (try env.typeOf(raw)) {
+            .undefined, .null => return .{ .value = null },
+            .string => return .{ .value = try napi.fromJs([]const u8, env, raw, arena) },
+            else => {
+                const shown = try coerceToString(arena, .{ .env = env, .raw = raw });
+                const message = try std.fmt.allocPrint(arena, "Failed to convert JavaScript value `{s} {s} ` into rust type `String`", .{ napiRsTypeName(env, raw), shown });
+                return throwExact(env, "StringExpected", message);
+            },
+        }
+    }
+};
+
+/// Counts from 0 to `max - 1`, sleeping `delay_ms` before each value (on
+/// the thread pool).
+pub const DelayedCounter = struct {
+    _current: u32 = 0,
+    _max: u32,
+    _delay_ms: u32,
+    _probe: ?*SleepCounts = null,
+
+    pub const napi_iterator = .async;
+
+    pub fn init(max: u32, delay_ms: u32) DelayedCounter {
+        return .{ ._max = max, ._delay_ms = delay_ms };
+    }
+
+    /// Like the constructor, but every sleep is counted by `probe`.
+    pub fn withProbe(max: u32, delay_ms: u32, probe: *SleepOverlapProbe) DelayedCounter {
+        return .{ ._max = max, ._delay_ms = delay_ms, ._probe = probe._counts.retain() };
+    }
+
+    pub fn deinit(self: *DelayedCounter) void {
+        if (self._probe) |probe| probe.release();
+    }
+
+    pub fn next(self: *DelayedCounter) ?u32 {
+        const current = self._current;
+        self._current += 1;
+        if (self._probe) |probe| probe.enter();
+        sleepMs(self._delay_ms);
+        if (self._probe) |probe| probe.exit();
+        return if (current >= self._max) null else current;
+    }
+
+    pub fn ret(_: *DelayedCounter, _: StringArg) void {}
+};
+
+pub const AsyncDataSource = struct {
+    _data: [][]u8,
+    _index: usize = 0,
+    _delay_ms: u32,
+
+    pub const napi_iterator = .async;
+    pub const napi_constructor = false;
+
+    /// Yields each item with a simulated I/O delay.
+    pub fn fromData(data: []const []const u8, delay_ms: u32) !AsyncDataSource {
+        const copy = try napi.allocator.alloc([]u8, data.len);
+        for (copy, data, 0..) |*slot, item, i| {
+            slot.* = napi.allocator.dupe(u8, item) catch |err| {
+                for (copy[0..i]) |done| napi.allocator.free(done);
+                napi.allocator.free(copy);
+                return err;
+            };
+        }
+        return .{ ._data = copy, ._delay_ms = delay_ms };
+    }
+
+    pub fn deinit(self: *AsyncDataSource) void {
+        for (self._data) |item| napi.allocator.free(item);
+        napi.allocator.free(self._data);
+    }
+
+    pub fn next(self: *AsyncDataSource, alloc: Allocator) !?[]const u8 {
+        const item = if (self._index < self._data.len) try alloc.dupe(u8, self._data[self._index]) else null;
+        self._index += 1;
+        sleepMs(self._delay_ms);
+        return item;
+    }
+};
+
+/// napi-rs's `FallibleGeneratorArg`: a string whose conversion fails for
+/// some values, with napi-rs's codes and texts.
+const FallibleArg = struct {
+    mode: ?[]const u8,
+
+    pub const napi_ts = .{ .literal = "string" };
+
+    pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) !FallibleArg {
+        const mode = (try StringArg.fromNapi(env, raw, arena)).value orelse return .{ .mode = null };
+        if (std.mem.eql(u8, mode, "empty")) return throwExact(env, "InvalidArg", "");
+        if (std.mem.eql(u8, mode, "nul")) return throwExact(env, "InvalidArg", "before\x00after");
+        if (std.mem.eql(u8, mode, "reason")) return throwExact(env, "InvalidArg", "exact-error-reason");
+        return .{ .mode = mode };
+    }
+
+    fn is(self: FallibleArg, mode: []const u8) bool {
+        return if (self.mode) |m| std.mem.eql(u8, m, mode) else false;
+    }
+};
+
+/// napi-rs's `FallibleGeneratorYield`: a number, or a conversion error.
+const FallibleYield = union(enum) {
+    ok: u32,
+    empty_err,
+    nul_err,
+
+    pub const napi_ts = .{ .literal = "number" };
+
+    pub fn toNapi(self: FallibleYield, env: Env) !c.napi_value {
+        return switch (self) {
+            .ok => |n| napi.toJs(env, n),
+            .empty_err => throwExact(env, "GenericFailure", ""),
+            .nul_err => throwExact(env, "GenericFailure", "yield\x00error"),
+        };
+    }
+};
+
+pub const FailingGenerator = struct {
+    _next_calls: u32 = 0,
+    _return_calls: u32 = 0,
+
+    pub const napi_iterator = .sync;
+    pub const napi_accessors = .{
+        .next_calls = .{ .get = getNextCalls },
+        .return_calls = .{ .get = getReturnCalls },
+    };
+
+    pub fn init() FailingGenerator {
+        return .{};
+    }
+
+    fn getNextCalls(self: *const FailingGenerator) u32 {
+        return self._next_calls;
+    }
+
+    fn getReturnCalls(self: *const FailingGenerator) u32 {
+        return self._return_calls;
+    }
+
+    pub fn next(self: *FailingGenerator, value: FallibleArg) ?FallibleYield {
+        self._next_calls += 1;
+        if (value.is("yield-empty")) return .empty_err;
+        if (value.is("yield-nul")) return .nul_err;
+        return .{ .ok = self._next_calls };
+    }
+
+    pub fn ret(self: *FailingGenerator, _: FallibleArg) void {
+        self._return_calls += 1;
+    }
+
+    /// napi-rs's `catch`: some strings yield, "pending" throws an error of
+    /// its own, anything else is thrown back.
+    pub fn throw(_: *FailingGenerator, env: Env, alloc: Allocator, value: Value) !?FallibleYield {
+        if (coerceToString(alloc, value)) |mode| {
+            if (std.mem.eql(u8, mode, "yield-nul")) return .nul_err;
+            if (std.mem.eql(u8, mode, "yield-empty")) return .empty_err;
+            if (std.mem.eql(u8, mode, "pending")) return throwCode(env, "PendingCatchCode", "pending-catch-error");
+        } else |_| _ = env.takeException();
+        return env.throwValue(value.raw);
+    }
+};
+
+pub const FailingAsyncGenerator = struct {
+    _next_calls: std.atomic.Value(u32) = .init(0),
+    _return_calls: std.atomic.Value(u32) = .init(0),
+
+    pub const napi_iterator = .async;
+    pub const napi_accessors = .{
+        .next_calls = .{ .get = getNextCalls },
+        .return_calls = .{ .get = getReturnCalls },
+    };
+
+    pub fn init() FailingAsyncGenerator {
+        return .{};
+    }
+
+    fn getNextCalls(self: *const FailingAsyncGenerator) u32 {
+        return self._next_calls.load(.monotonic);
+    }
+
+    fn getReturnCalls(self: *const FailingAsyncGenerator) u32 {
+        return self._return_calls.load(.monotonic);
+    }
+
+    pub fn next(self: *FailingAsyncGenerator, _: FallibleArg) ?u32 {
+        return self._next_calls.fetchAdd(1, .monotonic) + 1;
+    }
+
+    pub fn ret(self: *FailingAsyncGenerator, _: FallibleArg) void {
+        _ = self._return_calls.fetchAdd(1, .monotonic);
+    }
+};
+
+/// napi-rs's reproduction of its issue #3119 (an async generator under GC).
+pub const CounterRepro = struct {
+    _current: u32 = 0,
+    _max: u32,
+
+    pub const napi_iterator = .async;
+    pub const napi_members = .{ .iterate = .{ .symbol = .async_iterator } };
+
+    pub fn init(max: u32) CounterRepro {
+        return .{ ._max = max };
+    }
+
+    pub fn next(self: *CounterRepro) ?u32 {
+        const current = self._current;
+        self._current += 1;
+        return if (current >= self._max) null else current;
+    }
+
+    /// napi-rs's `[Symbol.asyncIterator]()` returns an object of its own
+    /// with enumerable `next` / `return` / `throw` (the instance's, bound to
+    /// it); napi-zig's returns the instance, so this one is by hand.
+    pub fn iterate(_: *CounterRepro, this: napi.This) !Value {
+        const env = this.value.env;
+        const iterator = try newObject(env);
+        inline for (.{ "next", "return", "throw" }) |name| {
+            const method = try this.value.get(name);
+            try iterator.set(name, try (try method.get("bind")).call(method, .{this.value}));
+        }
+        const self_fn = try (try global(env, "Function")).call(null, .{@as([]const u8, "return this")});
+        var symbol: c.napi_value = null;
+        try env.check(c.napi_get_named_property(env.raw, (try global(env, "Symbol")).raw, "asyncIterator", &symbol));
+        try env.check(c.napi_set_property(env.raw, iterator.raw, symbol, self_fn.raw));
+        return iterator;
+    }
+};
+
+// --- references between instances (napi-rs Reference / WeakReference) -----------
+
+/// The rules a style sheet and its rule lists share.
+const OwnedStyleSheet = struct {
+    rules: [][]u8,
+    refs: u32 = 1,
+
+    fn create(rules: []const []const u8) !*OwnedStyleSheet {
+        const copy = try napi.allocator.alloc([]u8, rules.len);
+        var done: usize = 0;
+        errdefer {
+            for (copy[0..done]) |rule| napi.allocator.free(rule);
+            napi.allocator.free(copy);
+        }
+        for (copy, rules) |*slot, rule| {
+            slot.* = try napi.allocator.dupe(u8, rule);
+            done += 1;
+        }
+        const owned = try napi.allocator.create(OwnedStyleSheet);
+        owned.* = .{ .rules = copy };
+        return owned;
+    }
+
+    fn retain(self: *OwnedStyleSheet) *OwnedStyleSheet {
+        self.refs += 1;
+        return self;
+    }
+
+    fn release(self: *OwnedStyleSheet) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        for (self.rules) |rule| napi.allocator.free(rule);
+        napi.allocator.free(self.rules);
+        napi.allocator.destroy(self);
+    }
+};
+
+/// A style sheet's rules, with a weak link back to the sheet
+/// (`napi.WeakRef`): napi-rs's `WeakReference<CSSStyleSheet>`.
+pub const CSSRuleList = struct {
+    _owned: *OwnedStyleSheet,
+    _parent: napi.WeakRef,
+
+    pub const napi_constructor = false;
+    pub const napi_accessors = .{
+        .parent_style_sheet = .{ .get = getParentStyleSheet },
+        .name = .{ .get = getName },
+    };
+
+    pub fn deinit(self: *CSSRuleList, env: Env) void {
+        self._parent.deinit(env);
+        self._owned.release();
+    }
+
+    pub fn getRules(self: *const CSSRuleList) []const []const u8 {
+        return @ptrCast(self._owned.rules);
+    }
+
+    fn getParentStyleSheet(self: *const CSSRuleList, env: Env) !Value {
+        return try self._parent.deref(env) orelse .{ .env = env, .raw = try env.getUndefined() };
+    }
+
+    fn getName(self: *const CSSRuleList, env: Env, alloc: Allocator) !?[]const u8 {
+        const parent = try self._parent.deref(env) orelse return null;
+        return (try parent.as(*CSSStyleSheet, alloc)).name;
+    }
+};
+
+/// Creates its rule list on first use and keeps it (a strong reference,
+/// napi-rs's `Reference<CSSRuleList>`), so `sheet.rules === sheet.rules`.
+pub const CSSStyleSheet = struct {
+    name: []u8,
+    _owned: *OwnedStyleSheet,
+    _rules: ?napi.Ref = null,
+
+    pub const napi_accessors = .{ .rules = .{ .get = getRules } };
+
+    pub fn init(name: []const u8, rules: []const []const u8) !CSSStyleSheet {
+        const owned = try OwnedStyleSheet.create(rules);
+        errdefer owned.release();
+        return .{ .name = try napi.allocator.dupe(u8, name), ._owned = owned };
+    }
+
+    pub fn deinit(self: *CSSStyleSheet, env: Env) void {
+        if (self._rules) |rules| rules.deinit(env);
+        self._owned.release();
+        napi.allocator.free(self.name);
+    }
+
+    fn getRules(self: *CSSStyleSheet, this: napi.This) !Value {
+        const env = this.value.env;
+        if (self._rules) |rules| return rules.get(env);
+        const parent = try napi.WeakRef.init(this.value);
+        errdefer parent.deinit(env);
+        const list: Value = .{ .env = env, .raw = try napi.toJs(env, CSSRuleList{ ._owned = self._owned.retain(), ._parent = parent }) };
+        self._rules = try list.ref();
+        return list;
+    }
+
+    pub fn anotherCssStyleSheet(self: *CSSStyleSheet, env: Env) !AnotherCSSStyleSheet {
+        const rules = self._rules orelse return throwCode(env, "GenericFailure", "the rules have not been created yet");
+        return .{ ._owned = self._owned.retain(), ._rules = try (try rules.get(env)).ref() };
+    }
+};
+
+pub const AnotherCSSStyleSheet = struct {
+    _owned: *OwnedStyleSheet,
+    _rules: napi.Ref,
+
+    pub const napi_constructor = false;
+    pub const napi_accessors = .{ .rules = .{ .get = getRules } };
+
+    pub fn deinit(self: *AnotherCSSStyleSheet, env: Env) void {
+        self._rules.deinit(env);
+        self._owned.release();
+    }
+
+    fn getRules(self: *const AnotherCSSStyleSheet, env: Env) !Value {
+        return self._rules.get(env);
+    }
+};
+
+/// napi-rs exports these classes under both spellings.
+pub const CssStyleSheet = CSSStyleSheet;
+pub const CssRuleList = CSSRuleList;
+pub const AnotherCssStyleSheet = AnotherCSSStyleSheet;
+
+/// Throws `new ErrorClass("Error message in Rust")` with napi-rs's `name`
+/// and a `nativeStackTrace`.
+pub fn extendsJavascriptError(env: Env, error_class: napi.Typed(Value, "new (message: string) => Error")) !void {
+    const instance = try construct(error_class.value, .{@as([]const u8, "Error message in Rust")});
+    try instance.set("name", @as([]const u8, "RustError"));
+    try instance.set("nativeStackTrace", @as([]const u8, "    at extendsJavascriptError (napi-rs-compat.node)"));
+    return env.throwValue(instance.raw);
+}
+
+// --- fetch (async-exit.spec) -------------------------------------------------------
+
+/// What `fetch` read: the status line's code, the headers and the body.
+const FetchedResponse = struct {
+    raw: []const u8,
+    status: u16,
+    header_end: usize,
+
+    /// `new Response(body, { status, headers })`, made on the JS thread when
+    /// the task settles.
+    pub fn toNapi(self: FetchedResponse, env: Env) !c.napi_value {
+        const headers = try construct(try global(env, "Headers"), .{});
+        const append = try headers.get("append");
+        var lines = std.mem.splitSequence(u8, self.raw[0..self.header_end], "\r\n");
+        _ = lines.next(); // the status line
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            _ = try append.call(headers, .{ std.mem.trim(u8, line[0..colon], " "), std.mem.trim(u8, line[colon + 1 ..], " ") });
+        }
+        const init = try newObject(env);
+        try init.set("status", self.status);
+        try init.set("headers", headers);
+        const body = self.raw[@min(self.header_end + 4, self.raw.len)..];
+        return (try construct(try global(env, "Response"), .{ body, init })).raw;
+    }
+};
+
+/// A minimal `fetch`: an HTTP/1.0 GET of a plain `http://<ipv4>:<port>/...`
+/// URL on the thread pool (napi-rs's example fetches with its HTTP client).
+/// Only what napi-rs's async-exit test needs.
+pub fn fetch(url: []const u8, options: ?Value) napi.Async(FetchedResponse) {
+    _ = options;
+    return .spawn(fetchWork, .{url});
+}
+
+fn fetchWork(alloc: Allocator, url: []const u8) !FetchedResponse {
+    const rest = if (std.mem.startsWith(u8, url, "http://")) url["http://".len..] else return error.UnsupportedUrl;
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = rest[0..slash];
+    const path = if (slash == rest.len) "/" else rest[slash..];
+    const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.UnsupportedUrl;
+    const port = try std.fmt.parseInt(u16, authority[colon + 1 ..], 10);
+    const address = try std.Io.net.IpAddress.parse(authority[0..colon], port);
+
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var write_buffer: [512]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("GET {s} HTTP/1.0\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ path, authority });
+    try writer.interface.flush();
+
+    var read_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const raw = try reader.interface.allocRemaining(alloc, .limited(1 << 20));
+    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
+    var status_line = std.mem.tokenizeScalar(u8, raw[0 .. std.mem.indexOf(u8, raw, "\r\n") orelse header_end], ' ');
+    _ = status_line.next();
+    const status = try std.fmt.parseInt(u16, status_line.next() orelse return error.BadResponse, 10);
+    return .{ .raw = raw, .status = status, .header_end = header_end };
+}
