@@ -5,6 +5,15 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- **A finite number past the `f32` range silently became `Infinity`.**
+  `addon.echo(1e39)` for an `f32` (or `f16`) parameter now throws
+  `RangeError: ... does not fit in f32`, as out-of-range integers already
+  did. `NaN` and `±Infinity` still pass through unchanged.
+
 ## [1.12.1]
 
 ### Added

@@ -5,6 +5,7 @@ import type { Account, Color, Command, Event, Point, Rect, Shape } from 'basic'
 
 export const version: string = addon.VERSION
 export const total: number = addon.sum(1, 2)
+export const single: number = addon.echoF32(1.5)
 export const big: bigint = addon.factorial(20)
 export const greeting: string = addon.greet('zig')
 export const words: string[] = addon.splitWords('a b')

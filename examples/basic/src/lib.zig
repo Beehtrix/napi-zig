@@ -27,6 +27,12 @@ pub fn negate(value: bool) bool {
     return !value;
 }
 
+/// An `f32` parameter rounds to single precision; a finite number past the
+/// `f32` range is a `RangeError` instead of silently becoming `Infinity`.
+pub fn echoF32(value: f32) f32 {
+    return value;
+}
+
 /// 64-bit integers are JS numbers as long as they are safe integers.
 pub fn addU64(a: u64, b: u64) u64 {
     return a + b;

@@ -361,10 +361,16 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             return result;
         },
         .int => return intFromJs(T, env, value),
-        .float => {
+        .float => |info| {
             var result: f64 = 0;
             if (c.napi_get_value_double(env.raw, value, &result) != .ok) return mismatch(env, value, "number");
-            return @floatCast(result);
+            const narrowed: T = @floatCast(result);
+            // Narrowing a finite double past the type's range gives Infinity.
+            // NaN and the infinities already are what they say, and pass.
+            if (info.bits < 64 and std.math.isFinite(result) and !std.math.isFinite(narrowed)) {
+                return env.throw(.range_error, "{d} does not fit in " ++ @typeName(T), .{result});
+            }
+            return narrowed;
         },
         .optional => |o| {
             const t = try env.typeOf(value);

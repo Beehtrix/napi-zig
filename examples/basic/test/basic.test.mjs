@@ -36,6 +36,22 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.average([1, 'x']), TypeError)
   })
 
+  test('f32 parameters round, and a finite overflow is a RangeError', () => {
+    assert.equal(addon.echoF32(1.5), 1.5)
+    assert.equal(addon.echoF32(0.1), Math.fround(0.1))
+    // The largest f32, and values that round down to it, still fit.
+    assert.equal(addon.echoF32(3.4028234663852886e38), 3.4028234663852886e38)
+    assert.equal(addon.echoF32(-3.4028234663852886e38), -3.4028234663852886e38)
+    assert.throws(() => addon.echoF32(1e39), { name: 'RangeError', message: /does not fit in f32/ })
+    assert.throws(() => addon.echoF32(-1e39), { name: 'RangeError', message: /does not fit in f32/ })
+    assert.throws(() => addon.echoF32(Number.MAX_VALUE), { name: 'RangeError', message: /does not fit in f32/ })
+    // NaN and the infinities already are what they say.
+    assert.equal(addon.echoF32(Infinity), Infinity)
+    assert.equal(addon.echoF32(-Infinity), -Infinity)
+    assert.ok(Number.isNaN(addon.echoF32(NaN)))
+    assert.throws(() => addon.echoF32('1'), { name: 'TypeError', message: /expected number, got string/ })
+  })
+
   test('bool', () => {
     assert.equal(addon.negate(true), false)
     assert.throws(() => addon.negate(1), { name: 'TypeError', message: /expected boolean, got number/ })
