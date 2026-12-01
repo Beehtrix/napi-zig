@@ -32,6 +32,10 @@ pub fn addU64(a: u64, b: u64) u64 {
     return a + b;
 }
 
+pub fn halveI64(value: i64) i64 {
+    return @divTrunc(value, 2);
+}
+
 pub fn factorial(n: u32) u128 {
     var result: u128 = 1;
     var i: u128 = 2;

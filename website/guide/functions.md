@@ -22,7 +22,7 @@ pub fn average(values: []const f64) f64 {
 addon.sum(2, 3)               // 5
 addon.average([1, 2, 3, 4])   // 2.5
 addon.sum('1', 2)             // TypeError: expected number, got string
-addon.sum(1.5, 2)             // TypeError: expected an integer
+addon.sum(1.5, 2)             // TypeError: expected an integer, got 1.5
 addon.sum(2 ** 31, 0)         // RangeError: 2147483648 does not fit in i32
 addon.sum(1)                  // TypeError (missing argument)
 ```
@@ -81,7 +81,11 @@ addon.bigTimesTwo(-(2n ** 40n)) // -2199023255552n
 ```
 
 `i64` / `u64` / `isize` / `usize` are `number`s and must be safe integers;
-use `i128`, `u128` or `napi.BigInt(i64 | u64)` when you need `bigint`.
+use `i128`, `u128` or `napi.BigInt(i64 | u64)` when you need `bigint`. As
+parameters they also take a `bigint`, which is exact; a `number` beyond
+`Number.MAX_SAFE_INTEGER` is refused with a `RangeError` (`9007199254740992
+is not a safe integer; pass a bigint`), since it may not be the integer
+that was meant. A fraction, `NaN` or an infinity is a `TypeError`.
 
 ## Strings, slices, arrays and tuples
 

@@ -148,7 +148,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | Zig | JavaScript / TypeScript |
 | --- | --- |
 | `i8`..`i32`, `u8`..`u32`, `f32`, `f64` | `number` (kiểm tra số nguyên và khoảng giá trị) |
-| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer; nhận cả `bigint` đầu vào) |
+| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer, nếu không: `RangeError`; nhận cả `bigint` đầu vào) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool`, `void` | `boolean`, `undefined` |
 | `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |

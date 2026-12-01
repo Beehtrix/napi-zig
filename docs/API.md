@@ -130,8 +130,9 @@ WebAssembly targets (`wasm32-wasi` through emnapi, and
 
 The table in [ARCHITECTURE.md](../ARCHITECTURE.md#type-mapping) is the
 contract: the JS/TypeScript type each Zig type maps to, including the error
-behaviour (`TypeError` for wrong types, `RangeError` for out-of-range
-numbers, `err.code` = Zig error name for error unions). From 1.13 the
+behaviour (`TypeError` for wrong types and non-integers, `RangeError` for
+out-of-range numbers, integers beyond the safe range included (#19),
+`err.code` = Zig error name for error unions). From 1.13 the
 message of a `TypeError` or `RangeError` thrown while converting a value
 nested in an argument starts with the path to it - `lines[1].at.x:
 expected number, got string`: `[i]` for an element of an array, slice or

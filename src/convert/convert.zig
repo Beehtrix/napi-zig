@@ -710,13 +710,24 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
     return env.throw(.type_error, "expected number, got {s}", .{typeName(t)});
 }
 
+/// A JS number as an integer: a `TypeError` when it is not an integer
+/// (a fraction, NaN, an infinity), a `RangeError` when it is one but out
+/// of range - beyond `T`, or beyond the safe integers, where the number
+/// may not be the integer that was meant (#19).
 fn intFromDouble(comptime T: type, env: Env, double: f64) Error!T {
-    if (!(double == @trunc(double)) or @abs(double) > max_safe_integer) {
+    if (!(double == @trunc(double)) or std.math.isInf(double)) {
         return env.throw(.type_error, "expected an integer, got {d}", .{double});
     }
-    const min: f64 = @floatFromInt(std.math.minInt(T));
+    const min: f64 = @floatFromInt(@max(std.math.minInt(T), -max_safe_integer));
     const max: f64 = @floatFromInt(@min(std.math.maxInt(T), max_safe_integer));
     if (double < min or double > max) {
+        @branchHint(.cold);
+        // (Both bounds are exact: powers of two, or zero.)
+        const fits = double >= @as(f64, @floatFromInt(std.math.minInt(T))) and
+            double < @as(f64, @floatFromInt(@as(comptime_int, std.math.maxInt(T)) + 1));
+        // (Only an integer wider than 53 bits fits then, and those also
+        // take a bigint, which is exact.)
+        if (fits) return env.throw(.range_error, "{d} is not a safe integer; pass a bigint", .{double});
         return env.throw(.range_error, "{d} does not fit in " ++ @typeName(T), .{double});
     }
     return @intFromFloat(double);

@@ -48,6 +48,26 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.addU64(Number.MAX_SAFE_INTEGER, 1), { name: 'RangeError', message: /not a safe integer/ })
   })
 
+  test('an integer that is not safe is a RangeError, a fraction a TypeError (#19)', () => {
+    assert.equal(addon.halveI64(Number.MAX_SAFE_INTEGER - 1), (Number.MAX_SAFE_INTEGER - 1) / 2)
+    assert.equal(addon.halveI64(-Number.MAX_SAFE_INTEGER + 1), (-Number.MAX_SAFE_INTEGER + 1) / 2)
+    assert.equal(addon.halveI64(2n ** 53n), 2 ** 52)
+    const unsafe = (n) => ({ name: 'RangeError', message: `${n} is not a safe integer; pass a bigint` })
+    assert.throws(() => addon.halveI64(2 ** 53), unsafe('9007199254740992'))
+    assert.throws(() => addon.halveI64(-(2 ** 53)), unsafe('-9007199254740992'))
+    assert.throws(() => addon.halveI64(2 ** 60), unsafe(String(2 ** 60)))
+    assert.throws(() => addon.addU64(2 ** 53, 0), unsafe('9007199254740992'))
+    assert.throws(() => addon.halveI64(1.5), { name: 'TypeError', message: 'expected an integer, got 1.5' })
+    assert.throws(() => addon.halveI64(Infinity), TypeError)
+    assert.throws(() => addon.halveI64(NaN), TypeError)
+    // Out of range of the type itself.
+    assert.throws(() => addon.halveI64(2 ** 64), { name: 'RangeError', message: /does not fit in i64$/ })
+    assert.throws(() => addon.addU64(-(2 ** 53), 0), { name: 'RangeError', message: '-9007199254740992 does not fit in u64' })
+    assert.throws(() => addon.sum(2 ** 53, 0), { name: 'RangeError', message: '9007199254740992 does not fit in i32' })
+    assert.throws(() => addon.sum(-(2 ** 53), 0), { name: 'RangeError', message: '-9007199254740992 does not fit in i32' })
+    assert.throws(() => addon.sum(1.5, 0), { name: 'TypeError', message: 'expected an integer, got 1.5' })
+  })
+
   test('u128 and BigInt wrappers map to bigint', () => {
     assert.equal(addon.factorial(5), 120n)
     assert.equal(addon.factorial(30), 265252859812191058636308480000000n)

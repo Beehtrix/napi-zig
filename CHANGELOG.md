@@ -28,6 +28,17 @@ what the version number covers.
   type error. Like a `[N]T`, a tuple now takes an array of exactly its
   length, else `TypeError: expected an array of length 2, got length 3`.
 
+### Changed
+
+- **An integer that is not safe is a `RangeError`** (#19). An integer
+  parameter given a `number` beyond `Number.MAX_SAFE_INTEGER` (`2 ** 53`
+  for an `i64`) threw `TypeError: expected an integer`, although the
+  value is an integer. It now throws a `RangeError`: `9007199254740992 is
+  not a safe integer; pass a bigint` where the type could hold it (a
+  64-bit integer, which also takes a `bigint`), else `... does not fit in
+  i32` like any other value out of range. A fraction, `NaN` or an
+  infinity is still a `TypeError` (`expected an integer, got 1.5`).
+
 ## [1.13.0]
 
 ### Fixed

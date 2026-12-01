@@ -497,7 +497,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | Zig | JS / TypeScript |
 | --- | --- |
 | `i8..i32`, `u8..u32`, `f32`, `f64` | `number` |
-| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer; BigInt accepted as input) |
+| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer, else `RangeError`; BigInt accepted as input) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool` / `void` | `boolean` / `undefined` (`void`) |
 | `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
