@@ -9,7 +9,7 @@ code is organised and why.
 | Tool | Version | Needed for |
 | --- | --- | --- |
 | [Zig](https://ziglang.org/download/) | **0.17.1** (0.17.x) | everything |
-| [Node.js](https://nodejs.org) | 20 or 22 | end-to-end tests, CLI |
+| [Node.js](https://nodejs.org) | 20 or 22 (what CI runs; addons and the CLI support >= 18.17) | end-to-end tests, CLI |
 | Python 3 | any recent | only to regenerate `src/sys/sys.zig` wrappers |
 | Rust / cargo | optional | only for the napi-rs column of the benchmarks |
 

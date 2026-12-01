@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
-import { crc32 } from 'node:zlib'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -26,6 +25,19 @@ const DEFAULT_TARGETS = [
 export function zigName(name) {
   const ident = name.replace(/^@[^/]+\//, '').replace(/[^A-Za-z0-9_]/g, '_')
   return /^[0-9]/.test(ident) ? `_${ident}` : ident
+}
+
+/**
+ * CRC-32 (IEEE, as zlib and Zig compute it) of a string's UTF-8 bytes.
+ * (`zlib.crc32` needs Node.js 20.15 / 22.2; the CLI runs on 18.17.)
+ */
+export function crc32(text) {
+  let crc = 0xffffffff
+  for (const byte of Buffer.from(text, 'utf8')) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1))
+  }
+  return (crc ^ 0xffffffff) >>> 0
 }
 
 /**

@@ -5,7 +5,8 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fingerprint, zigName } from '../lib/new.mjs'
+import * as zlib from 'node:zlib'
+import { crc32, fingerprint, zigName } from '../lib/new.mjs'
 import { buildsNative, optimizeMode, zigBuildArgs } from '../lib/build.mjs'
 import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
@@ -26,6 +27,19 @@ describe('helpers', () => {
     assert.equal(zigName('my-addon'), 'my_addon')
     assert.equal(zigName('@scope/my.addon'), 'my_addon')
     assert.equal(zigName('7zip'), '_7zip')
+  })
+
+  test('crc32 needs no zlib.crc32 (Node.js < 20.15)', () => {
+    assert.equal(crc32(''), 0)
+    assert.equal(crc32('123456789'), 0xcbf43926)
+    assert.equal(crc32('napi'), 0xa8f95e31)
+    for (const text of ['hello-zig', 'my_addon', 'ünïcode-名前', 'x'.repeat(1000)]) {
+      if (zlib.crc32) assert.equal(crc32(text), zlib.crc32(text), text)
+    }
+    // No module of the CLI may need a newer Node.js than engines.node says.
+    for (const file of readdirSync(join(here, '..', 'lib')).map((f) => join(here, '..', 'lib', f)).concat(cli)) {
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /import \{[^}]*\bcrc32\b[^}]*\} from 'node:zlib'/, file)
+    }
   })
 
   test('fingerprint embeds the CRC-32 of the name', () => {
