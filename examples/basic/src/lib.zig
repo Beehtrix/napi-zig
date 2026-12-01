@@ -316,6 +316,12 @@ pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u
     return f.callAlloc(alloc, .{"hello from zig"});
 }
 
+/// `array.length` through `napi.Value` (any other value fails the
+/// Node-API call, which reports its own message).
+pub fn arrayLength(value: napi.Value) !u32 {
+    return value.len();
+}
+
 /// A callback returning a type that allocates (`napi.Record`) goes through
 /// `callAlloc`; `call` would not compile.
 pub fn sumScores(alloc: std.mem.Allocator, f: napi.Function(fn () napi.Record(i32))) !i64 {

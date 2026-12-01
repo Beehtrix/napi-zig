@@ -241,7 +241,7 @@ browser entries the CLI generates for them.
 | Single-threaded `wasm32-wasi` | no `std.Thread`, `Async`, `ThreadsafeFunction`, `spawnDetached`, `spawnOnPool` or streams; use the threaded target |
 | Threaded pool | `Async`, `spawnOnPool` jobs and stream steps run on napi-zig's own bounded pool (`pub const napi_wasm_pool_size`, default 4), not emnapi's |
 | Buffers are copies | emnapi gives native code a copy of a JS buffer's contents in wasm memory; what a call writes into a `Buffer` / `ArrayBuffer` / `TypedArray` argument is copied back when it returns (from 1.5), but not later writes on either side |
-| Error messages | `napi_get_last_error_info` and `napi_get_node_version` are C functions of emnapi that a Zig build does not link: a failed call reports its status (`Node-API call failed (napi_invalid_arg)`) |
+| Error messages | `napi_get_last_error_info` and `napi_get_node_version` are C functions of emnapi that a Zig build does not link: a failed call reports Node.js's text for its status, and the status (`Invalid argument (napi_invalid_arg)`; before 1.12.1 `Node-API call failed (napi_invalid_arg)`). Native builds report the host's own message (`An array was expected`) |
 | Function names | emnapi only accepts identifiers as function names (`[Symbol.iterator]` functions are anonymous there) |
 | `napi.WeakRef` | a JS `WeakRef` underneath: `deref()` keeps the target alive at least until the end of the current job |
 | Instances | each `load()` is an instance with its own memory; a worker that loads the addon shares no Zig globals with the main thread |

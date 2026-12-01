@@ -53,7 +53,8 @@ describe('numbers and booleans', () => {
     assert.equal(addon.factorial(30), 265252859812191058636308480000000n)
     assert.equal(addon.bigTimesTwo(-(2n ** 40n)), -(2n ** 41n))
     assert.throws(() => addon.bigTimesTwo(2n ** 70n), RangeError)
-    assert.throws(() => addon.bigTimesTwo(1), TypeError)
+    // Node-API's own message for the failed call (1.12.1: was "Node-API call failed").
+    assert.throws(() => addon.bigTimesTwo(1), { name: 'TypeError', message: /^A bigint was expected/ })
   })
 })
 
@@ -241,6 +242,12 @@ describe('raw values and callbacks', () => {
     assert.equal(addon.sumScores(() => many), 780)
     assert.equal(addon.sumScores(() => ({})), 0)
     assert.equal(addon.bigFromCallback(() => 2n ** 60n), 2n ** 60n)
+  })
+
+  test('failed Node-API calls report the host\'s message', () => {
+    assert.equal(addon.arrayLength([1, 2, 3]), 3)
+    assert.throws(() => addon.arrayLength({}), { name: 'TypeError', message: /^An array was expected/ })
+    assert.throws(() => addon.arrayLength(5), { name: 'TypeError', message: /^An array was expected/ })
   })
 
   test('exceptions thrown by callbacks propagate unchanged', () => {

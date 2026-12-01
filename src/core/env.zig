@@ -19,20 +19,28 @@ pub const Env = struct {
     /// describing the failure unless one is already pending.
     pub fn check(env: Env, status: c.napi_status) error{PendingException}!void {
         if (status == .ok) return;
+        // Read what went wrong first: `napi_is_exception_pending` (like
+        // most Node-API calls) clears the last error info.
+        const missing = c.takeMissingCall();
+        var buf: [256]u8 = undefined;
+        var msg: [:0]const u8 = statusMessage(status);
+        if (comptime !@import("builtin").cpu.arch.isWasm()) {
+            // (emnapi implements napi_get_last_error_info in C, which a
+            // pure Zig build does not link: wasm names the status instead.)
+            var info: ?*const c.napi_extended_error_info = null;
+            if (missing == null and c.isAvailable("napi_get_last_error_info") and c.napi_get_last_error_info(env.raw, &info) == .ok) {
+                if (info) |i| if (i.error_message) |text| {
+                    const len = @min(std.mem.len(text), buf.len - 1);
+                    @memcpy(buf[0..len], text[0..len]);
+                    buf[len] = 0;
+                    msg = buf[0..len :0];
+                };
+            }
+        }
         if (!env.isExceptionPending()) {
             // Dynamic host binding: was this a function the host lacks?
-            if (c.takeMissingCall()) |name| {
+            if (missing) |name| {
                 return env.throw(.@"error", "the Node-API function '{s}' is not available in this host", .{name});
-            }
-            var msg: [*:0]const u8 = "Node-API call failed";
-            if (comptime @import("builtin").cpu.arch.isWasm()) {
-                // emnapi implements napi_get_last_error_info in C, which a
-                // pure Zig build does not link: name the status instead.
-                msg = statusMessage(status);
-            } else {
-                var info: ?*const c.napi_extended_error_info = null;
-                _ = c.napi_get_last_error_info(env.raw, &info);
-                if (info) |i| msg = i.error_message orelse msg;
             }
             _ = switch (status) {
                 .object_expected,
@@ -45,17 +53,52 @@ pub const Env = struct {
                 .bigint_expected,
                 .date_expected,
                 .arraybuffer_expected,
-                => c.napi_throw_type_error(env.raw, null, msg),
-                else => c.napi_throw_error(env.raw, null, msg),
+                .detachable_arraybuffer_expected,
+                => c.napi_throw_type_error(env.raw, null, msg.ptr),
+                else => c.napi_throw_error(env.raw, null, msg.ptr),
             };
         }
         return error.PendingException;
     }
 
-    /// "Node-API call failed (napi_<status>)".
-    fn statusMessage(status: c.napi_status) [*:0]const u8 {
+    /// Node.js's text for a status, used where the host gives none; on
+    /// WebAssembly followed by the status name, e.g. "An array was
+    /// expected (napi_array_expected)".
+    fn statusMessage(status: c.napi_status) [:0]const u8 {
         switch (status) {
-            inline else => |tag| return "Node-API call failed (napi_" ++ @tagName(tag) ++ ")",
+            inline else => |tag| {
+                const text = comptime switch (tag) {
+                    .ok => "No error",
+                    .invalid_arg => "Invalid argument",
+                    .object_expected => "An object was expected",
+                    .string_expected => "A string was expected",
+                    .name_expected => "A string or symbol was expected",
+                    .function_expected => "A function was expected",
+                    .number_expected => "A number was expected",
+                    .boolean_expected => "A boolean was expected",
+                    .array_expected => "An array was expected",
+                    .generic_failure => "Unknown failure",
+                    .pending_exception => "An exception is pending",
+                    .cancelled => "The async work item was cancelled",
+                    .escape_called_twice => "napi_escape_handle already called on scope",
+                    .handle_scope_mismatch => "Invalid handle scope usage",
+                    .callback_scope_mismatch => "Invalid callback scope usage",
+                    .queue_full => "Thread-safe function queue is full",
+                    .closing => "Thread-safe function handle is closing",
+                    .bigint_expected => "A bigint was expected",
+                    .date_expected => "A date was expected",
+                    .arraybuffer_expected => "An arraybuffer was expected",
+                    .detachable_arraybuffer_expected => "A detachable arraybuffer was expected",
+                    .would_deadlock => "Main thread would deadlock",
+                    .no_external_buffers_allowed => "External buffers are not allowed",
+                    .cannot_run_js => "Cannot run JavaScript",
+                    _ => unreachable,
+                };
+                return if (comptime @import("builtin").cpu.arch.isWasm())
+                    text ++ " (napi_" ++ @tagName(tag) ++ ")"
+                else
+                    text;
+            },
             _ => return "Node-API call failed",
         }
     }
