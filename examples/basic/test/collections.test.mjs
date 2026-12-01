@@ -20,6 +20,23 @@ describe('Date, Record, Map', () => {
     assert.throws(() => addon.sumRecord(null), { name: 'TypeError', message: /expected an object/ })
   })
 
+  test('Record reads own enumerable string keys only (#16)', () => {
+    const proto = { inherited: 100 }
+    const scores = Object.create(proto)
+    scores.own = 2
+    Object.defineProperty(scores, 'hidden', { value: 1000, enumerable: false })
+    scores[Symbol('skipped')] = 10000
+    scores[7] = 3
+    assert.equal(addon.sumRecord(scores), 5)
+    // A key the prototype also has is read once, with the own value.
+    const shadow = Object.create({ own: 100 })
+    shadow.own = 1
+    assert.equal(addon.sumRecord(shadow), 1)
+    assert.equal(addon.sumRecord(Object.create({ a: 1 })), 0)
+    // An inherited value that would not convert is never looked at.
+    assert.equal(addon.sumRecord(Object.assign(Object.create({ bad: 'x' }), { good: 1 })), 1)
+  })
+
   test('Map<K, V>', () => {
     const inverted = addon.invertMap(new Map([['one', 1], ['two', 2]]))
     assert.ok(inverted instanceof Map)

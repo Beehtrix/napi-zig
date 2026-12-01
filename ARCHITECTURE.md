@@ -512,7 +512,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |
 | `napi.Date` | `Date` |
-| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` / `Map<K, V>` |
+| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` (as input: the object's own enumerable string keys, as `Object.keys` lists them) / `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (as input: any thenable or value) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |

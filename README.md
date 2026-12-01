@@ -164,7 +164,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
 | `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
 | `napi.Date` | `Date` |
-| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>`, `Map<K, V>` |
+| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>` (chỉ đọc key chuỗi enumerable của chính object, như `Object.keys`; bỏ qua key kế thừa), `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool; `read_ahead` để đọc trước có giới hạn) |

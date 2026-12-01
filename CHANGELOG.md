@@ -5,6 +5,17 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- **`napi.Record` read inherited keys** (#16). Converting an object to a
+  `napi.Record(T)` listed its keys with `napi_get_property_names`, which
+  walks the prototype chain, so `Object.create({ inherited: 1 })` gave a
+  record with an `inherited` entry (and a value there that did not convert
+  failed the call). Only the object's own enumerable string keys are read
+  now, as documented - what `Object.keys` lists.
+
 ## [1.13.0]
 
 ### Fixed

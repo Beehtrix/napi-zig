@@ -197,6 +197,9 @@ export declare function sumRecord(scores: Record<string, number>): number
 export declare function invertMap(map: Map<string, number>): Map<number, string>
 ```
 
+A `napi.Record` reads the object's own enumerable string keys - what
+`Object.keys` lists. Inherited keys and symbols are left out.
+
 ## Callbacks
 
 `napi.Function(fn (...) R)` is a typed handle to a JS function. Calling it
