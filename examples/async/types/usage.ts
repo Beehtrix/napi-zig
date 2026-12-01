@@ -40,6 +40,17 @@ export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)
 
 // Read-ahead
 export const counted: AsyncIterableIterator<number> = addon.countTo(10, 4)
+// A ReadableStream made in Zig (napi.ReadableStream, 1.11)
+export const countStream: ReadableStream<number> = addon.countStream(10, 2)
+export const lazyStream: ReadableStream<number> = addon.countStream(10)
+export const byteStream: ReadableStream<Uint8Array> = addon.upperStream('abc', 1)
+export const subclassStream: ReadableStream<number> = addon.countStreamOf(ReadableStream, 3)
+export const feedStream: ReadableStream<string> = new addon.Feed().stream(0)
+// @ts-expect-error items are numbers
+export const wrongStream: ReadableStream<string> = addon.countStream(3)
+// @ts-expect-error a class is expected
+addon.countStreamOf({}, 3)
+
 addon.countdownPooled(2, (remaining: number, label: string) => void [remaining, label])
 
 // Sink: a WritableStream of bytes

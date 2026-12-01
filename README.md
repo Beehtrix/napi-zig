@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.11.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.11.0
 ```
 
 `build.zig`:
@@ -513,6 +513,28 @@ reject đúng với lý do đó - kể cả khi nó trả lỗi riêng vì `abor
 thay vì một lỗi `Aborted` chung chung. Ở duplex đồng thời, `writer.abort()`
 huỷ stream ngay cả khi một `write` đang chặn (trước đây phải đợi write xong).
 
+**Tạo `ReadableStream` của JS từ Zig (1.11).** `napi.ReadableStream(Iter)`
+nhận đúng `Iter` của `AsyncIterator` (`next` chạy trên thread pool, có thể
+dùng `napi.Poll`) và trả về một `ReadableStream<Item>` dựng thẳng bằng
+`new ReadableStream({ pull, cancel }, { highWaterMark })` - không cần
+`ReadableStream.from`, nên chạy cả trên Node.js 20. Stream tự kéo: mỗi lần
+hàng đợi ít hơn `high_water_mark` (mặc định 1; 0: chỉ khi có `read()` đang
+chờ) thì chạy một bước, nên reader chậm giữ nhà sản xuất lại mà không giữ
+thread nào. `null` đóng stream, lỗi Zig làm stream lỗi (`read()` reject với
+đúng lỗi đó), `cancel` kết thúc vòng lặp như `return()`; stream đã kết thúc
+thả iterator ra để `deinit` chạy khi nó bị thu gom. `.class` dựng một lớp
+`ReadableStream` khác (polyfill, lớp con).
+
+```zig
+pub fn lines(path: []const u8) !napi.ReadableStream(Lines) {
+    return .{ .state = .{ .file = try open(path) }, .high_water_mark = 4 };
+}
+```
+
+```js
+await addon.lines('big.log').pipeTo(destination)
+```
+
 **Đọc `ReadableStream` của JS (1.9; ổn định từ 1.10).** Tham số
 `napi.ReadableStreamReader(T)` khoá stream (`getReader()`), rồi
 `reader.next(alloc, waker)` - trong hàm work của một `napi.Async` dùng
@@ -876,10 +898,11 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (của 1.10: `napi_union`, `napi_members` cho object thường,
-stack của nơi gọi trong lỗi `napi.Async`, `napi.defineClass` /
-`napi.defineProperties` / `napi.Property` / `napi.bind`, `napi_init`;
-`napi-sys`, API typegen). Từ 1.10 `napi.ReadableStreamReader`, namespace,
+**thử nghiệm** (của 1.11: `napi.ReadableStream`; `napi-sys`, API typegen).
+Từ 1.11 `napi_union`, `napi_members` cho object thường, stack của nơi gọi
+trong lỗi `napi.Async`, `napi.defineClass` / `napi.defineProperties` /
+`napi.Property` / `napi.bind` và `napi_init` là ổn định; từ 1.10
+`napi.ReadableStreamReader`, namespace,
 `napi_constructor = false` và kết quả của `ThreadsafeFunction` là ổn định; từ
 1.9 `napi.Outcome`, `napi.Captured`, `napi_members` (cho class),
 `napi.External` và `napi.Waker` cho `spawnOnPool`.
@@ -907,7 +930,9 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   mặc định 4) - hoặc dùng `napi.Poll` để chờ mà không giữ thread. Task `Async` đang chờ
   (`.pending`) cũng giữ process sống tới khi được wake hoặc bị abort. Bước đang chờ (chặn hay `.pending`) giữ stream
   và cả process sống (như socket đang đọc) - hãy `close`/`cancel`/`abort`/`return()` thay vì bỏ
-  mặc (riêng bước đọc trước của `AsyncIterator` không ai chờ thì kết thúc khi iterator bị thu gom).
+  mặc (riêng bước đọc trước của `AsyncIterator` không ai chờ thì kết thúc khi iterator bị thu gom;
+  với `napi.ReadableStream`, lần kéo trước theo `highWaterMark` cũng là một bước đang chờ, nên hãy
+  `cancel` stream thay vì bỏ mặc).
 - `Sink` có bước chặn (không `napi.Poll`): `writer.abort()` chờ `write` đang chạy xong rồi mới
   gọi `abort` (như mọi `WritableStream`).
 - Gói wasm cài trên mọi nền tảng (kể cả nơi đã có binary native) nên tăng dung lượng cài đặt;
@@ -937,6 +962,18 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.11: tạo `ReadableStream` của JS từ Zig
+(`napi.ReadableStream(Iter)`: stream kéo dữ liệu từ một `AsyncIterator`,
+backpressure theo `highWaterMark`, `cancel`, lỗi, `napi.Poll`, lớp
+`ReadableStream` tuỳ chọn; dựng trực tiếp nên chạy cả trên Node.js 20); phần
+mới của 1.10 (`napi_union`, `napi_members` cho object thường, stack của nơi
+gọi, `napi.defineClass`/`napi.defineProperties`/`napi.bind`, `napi_init`) lên
+mức ổn định. Bộ test của napi-rs qua từ 209 lên 214 test (các test
+`createReadableStream*`, `Option<T>` của strict, tham chiếu khi nạp addon hai
+lần); các file strict, multi-env, async-task-settle được phân loại từng test
+(phần lớn kiểm tra nội bộ hay câu báo lỗi của napi-rs), nên số test chưa port
+giảm từ 87 còn 30.
 
 Đã xong trong 1.10: union có tag tuỳ chọn và field phẳng (`napi_union`);
 `napi_members` cho object thường (đổi tên, writable/enumerable/configurable);
@@ -1010,11 +1047,11 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa phần mới của 1.10 lên mức ổn định sau một chu kỳ release CI xanh.
-- Phần còn lại của bộ test napi-rs chưa được port (xem
-  [examples/napi-rs-compat](examples/napi-rs-compat/README.md)): tạo
-  `ReadableStream` của JS từ Zig (hôm nay: `AsyncIterator` + `ReadableStream.from`),
-  generator class, strict mode, nhiều env, settle của `AsyncTask`.
+- Đưa `napi.ReadableStream` lên mức ổn định sau một chu kỳ release CI xanh.
+- Generator class (instance là iterator, kế thừa `Iterator.prototype`, có
+  `next`/`return`/`throw`, cả bản async) - phần lớn số test napi-rs còn chưa
+  port (xem [examples/napi-rs-compat](examples/napi-rs-compat/README.md));
+  `throw()` cho `AsyncIterator`; `fetch` (HTTP client) của `async-exit`.
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
 - Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
@@ -1066,7 +1103,10 @@ reflects over the root file's `pub` declarations at comptime:
   **`napi.ReadableStreamReader(T)`** (1.9) reads a JS `ReadableStream`
   handed in, a chunk at a time, from a polling `napi.Async` task - no
   thread waits for JS, the stream's own error comes back as itself, and
-  `cancel` / `cancelNow` end it at once,
+  `cancel` / `cancelNow` end it at once; **`napi.ReadableStream(Iter)`**
+  (1.11) goes the other way: an async iterator's producer handed to JS as
+  a `ReadableStream` that pulls it, with the stream's `highWaterMark` as
+  backpressure (built with `new ReadableStream`, so Node.js 20 too),
 - structs marked `pub const napi_namespace = true;` (1.9) become nested
   objects (`export declare namespace` in the `.d.ts`; a namespace can also
   be a function),
@@ -1093,7 +1133,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.11.0
 npm install && npm run build && npm test
 ```
 
@@ -1159,7 +1199,18 @@ are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.10: tagged unions with a custom tag and flattened
+**Roadmap.** Done in 1.11: creating a JS `ReadableStream` from Zig
+(`napi.ReadableStream(Iter)`: the stream pulls an async iterator's
+producer, with `highWaterMark` backpressure, cancel, errors, `napi.Poll`
+steps and an optional `ReadableStream` class; constructed directly, so it
+works on Node.js 20); the 1.10 additions (`napi_union`, `napi_members` for
+plain objects, the caller's stack, `napi.defineClass` /
+`napi.defineProperties` / `napi.bind`, `napi_init`) are stable. napi-rs's
+tests now pass 214 (from 209: `createReadableStream*`, strict's
+`Option<T>`, references across two loads of the addon); the strict,
+multi-env and async-task-settle files are classified test by test (most
+assert napi-rs internals or error texts), so the tests not ported went
+from 87 to 30. Done in 1.10: tagged unions with a custom tag and flattened
 payload fields (`napi_union`); `napi_members` for plain objects (renames,
 writable / enumerable / configurable); async rejections with the caller's
 stack; classes and properties defined at run time from bound functions
@@ -1212,12 +1263,13 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote the 1.10
-additions after a release of green CI; port the rest of the napi-rs suite
-(see [its README](examples/napi-rs-compat/README.md)): creating a JS
-`ReadableStream` from Zig (today: an `AsyncIterator` and
-`ReadableStream.from`), generator classes, strict mode, multiple envs,
-`AsyncTask` settle modes; bundler tests
+`napi.Typed`, generic classes, static accessors. Next: promote
+`napi.ReadableStream` after a release of green CI; generator classes
+(instances that are iterators, inherit `Iterator.prototype` and have
+`next` / `return` / `throw`, async too) - most of the napi-rs tests still
+not ported (see [its README](examples/napi-rs-compat/README.md)) -,
+`throw()` for `AsyncIterator`, and the `fetch` (HTTP client) fixture of
+`async-exit`; bundler tests
 (Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
 esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
 need not write the waker bookkeeping.

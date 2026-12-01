@@ -129,7 +129,7 @@ Add a `CHANGELOG.md` entry under the next version.
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
    and move the `CHANGELOG.md` entries under the new version; merge that to
    `main`.
-2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.10.0`). It
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.11.0`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
    token: the package's npm settings trust `release.yml` of this repository).

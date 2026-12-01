@@ -3083,6 +3083,80 @@ pub fn queuedCancelAtTeardownOutcome(env: Env, ms: u32) !napi.Async(TeardownOutc
     return .spawn(waitQueued, .{ kept orelse return env.throw(.@"error", "no queued cancel kept", .{}), ms });
 }
 
+// --- strict.spec -------------------------------------------------------------------------------
+
+/// napi-rs `#[napi(strict)] fn validate_optional(Option<String>, Option<bool>)`:
+/// napi-zig validates every argument anyway.
+pub fn validateOptional(input1: ?[]const u8, input2: ?bool) bool {
+    return input1 != null or (input2 orelse false);
+}
+
+// --- creating a ReadableStream (napi.ReadableStream, 1.11) --------------------------------------
+// napi-rs `ReadableStream::create_with_stream_bytes` / `new` /
+// `with_stream_bytes_and_readable_stream_class` over a channel a thread
+// fills. Here the producer is the stream's own iterator, run on the pool
+// as the stream pulls.
+
+const Hellos = struct {
+    left: u32 = 100,
+
+    pub fn next(self: *Hellos) ?napi.Bytes {
+        if (self.left == 0) return null;
+        self.left -= 1;
+        return .{ .data = "hello" };
+    }
+};
+
+/// 100 chunks of `hello`.
+pub fn createReadableStream() napi.ReadableStream(Hellos) {
+    return .{ .state = .{} };
+}
+
+/// The same, built with the `ReadableStream` class given (a polyfill).
+pub fn createReadableStreamFromClass(readable_stream_class: napi.Typed(Value, "typeof ReadableStream")) napi.ReadableStream(Hellos) {
+    return .{ .state = .{}, .class = readable_stream_class.value };
+}
+
+const ErroringBytes = struct {
+    sent: bool = false,
+
+    pub fn next(self: *ErroringBytes) !?napi.Bytes {
+        if (self.sent) return error.boom;
+        self.sent = true;
+        return .{ .data = "partial" };
+    }
+};
+
+/// One chunk, then an error.
+pub fn createErroringReadableStream() napi.ReadableStream(ErroringBytes) {
+    return .{ .state = .{} };
+}
+
+pub const NestedMetadata = struct {
+    hello: []const u8 = "",
+};
+
+pub const StreamItem = struct {
+    something: NestedMetadata = .{},
+    name: []const u8 = "",
+    size: i32,
+};
+
+const StreamItems = struct {
+    size: i32 = 0,
+
+    pub fn next(self: *StreamItems) ?StreamItem {
+        if (self.size == 100) return null;
+        defer self.size += 1;
+        return .{ .size = self.size };
+    }
+};
+
+/// 100 `StreamItem` objects, `size` 0 to 99.
+pub fn createReadableStreamWithObject() napi.ReadableStream(StreamItems) {
+    return .{ .state = .{} };
+}
+
 // --- namespaces (napi_namespace, 1.9) ---------------------------------------------------------
 // napi-rs `#[napi] mod xxh3` / `#[napi(namespace = "a.b")]`.
 
