@@ -141,4 +141,5 @@ test {
     _ = @import("async/threadsafe_function.zig");
     _ = @import("async/waker.zig");
     _ = @import("binding/function.zig");
+    _ = @import("convert/utf8.zig");
 }
