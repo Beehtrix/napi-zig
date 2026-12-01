@@ -97,6 +97,28 @@ checks `wasm` from `load.mjs` and says why (load through `wasmLoaderPath`
 in workers and child processes). Features with a compile-time failure mode get
 a fixture in `tests/compile_errors/` and an entry in `build/dev.zig`.
 
+**Work on the documentation site.** <https://hunghg255.github.io/napi-zig/>
+is built with [VitePress](https://vitepress.dev) from `website/`, which has
+its own `package.json` (not part of the root one):
+
+```sh
+cd website
+npm ci
+npm run docs:dev       # live preview at http://localhost:5173/napi-zig/
+npm run docs:build     # what CI runs; fails on dead links
+npm run docs:preview   # serve the built site
+```
+
+The guide pages are `website/guide/*.md` (and `website/vi/` for the
+Vietnamese ones). The API reference, the changelog, this page, the
+benchmarks and the type mapping table are generated from `docs/API.md`,
+`CHANGELOG.md`, `CONTRIBUTING.md`, `bench/README.md` and `ARCHITECTURE.md`
+by `website/scripts/sync.mjs` on every build - edit those files, not the
+generated pages. Code in the guide should come from an example (whose
+tests cover it) or be compiled and run before it goes in.
+`.github/workflows/docs.yml` builds the site on pull requests that touch
+it and deploys it to GitHub Pages from `main`.
+
 **Change the public API.** [docs/API.md](docs/API.md) is the contract. Stable
 entries only change in a major release; new things start as experimental.
 Add a `CHANGELOG.md` entry under the next version.
