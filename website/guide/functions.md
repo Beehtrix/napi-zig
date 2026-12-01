@@ -22,14 +22,16 @@ pub fn average(values: []const f64) f64 {
 addon.sum(2, 3)               // 5
 addon.average([1, 2, 3, 4])   // 2.5
 addon.sum('1', 2)             // TypeError: expected number, got string
-addon.sum(1.5, 2)             // TypeError: expected an integer
+addon.sum(1.5, 2)             // TypeError: expected an integer, got 1.5
 addon.sum(2 ** 31, 0)         // RangeError: 2147483648 does not fit in i32
 addon.sum(1)                  // TypeError (missing argument)
 ```
 
 Arguments are always checked: integer parameters reject non-integers and
-out-of-range values instead of truncating them, and the error says what
-was expected. (Examples on this page come from
+out-of-range values instead of truncating them, an `f32` parameter refuses
+a finite number beyond its range (`RangeError: 1e39 does not fit in f32`)
+instead of turning it into `Infinity`, and the error says what was
+expected. (Examples on this page come from
 [`examples/basic`](https://github.com/hunghg255/napi-zig/tree/main/examples/basic),
 whose tests check them.)
 
@@ -81,12 +83,21 @@ addon.bigTimesTwo(-(2n ** 40n)) // -2199023255552n
 ```
 
 `i64` / `u64` / `isize` / `usize` are `number`s and must be safe integers;
-use `i128`, `u128` or `napi.BigInt(i64 | u64)` when you need `bigint`.
+use `i128`, `u128` or `napi.BigInt(i64 | u64)` when you need `bigint`. As
+parameters they also take a `bigint` (`number | bigint` in the `.d.ts`),
+which is exact; a `number` beyond
+`Number.MAX_SAFE_INTEGER` is refused with a `RangeError` (`9007199254740992
+is not a safe integer; pass a bigint`), since it may not be the integer
+that was meant. A fraction, `NaN` or an infinity is a `TypeError`.
 
 ## Strings, slices, arrays and tuples
 
-`[]const u8` is a UTF-8 string. A function that builds a new string asks for
-an allocator - see [Allocators & memory](/guide/memory):
+`[]const u8` is a UTF-8 string. (A `[:0]const u8` parameter is the same
+string, 0-terminated for C APIs; it refuses a string with a NUL character
+inside - `TypeError: string contains a NUL character` - which C would read
+only up to there, while `[]const u8` keeps it whole.) A function that
+builds a new string asks for an allocator - see
+[Allocators & memory](/guide/memory):
 
 ```zig
 /// Builds a greeting. The allocator is a per-call arena: the result is
@@ -126,10 +137,16 @@ addon.dot([1, 2, 3], [4, 5, 6]) // 32
 addon.dot([1, 2], [3, 4, 5])    // TypeError: the length is checked
 ```
 
+The length of a `[N]T` or a tuple must match exactly: a shorter or
+longer array throws `TypeError: expected an array of length 3, got length
+2`.
+
 ## Optionals
 
 `?T` is `T | null` and also accepts `undefined`; trailing optional
-parameters may be left out.
+parameters may be left out. A function type is parenthesized in a union
+or an array: `?napi.Function(fn (i32) i32)` is `((arg0: number) =>
+number) | null`.
 
 ```zig
 pub fn orDefault(value: ?i32, fallback: ?i32) i32 {
@@ -196,6 +213,14 @@ export declare function addDays(date: Date, days: number): Date
 export declare function sumRecord(scores: Record<string, number>): number
 export declare function invertMap(map: Map<string, number>): Map<number, string>
 ```
+
+A `napi.Date` is never an Invalid Date: `new Date(NaN)` as an argument
+throws `RangeError: invalid date` (for a `?napi.Date` too - only `null` and
+`undefined` are null), so `date.seconds()` always has a time to work with.
+A date made in Zig can be checked with `date.isValid()`.
+
+A `napi.Record` reads the object's own enumerable string keys - what
+`Object.keys` lists. Inherited keys and symbols are left out.
 
 ## Callbacks
 

@@ -95,7 +95,10 @@ comptime {
 ```
 
 Every `pub` declaration is exported; the `comptime` block at the end is what
-registers them.
+registers them. Without it the build stops with `error: napi-zig: src/lib.zig
+does not register the addon: add comptime { napi.module(@This()); }` - the
+addon would export nothing, and Node.js would only say "Module did not
+self-register".
 
 ## 3. Build
 
@@ -123,7 +126,7 @@ export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 /** Structs with pub fns become JS classes. */
 export declare class Counter {
-  constructor(start?: number | null)
+  constructor(start?: number | bigint | null)
   value: number
   inc(): number
 }

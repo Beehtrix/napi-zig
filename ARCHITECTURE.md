@@ -51,7 +51,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
 | `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
 | **`src/convert/`** | |
-| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. `atPath` (1.13): a nested conversion that failed prefixes the path to the value to its error. `discard` (1.13): releases what a value that will never reach JS owns. |
+| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. `atPath` (1.13): a nested conversion that failed prefixes the path to the value to its error. `discard` (1.13): releases what a value that will never reach JS owns. Arrays and slices longer than `handle_scope_chunk` (1024) elements are converted a chunk at a time, each chunk in a handle scope of its own (#36): into JS always, from JS when the element type holds no handles (`napi.Value`, `napi.Function` and other types with their own conversion keep theirs until the call returns). |
 | `convert/utf8.zig` | UTF-8 -> Latin-1 / UTF-16 transcoding (with validation) for `Env.createString`, which picks the form the engine copies fastest. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
 | `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
@@ -84,7 +84,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
 | `typegen/embed.zig` | Root of an object file compiled **for the target** that contains nothing but the model, as JSON between two markers. |
-| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations. |
+| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations; it fails the build when the root does not call `napi.module` (#24). |
 | **Roots** | |
 | `src/napi.zig` | The public API: re-exports of everything above. |
 | `src/wasm_threads_root.zig` | Root file placed in front of an addon in threaded wasm builds (installs the page allocator). |
@@ -169,7 +169,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
    (`typegen/embed.zig`: `napi` in typegen mode, nothing exported but one
    constant), and a host tool reads it straight out of the object's bytes.
    Nothing is linked or executed, and since only signatures are inspected,
-   no function body of the addon is analyzed.
+   no function body of the addon is analyzed. The same object tells
+   whether the root calls `napi.module(@This())`, which reflection cannot
+   see: in typegen mode `module` exports a second constant, a marker, and
+   the host tool stops the build with the fix when it is missing (#24) -
+   such an addon would export no entry point, and Node.js would say only
+   "Module did not self-register".
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads,
    and an image loaded twice in one thread has two sets of classes. Type
@@ -527,23 +532,23 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 
 | Zig | JS / TypeScript |
 | --- | --- |
-| `i8..i32`, `u8..u32`, `f32`, `f64` | `number` |
-| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer; BigInt accepted as input) |
+| `i8..i32`, `u8..u32`, `f32`, `f64` | `number` (integers: checked, `TypeError` for a fraction, `RangeError` out of range; `f32`: a finite number beyond its range is a `RangeError`, NaN and the infinities pass) |
+| `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer, else `RangeError`; BigInt accepted as input, so a parameter is `number \| bigint`) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool` / `void` | `boolean` / `undefined` (`void`) |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; as input, `[:0]const u8` refuses a string with a NUL inside: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (length checked) |
-| tuple `struct { A, B }` | `[A, B]` |
-| `?T` | `T \| null` (also accepts `undefined`) |
+| tuple `struct { A, B }` | `[A, B]` (length checked) |
+| `?T` | `T \| null` (also accepts `undefined`; a function type is parenthesized: `((arg0: A) => R) \| null`) |
 | plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |
 | `enum` | string union `'a' \| 'b'`; a non-exhaustive enum (`_`) adds `\| number`: its unnamed values cross as their integer, both ways (1.12.1) |
 | `union(enum)` | `{ type: 'a', value: A } \| ...`; with `napi_union = .{ .tag = "kind", .flatten = true }` (1.10) `{ kind: 'a', ...fields of A } \| ...` (payloads: plain structs or `void`) |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |
-| `napi.Date` | `Date` |
-| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` / `Map<K, V>` |
+| `napi.Date` | `Date` (an Invalid Date as input: `RangeError: invalid date`) |
+| `napi.Record(T)` / `napi.Map(K, V)` | `Record<string, T>` (as input: the object's own enumerable string keys, as `Object.keys` lists them) / `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (as input: any thenable or value) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |

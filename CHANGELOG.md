@@ -89,6 +89,26 @@ what the version number covers.
   failure of `npm view` stops before anything is uploaded. `--dry-run`
   checks the registry the same way.
 
+- **An integer that is not safe is a `RangeError`** (#19). An integer
+  parameter given a `number` beyond `Number.MAX_SAFE_INTEGER` (`2 ** 53`
+  for an `i64`) threw `TypeError: expected an integer`, although the
+  value is an integer. It now throws a `RangeError`: `9007199254740992 is
+  not a safe integer; pass a bigint` where the type could hold it (a
+  64-bit integer, which also takes a `bigint`), else `... does not fit in
+  i32` like any other value out of range. A fraction, `NaN` or an
+  infinity is still a `TypeError` (`expected an integer, got 1.5`).
+- **A 0-terminated string refuses an embedded NUL** (#21). A JS string
+  with a `\0` inside, converted to a `[:0]const u8`, reached Zig whole but
+  0-terminated, so any C API it was handed to read it only up to the NUL.
+  It now throws `TypeError: string contains a NUL character`. `[]const
+  u8` keeps taking the whole string.
+- **`.d.ts`: 64-bit integer parameters are `number | bigint`** (#23).
+  `i64`, `u64`, `isize` and `usize` parameters (and nullable ones) have
+  always taken a `bigint` as well as a safe-integer `number`, but the
+  declarations said `number`, so TypeScript refused `addU64(5n, 6)`.
+  Function, method and constructor parameters now say `number | bigint`;
+  results, fields and nested values stay `number`.
+
 ### Fixed
 
 - **Handles used after their worker was gone reached freed memory**
@@ -128,6 +148,55 @@ what the version number covers.
   in the example's `load.mjs`. The late answer of the `askTimeout` test is
   held back until the wait has timed out instead of racing a 200 ms timer,
   and the pool-gate test now checks that every job parked (24 runs).
+
+- **`napi.Record` read inherited keys** (#16). Converting an object to a
+  `napi.Record(T)` listed its keys with `napi_get_property_names`, which
+  walks the prototype chain, so `Object.create({ inherited: 1 })` gave a
+  record with an `inherited` entry (and a value there that did not convert
+  failed the call). Only the object's own enumerable string keys are read
+  now, as documented - what `Object.keys` lists.
+- **`.d.ts`: optional function types took `null` into their result**
+  (#17). `?napi.Function(fn (i32) i32)` was declared `(arg0: number) =>
+  number | null`, which TypeScript reads as a function returning
+  `number | null`, so passing `null` failed under `tsc --strict`; the same
+  held for arrays of optional functions and for `napi.Typed` function
+  types. A function type that is a member of a union is now
+  parenthesized: `((arg0: number) => number) | null`.
+- **Tuples did not check the array's length** (#18). A JS array
+  converted to a tuple (`struct { A, B }`) ignored extra elements, and a
+  missing one came through as `undefined` and failed with an unrelated
+  type error. Like a `[N]T`, a tuple now takes an array of exactly its
+  length, else `TypeError: expected an array of length 2, got length 3`.
+- **`f32` parameters overflowed to `Infinity`** (#20). A finite number
+  beyond the range of `f32` (`1e39`) became `Infinity` without a word.
+  It now throws `RangeError: 1e39 does not fit in f32`, as an integer
+  out of range does; NaN and the infinities still pass unchanged (also
+  for `f16`).
+- **`napi.Date` methods failed obscurely on an Invalid Date** (#22). A
+  `new Date(NaN)` argument reached Zig with `ms` NaN, and `seconds()`
+  then hit illegal behaviour (a panic naming a float-to-int conversion,
+  undefined in release builds). An Invalid Date is now refused where it
+  is converted, with `RangeError: invalid date` (also for `?napi.Date`;
+  nested values name their path), so a `Date` from JS always has a time.
+  `Date.isValid()` and `Date.max_ms` are new, for dates made in Zig.
+- **Converting a large array kept a handle per element** (#36). An array
+  or slice converted to or from JS created a handle (or two) per element
+  in the call's single handle scope, and the engine kept each handle's
+  value - a boxed number, say - until the call returned: converting 4M
+  numbers in took 26 bytes an element beyond the copy. Arrays longer than
+  1024 elements are now converted a chunk of 1024 at a time, each in a
+  handle scope of its own (from JS, when the element type holds no
+  handles itself), so the memory stays flat: 8 bytes an element, the
+  copy. Short arrays are unchanged; `zig build bench-handles` measures
+  it, and `bench` has 1M-element rows.
+- **A root file without `napi.module(@This())` built an addon Node.js
+  could not load** (#24), with nothing but `Module did not
+  self-register` to go on. The `.d.ts` step now stops the build: `error:
+  napi-zig: src/lib.zig does not register the addon: add comptime {
+  napi.module(@This()); }`. (`napi.module` leaves a marker in the object
+  file the declarations are read from; an addon built with `.dts = null`
+  is not checked.) `Addon.dts_step` is the step that writes the
+  declarations.
 
 ## [1.13.0]
 

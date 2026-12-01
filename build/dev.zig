@@ -325,6 +325,23 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         bad.lib.expect_errors = .{ .contains = case.expected };
         unit_step.dependOn(&bad.lib.step);
     }
+    // A root file without `napi.module(@This())` compiles, but would load
+    // as "Module did not self-register": the `.d.ts` step stops the build
+    // with the fix instead (#24).
+    {
+        const unregistered = addAddonFrom(b, b, .{
+            .name = "missing_module",
+            .root_source_file = b.path("tests/build_errors/missing_module.zig"),
+            .target = target,
+            .optimize = optimize,
+            .napi = undefined,
+        });
+        const typegen_run = unregistered.dts_step.?;
+        typegen_run.expectExitCode(1);
+        typegen_run.addCheck(.{ .expect_stderr_match = "missing_module.zig does not register the addon: add" });
+        typegen_run.addCheck(.{ .expect_stderr_match = "napi.module(@This());" });
+        unit_step.dependOn(&typegen_run.step);
+    }
     // Declarations are generated for the addon's target, not for the build
     // machine: a Windows-only root whose signatures differ between 32 and
     // 64 bits must yield the right `.d.ts` for each, from any host.
@@ -530,4 +547,15 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
         run.has_side_effects = true;
         b.step(runner.step, runner.description).dependOn(&run.step);
     }
+
+    // The memory one call takes to convert a large array (#36).
+    const handles = b.addSystemCommand(&.{"node"});
+    handles.addFileArg(b.path("bench/handles.mjs"));
+    handles.addArg("--zig");
+    handles.addFileArg(bench_zig.node_file);
+    handles.addArg("--c");
+    handles.addFileArg(bench_c_node);
+    handles.addPassthruArgs();
+    handles.has_side_effects = true;
+    b.step("bench-handles", "Measure the peak memory of converting arrays of up to 4M elements (handle scopes)").dependOn(&handles.step);
 }

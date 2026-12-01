@@ -58,6 +58,11 @@ const js = {
     for (let i = 0; i < values.length; i++) total += values[i]
     return total
   },
+  makeArray: (count) => {
+    const values = new Array(count)
+    for (let i = 0; i < count; i++) values[i] = i * 0.5
+    return values
+  },
   sumBuffer: (buffer) => {
     let total = 0
     for (let i = 0; i < buffer.length; i++) total = (total + buffer[i]) >>> 0
@@ -152,6 +157,7 @@ function lockedVersion(lockfile, name) {
 // --- inputs --------------------------------------------------------------------
 
 const array = Array.from({ length: 1000 }, (_, i) => i * 0.5)
+const million = js.makeArray(1_000_000)
 const smallBuffer = Buffer.alloc(64, 7)
 const buffer = Buffer.alloc(64 * 1024, 7)
 const pointA = { x: 1, y: 2 }
@@ -202,6 +208,13 @@ const workloads = [
   { name: "greet('napi-zig')", note: 'short string in, string out', run: (m) => m.greet('napi-zig'), expected: 'Hello, napi-zig!' },
   { name: 'midpoint(a, b)', note: 'objects in, object out', run: (m) => m.midpoint(pointA, pointB).x, expected: 2 },
   { name: 'sumArray(1000 numbers)', note: 'array conversion', run: (m) => m.sumArray(array), expected: 249750 },
+  { name: 'sumArray(1M numbers)', note: 'large array in', run: (m) => m.sumArray(million), expected: 249999750000 },
+  {
+    name: 'makeArray(1M)',
+    note: 'large array out',
+    run: (m) => m.makeArray(1_000_000),
+    check: (a) => a.length === 1_000_000 && a[999_999] === 499999.5,
+  },
   { name: 'fib(25)', note: 'CPU-bound', run: (m) => m.fib(25), expected: 75025 },
   {
     name: 'counter.inc()',

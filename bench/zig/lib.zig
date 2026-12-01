@@ -19,6 +19,13 @@ pub fn sumArray(values: []const f64) f64 {
     return total;
 }
 
+/// `[0, 0.5, 1, ...]`, `count` numbers: an array converted to JS.
+pub fn makeArray(alloc: std.mem.Allocator, count: u32) ![]f64 {
+    const values = try alloc.alloc(f64, count);
+    for (values, 0..) |*v, i| v.* = @as(f64, @floatFromInt(i)) * 0.5;
+    return values;
+}
+
 /// Sums bytes with explicit SIMD. Zig 0.17 does not auto-vectorize the
 /// obvious scalar loop (`sumBufferScalar` below), so hot loops over large
 /// buffers are written with `@Vector`: each step widens a block of bytes

@@ -54,6 +54,11 @@ comptime {
 }
 ```
 
+Khối `comptime` cuối file là thứ đăng ký các export; thiếu nó, build dừng
+với lỗi chỉ rõ cách sửa (`... does not register the addon: add comptime {
+napi.module(@This()); }`) thay vì để Node.js chỉ báo "Module did not
+self-register".
+
 ```js
 const addon = require('./zig-out/my-addon.node')
 
@@ -71,7 +76,7 @@ await addon.fib(40)             // 102334155, không chặn event loop
 export declare function sum(a: number, b: number): number
 export declare function greet(name: string): string
 export declare class Counter {
-  constructor(start: number)
+  constructor(start: number | bigint)
   value: number
   inc(): number
 }
@@ -147,15 +152,15 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 
 | Zig | JavaScript / TypeScript |
 | --- | --- |
-| `i8`..`i32`, `u8`..`u32`, `f32`, `f64` | `number` (kiểm tra số nguyên và khoảng giá trị) |
-| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer; nhận cả `bigint` đầu vào) |
+| `i8`..`i32`, `u8`..`u32`, `f32`, `f64` | `number` (kiểm tra số nguyên và khoảng giá trị; `f32`: số hữu hạn vượt khoảng của nó là `RangeError`, NaN và vô cực giữ nguyên) |
+| `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer, nếu không: `RangeError`; nhận cả `bigint` đầu vào, nên tham số là `number \| bigint`) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool`, `void` | `boolean`, `undefined` |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; đầu vào `[:0]const u8` từ chối chuỗi chứa ký tự NUL: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (kiểm tra độ dài) |
-| tuple `struct { A, B }` | `[A, B]` |
-| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua) |
+| tuple `struct { A, B }` | `[A, B]` (kiểm tra độ dài) |
+| `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua; kiểu hàm được đặt trong ngoặc: `((arg0: A) => R) \| null`) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
 | `enum` | union chuỗi: `'red' \| 'green'`; enum non-exhaustive (`_`) thêm `\| number`: giá trị không có tên là số (1.12.1) |
@@ -163,8 +168,8 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
 | `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
-| `napi.Date` | `Date` |
-| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>`, `Map<K, V>` |
+| `napi.Date` | `Date` (đầu vào là Invalid Date: `RangeError: invalid date`) |
+| `napi.Record(T)`, `napi.Map(K, V)` | `Record<string, T>` (chỉ đọc key chuỗi enumerable của chính object, như `Object.keys`; bỏ qua key kế thừa), `Map<K, V>` |
 | `napi.Promise(T)` | `Promise<T>` (đầu vào nhận cả thenable và giá trị thường) |
 | `napi.Iterator(Iter)` | `IterableIterator<Item>` |
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` (mỗi bước chạy trên thread pool; `read_ahead` để đọc trước có giới hạn) |
@@ -958,6 +963,10 @@ Chi phí gọi hàm cách C viết tay khoảng 25% (napi-zig kiểm tra kiểu/
 giá trị của mọi đối số) và nhanh hơn hoặc ngang napi-rs 3 ở hầu hết các
 workload (ngoại lệ: xem bench/README.md).
 
+Mảng lớn được chuyển đổi theo từng khối 1024 phần tử, mỗi khối trong một
+handle scope riêng, nên bộ nhớ handle không tăng theo độ dài mảng (#36;
+`zig build bench-handles` đo điều này).
+
 ## Kiến trúc và bố cục repo
 
 Thư viện chia thành các tầng, tầng trên chỉ phụ thuộc tầng dưới:
@@ -1304,6 +1313,10 @@ zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
 npm install && npm run build && npm test
 ```
 
+The root file registers its exports with `comptime { napi.module(@This()); }`;
+without it the build stops with that fix (an addon that would only load as
+"Module did not self-register").
+
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
 platform-specific addons get correct types from any host - and cross-compiles
@@ -1327,7 +1340,10 @@ stopped halfway resumes when run again, skipping what is on the registry). The l
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on
-almost every workload measured ([benchmarks](bench/README.md)).
+almost every workload measured ([benchmarks](bench/README.md)). Large
+arrays are converted 1024 elements at a time, each chunk in a handle scope
+of its own, so their handle memory stays flat (#36; `zig build
+bench-handles`).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build

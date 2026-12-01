@@ -56,9 +56,14 @@ Arguments that do not convert never reach your function. napi-zig throws a
 | Call | Error |
 | --- | --- |
 | `sum('1', 2)` for `i32` | `TypeError: expected number, got string` |
-| `sum(1.5, 2)` | `TypeError: expected an integer` |
+| `sum(1.5, 2)` | `TypeError: expected an integer, got 1.5` |
 | `sum(2 ** 31, 0)` | `RangeError: 2147483648 does not fit in i32` |
+| `halveI64(2 ** 53)` for `i64` | `RangeError: 9007199254740992 is not a safe integer; pass a bigint` |
+| `toF32(1e39)` for `f32` | `RangeError: 1e39 does not fit in f32` (NaN and the infinities pass) |
+| `cLength('a\0b')` for `[:0]const u8` | `TypeError: string contains a NUL character` |
+| `unixSeconds(new Date(NaN))` for `napi.Date` | `RangeError: invalid date` |
 | `dot([1, 2], ...)` for `[3]f64` | `TypeError: expected an array of length 3, got length 2` |
+| `swapPair([1, 'a', 'b'])` for a tuple `struct { i32, []const u8 }` | `TypeError: expected an array of length 2, got length 3` |
 | `nextColor('pink')` for an `enum` | `TypeError: invalid value 'pink' for enum Color` |
 | `midpoint({ x: 1 }, ...)` for a struct | `TypeError: missing property 'y' (Point)` |
 | `echoEvent({ kind: 'nope' })` for a `napi_union` | `TypeError: invalid kind 'nope' for union Event` |

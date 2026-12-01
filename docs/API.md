@@ -140,8 +140,9 @@ WebAssembly targets (`wasm32-wasi` through emnapi, and
 
 The table in [ARCHITECTURE.md](../ARCHITECTURE.md#type-mapping) is the
 contract: the JS/TypeScript type each Zig type maps to, including the error
-behaviour (`TypeError` for wrong types, `RangeError` for out-of-range
-numbers, `err.code` = Zig error name for error unions). From 1.13 the
+behaviour (`TypeError` for wrong types and non-integers, `RangeError` for
+out-of-range numbers, integers beyond the safe range included (#19),
+`err.code` = Zig error name for error unions). From 1.13 the
 message of a `TypeError` or `RangeError` thrown while converting a value
 nested in an argument starts with the path to it - `lines[1].at.x:
 expected number, got string`: `[i]` for an element of an array, slice or
@@ -164,8 +165,8 @@ the failure path pays for it.
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | field `data`; zero-copy as input, copied as output |
 | `napi.OwnedBuffer` | fields `data`, `allocator`; zero-copy output |
 | `napi.BigInt(i64 \| u64)` | field `value` |
-| `napi.Date` | field `ms`; `seconds()`, `fromSeconds()` |
-| `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)` |
+| `napi.Date` | field `ms`; `seconds()`, `fromSeconds()`, `isValid()`, `max_ms`. An Invalid Date (`new Date(NaN)`) is refused as an argument with `RangeError: invalid date` - also for `?napi.Date`, where only `null` / `undefined` are null - so a `Date` from JS is always valid; `seconds()` needs a valid date (`isValid()`: not NaN, at most `max_ms` = 8.64e15 from the epoch), which one made in Zig need not be (#22) |
+| `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)`. A `Record` reads the object's own enumerable string keys - what `Object.keys` lists, not inherited ones (#16) |
 | `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()`. `call` is a compile error when converting `R` may allocate - strings, slices, `napi.Record`, `napi.Map`, `napi.Bytes`, and (from 1.12.1) any type with its own `fromNapi` that does not declare `napi_no_arena = true`; use `callAlloc` there |
 | `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters, and a `napi.Waker` with a `napi.Poll(T)` result (below). A result the signal kept from being converted (it aborted after the work function returned) is released (from 1.13; leaked before): `napiAbandon` of `napi.External`, `napi.OwnedBuffer`, `napi.ExternalString`, iterators and streams (their `deinit`), the `deinit` of a class instance returned by value, through optionals, arrays, slices, plain structs, tuples and unions; a hook type of your own may declare `pub fn napiAbandon(self, env: napi.Env) void` (an [experimental](#experimental) hook) |
 | `napi.Poll` for `napi.Async` | A work function may take a `napi.Waker` (injected, like the allocator and `napi.CancelToken`) and return `napi.Poll(T)` / `!napi.Poll(T)`: `.pending` gives its pool thread back and the work function runs again (same arguments, same arena) after `waker.wake()` - from any thread; a wake during the run is not lost, spurious wakes are harmless. A parked task keeps the process alive; aborting its `cancelOn` signal rejects it at once with `signal.reason`, without running it again. The waker may be called at any time while the process lives, even after the task settled (a late wake is ignored), so it can stay registered. Misuse (`Poll` without a `Waker`, the reverse, `napi.Async(napi.Poll(T))`) is a compile error. (1.7; stable from 1.8) |
@@ -211,7 +212,7 @@ the failure path pays for it.
 | API | Notes |
 | --- | --- |
 | `napi.addAddon(b, options)` | Options: `name`, `root_source_file`, `target`, `optimize`, `napi`, `imports`, `dts`, `napi_version`, `host_binding`, `link_libc`, `strip` |
-| `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`; `install(b)`, `installTo(b, step, dir)` |
+| `*Addon` | Fields `lib`, `module`, `napi_module`, `node_file`, `node_file_name`, `dts_file`, `dts_file_name`, `dts_step` (the run step that writes the declarations; it also stops the build, with the fix, when the root file does not call `napi.module(@This())`, #24); `install(b)`, `installTo(b, step, dir)` |
 | `HostBinding` | `.import` (default): the functions are imported by name and bound by the loader. On Windows they are delay-loaded (1.4; stable from 1.5): the addon imports nothing from its host, and each function is resolved on first use from the executable (`node.exe`, `bun.exe`, `deno.exe`, `electron.exe`, ...) or `node.dll` / `libnode.dll`, so import-bound addons load in Bun, Deno, Electron and renamed hosts; a function the host lacks fails when called, naming it. `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in both modes on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. From 1.2 CI also loads the dynamically bound addon inside a real Electron (main, renderer and utility process) on all three systems, and from 1.5 the import-bound one too (delay-loaded from `electron.exe` on Windows). |
 | Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix. The declarations describe the addon **as built for `target`** (from 1.2 the type model is computed for the target, not the build machine), so target-specific root files and target-dependent signatures are supported. |

@@ -32,6 +32,15 @@ pub fn addU64(a: u64, b: u64) u64 {
     return a + b;
 }
 
+pub fn halveI64(value: i64) i64 {
+    return @divTrunc(value, 2);
+}
+
+/// The nearest `f32`; a finite number beyond its range is a `RangeError`.
+pub fn toF32(value: f32) f32 {
+    return value;
+}
+
 pub fn factorial(n: u32) u128 {
     var result: u128 = 1;
     var i: u128 = 2;
@@ -59,6 +68,12 @@ pub fn bigTimesTwo(value: napi.BigInt(i64)) napi.BigInt(i64) {
 pub fn greet(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
     if (name.len == 0) return error.EmptyName;
     return std.fmt.allocPrint(alloc, "Hello, {s}!", .{name});
+}
+
+/// A 0-terminated string, for C APIs: a string with a NUL inside is
+/// refused, since C would read it only up to there.
+pub fn cLength(text: [:0]const u8) usize {
+    return std.mem.len(text.ptr);
 }
 
 pub fn byteLength(text: []const u8) usize {
@@ -250,6 +265,11 @@ pub fn dot(a: [3]f64, b: [3]f64) f64 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+/// A tuple in and out: its length is checked like a `[N]T`'s.
+pub fn swapPair(pair: struct { i32, []const u8 }) struct { []const u8, i32 } {
+    return .{ pair[1], pair[0] };
+}
+
 // --- dates, records, maps ------------------------------------------------------
 
 pub fn addDays(date: napi.Date, days: f64) napi.Date {
@@ -353,6 +373,23 @@ pub fn makeAdder(env: napi.Env) !napi.Typed(napi.Value, "(a: number, b: number) 
 
 pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u8) []const u8)) ![]const u8 {
     return f.callAlloc(alloc, .{"hello from zig"});
+}
+
+/// `f(value)`, or `value` itself without a function: an optional function
+/// type is parenthesized in the `.d.ts` (`((arg0: number) => number) |
+/// null`), or `null` would be read as part of its result.
+pub fn applyOr(value: i32, f: ?napi.Function(fn (i32) i32)) !i32 {
+    const func = f orelse return value;
+    return func.call(.{value});
+}
+
+/// Applies each function in turn, skipping the nulls.
+pub fn applyAll(value: i32, fs: []const ?napi.Function(fn (i32) i32)) !i32 {
+    var result = value;
+    for (fs) |f| if (f) |func| {
+        result = try func.call(.{result});
+    };
+    return result;
 }
 
 /// `array.length` through `napi.Value` (any other value fails the

@@ -73,6 +73,22 @@ static napi_value SumArray(napi_env env, napi_callback_info info) {
   return result;
 }
 
+static napi_value MakeArray(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1];
+  uint32_t count;
+  napi_value result;
+  CHECK(napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
+  CHECK(napi_get_value_uint32(env, argv[0], &count));
+  CHECK(napi_create_array_with_length(env, count, &result));
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value element;
+    CHECK(napi_create_double(env, i * 0.5, &element));
+    CHECK(napi_set_element(env, result, i, element));
+  }
+  return result;
+}
+
 static napi_value SumBuffer(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -346,6 +362,7 @@ NAPI_MODULE_INIT(/* env, exports */) {
       {"add", NULL, Add, NULL, NULL, NULL, napi_default_jsproperty, NULL},
       {"greet", NULL, Greet, NULL, NULL, NULL, napi_default_jsproperty, NULL},
       {"sumArray", NULL, SumArray, NULL, NULL, NULL, napi_default_jsproperty, NULL},
+      {"makeArray", NULL, MakeArray, NULL, NULL, NULL, napi_default_jsproperty, NULL},
       {"sumBuffer", NULL, SumBuffer, NULL, NULL, NULL, napi_default_jsproperty, NULL},
       {"midpoint", NULL, Midpoint, NULL, NULL, NULL, napi_default_jsproperty, NULL},
       {"fib", NULL, Fib, NULL, NULL, NULL, napi_default_jsproperty, NULL},

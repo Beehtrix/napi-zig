@@ -200,7 +200,7 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type, comptime 
     for (info.param_types, 0..) |maybe, i| {
         const P = maybe.?;
         if (function.paramKind(P, i, Self) != .js) continue;
-        list[n] = .{ .index = i, .ts = tsTypeIn(Root, P, subst), .optional = false };
+        list[n] = .{ .index = i, .ts = paramType(Root, P, subst), .optional = false };
         n += 1;
     }
     // Trailing nullable parameters may be omitted by the caller.
@@ -212,6 +212,31 @@ fn params(comptime Root: type, comptime F: type, comptime Self: ?type, comptime 
     }
     const final = list[0..n].*;
     return &final;
+}
+
+/// The type of a JS argument: as `tsTypeIn`, except that a 64-bit integer
+/// (or a nullable one) also takes a `bigint`, as its conversion does
+/// (#23). Results, fields and nested values stay `number`.
+fn paramType(comptime Root: type, comptime P: type, comptime subst: ?Subst) []const u8 {
+    const I, const nullable = switch (@typeInfo(P)) {
+        .optional => |o| .{ o.child, true },
+        else => .{ P, false },
+    };
+    if (@typeInfo(I) != .int or !takesBigInt(I) or isTypeArgument(I, subst)) return tsTypeIn(Root, P, subst);
+    return if (nullable) "number | bigint | null" else "number | bigint";
+}
+
+/// An integer that converts from a `number` (a safe integer) or a
+/// `bigint`: wider than 32 bits, up to 64.
+fn takesBigInt(comptime I: type) bool {
+    const bits = @typeInfo(I).int.bits;
+    return bits > 32 and bits <= 64;
+}
+
+fn isTypeArgument(comptime T: type, comptime subst: ?Subst) bool {
+    const sub = subst orelse return false;
+    for (sub.args) |arg| if (std.mem.eql(u8, @typeName(T), arg)) return true;
+    return false;
 }
 
 fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) ClassDecl {
@@ -608,6 +633,30 @@ fn exportedName(comptime Root: type, comptime T: type) ?[]const u8 {
     return null;
 }
 
+/// Whether `ts` is a function type at its top level (`(a: A) => R`), which
+/// must be parenthesized as a member of a union - `(() => R) | null`, not
+/// `() => R | null` (a function returning `R | null`) - or of an array.
+fn isFunctionType(comptime ts: []const u8) bool {
+    var depth: usize = 0;
+    for (ts, 0..) |ch, i| switch (ch) {
+        '(', '[', '{', '<' => depth += 1,
+        ')', ']', '}' => depth -= 1,
+        '>' => if (i > 0 and ts[i - 1] == '=') {
+            // `=>` outside any brackets: the type is a function.
+            if (depth == 0) return true;
+        } else {
+            depth -= 1;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// `ts` as one member of a union.
+fn unionMember(comptime ts: []const u8) []const u8 {
+    return if (isFunctionType(ts)) "(" ++ ts ++ ")" else ts;
+}
+
 fn arrayOf(comptime element: []const u8) []const u8 {
     for (element) |ch| {
         if (ch == ' ' or ch == '|') return "Array<" ++ element ++ ">";
@@ -673,7 +722,7 @@ fn tsTypeIn(comptime Root: type, comptime T: type, comptime subst: ?Subst) []con
         .int => |i| if (i.bits > 64) "bigint" else "number",
         .float, .comptime_int, .comptime_float => "number",
         .error_set => "Error",
-        .optional => |o| tsTypeIn(Root, o.child, subst) ++ " | null",
+        .optional => |o| unionMember(tsTypeIn(Root, o.child, subst)) ++ " | null",
         .error_union => |eu| tsTypeIn(Root, eu.payload, subst),
         .array => |a| fixedArray(tsTypeIn(Root, a.child, subst), a.len),
         .pointer => |p| switch (p.size) {
@@ -1092,6 +1141,15 @@ fn renderDoc(
 pub const marker_begin = "\x00napi-zig:typegen:begin\x01";
 pub const marker_end = "\x01napi-zig:typegen:end\x00";
 
+/// Present in the object file when the root calls `napi.module(@This())`
+/// (#24).
+pub const module_marker = module.module_marker;
+
+/// Whether the object file's root registers itself with `napi.module`.
+pub fn registersModule(bytes: []const u8) bool {
+    return std.mem.indexOf(u8, bytes, module_marker) != null;
+}
+
 /// The model of `Root` as JSON, at comptime.
 pub fn encode(comptime Root: type) []const u8 {
     comptime {
@@ -1283,10 +1341,10 @@ test "declarations" {
         \\}
         \\export type Shape = { type: 'circle'; value: number } | { type: 'none' }
         \\export declare class Counter {
-        \\  constructor(arg0: number, arg1?: string | null)
+        \\  constructor(arg0: number | bigint, arg1?: string | null)
         \\  value: number
         \\  readonly name: string
-        \\  inc(arg0?: number | null): number
+        \\  inc(arg0?: number | bigint | null): number
         \\  static zero(): Counter
         \\}
         \\export declare class Options {
@@ -1297,7 +1355,7 @@ test "declarations" {
         \\export declare function sum(arg0: number, arg1: number): number
         \\export declare function greet(arg0: string, arg1?: Color | null): string
         \\export declare function distance(arg0: Point, arg1: Point): number
-        \\export declare function heavy(arg0: number): Promise<number>
+        \\export declare function heavy(arg0: number | bigint): Promise<number>
         \\export declare function each(arg0: number[], arg1: (arg0: number, arg1: string) => boolean): void
         \\export declare function cross(arg0: [number, number, number], arg1: [number, number, number]): [number, number, number]
         \\export declare function pair(arg0: Buffer, arg1: bigint): [number, string | null]
@@ -1305,6 +1363,20 @@ test "declarations" {
         \\export declare function snakeCaseName(arg0: unknown): void
         \\
     , text);
+}
+
+test "function types in unions and arrays are parenthesized" {
+    const napi = @import("../napi.zig");
+    const F = napi.Function(fn (i32) i32);
+    try std.testing.expectEqualStrings("((arg0: number) => number) | null", comptime tsType(struct {}, ?F));
+    try std.testing.expectEqualStrings("Array<((arg0: number) => number) | null>", comptime tsType(struct {}, []const ?F));
+    try std.testing.expectEqualStrings("Array<(arg0: number) => number>", comptime tsType(struct {}, []const F));
+    try std.testing.expectEqualStrings("(arg0: ((arg0: number) => number) | null) => ((arg0: number) => number) | null", comptime tsType(struct {}, napi.Function(fn (?F) ?F)));
+    try std.testing.expectEqualStrings("((a: number) => void) | null", comptime tsType(struct {}, ?napi.Typed(napi.Value, "(a: number) => void")));
+    // Not functions: a function type nested in brackets, generics.
+    try std.testing.expectEqualStrings("{ f: (arg0: number) => number } | null", comptime tsType(struct {}, ?struct { f: F }));
+    try std.testing.expectEqualStrings("Promise<number> | null", comptime tsType(struct {}, ?napi.Typed(napi.Value, "Promise<number>")));
+    try std.testing.expectEqualStrings("Array<(arg0: number) => number> | null", comptime tsType(struct {}, ?[]const F));
 }
 
 test "generic interfaces" {
