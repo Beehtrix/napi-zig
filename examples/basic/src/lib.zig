@@ -250,6 +250,11 @@ pub fn dot(a: [3]f64, b: [3]f64) f64 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+/// A tuple in and out: its length is checked like a `[N]T`'s.
+pub fn swapPair(pair: struct { i32, []const u8 }) struct { []const u8, i32 } {
+    return .{ pair[1], pair[0] };
+}
+
 // --- dates, records, maps ------------------------------------------------------
 
 pub fn addDays(date: napi.Date, days: f64) napi.Date {

@@ -40,6 +40,9 @@ export const accountName: string = account.name
 export const label: string = addon.accountLabel({ id: 1, name: 'ada' })
 export const [min, max]: [number, number] = addon.minMax([1, 2, 3])
 export const dot: number = addon.dot([1, 2, 3], [4, 5, 6])
+export const swapped: [string, number] = addon.swapPair([1, 'a'])
+// @ts-expect-error a tuple has a fixed length
+addon.swapPair([1, 'a', 'b'])
 
 export const mapped: number[] = addon.mapInts([1, 2], (value: number, index: number) => value + index)
 export const upper: string = addon.callWithGreeting((text) => text.toUpperCase())

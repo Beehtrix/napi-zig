@@ -126,6 +126,10 @@ addon.dot([1, 2, 3], [4, 5, 6]) // 32
 addon.dot([1, 2], [3, 4, 5])    // TypeError: the length is checked
 ```
 
+The length of a `[N]T` or a tuple must match exactly: a shorter or
+longer array throws `TypeError: expected an array of length 3, got length
+2`.
+
 ## Optionals
 
 `?T` is `T | null` and also accepts `undefined`; trailing optional

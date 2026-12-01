@@ -220,6 +220,24 @@ describe('structs, enums, unions, tuples', () => {
     assert.equal(addon.dot([1, 2, 3], [4, 5, 6]), 32)
     assert.throws(() => addon.dot([1, 2], [4, 5, 6]), { name: 'TypeError', message: /length 3, got length 2/ })
   })
+
+  test('the length of a tuple or fixed-size array is checked (#18)', () => {
+    assert.deepEqual(addon.swapPair([1, 'a']), ['a', 1])
+    const wrongLength = (expected, got) => ({ name: 'TypeError', message: `expected an array of length ${expected}, got length ${got}` })
+    // Too short: no longer an unrelated error about an `undefined` element.
+    assert.throws(() => addon.swapPair([1]), wrongLength(2, 1))
+    assert.throws(() => addon.swapPair([]), wrongLength(2, 0))
+    // Too long: extra elements are no longer ignored.
+    assert.throws(() => addon.swapPair([1, 'a', 'extra']), wrongLength(2, 3))
+    assert.throws(() => addon.dot([1, 2, 3, 4], [4, 5, 6]), wrongLength(3, 4))
+    assert.throws(() => addon.dot([1, 2, 3], []), wrongLength(3, 0))
+    assert.throws(() => addon.swapPair('ab'), { name: 'TypeError', message: 'expected an array of length 2' })
+    // Nested, with the path.
+    const point = { x: 0, y: 0 }
+    assert.throws(() => addon.drawingSize({ span: [1] }), { name: 'TypeError', message: 'span: expected an array of length 2, got length 1' })
+    assert.throws(() => addon.drawingSize({ span: [1, point, 2] }), { name: 'TypeError', message: 'span: expected an array of length 2, got length 3' })
+    assert.throws(() => addon.drawingSize({ weights: new Map([['a', [1, 2, 3]]]) }), { name: 'TypeError', message: 'weights["a"]: expected an array of length 2, got length 3' })
+  })
 })
 
 describe('errors', () => {

@@ -503,7 +503,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (length checked) |
-| tuple `struct { A, B }` | `[A, B]` |
+| tuple `struct { A, B }` | `[A, B]` (length checked) |
 | `?T` | `T \| null` (also accepts `undefined`; a function type is parenthesized: `((arg0: A) => R) \| null`) |
 | plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |

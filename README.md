@@ -154,7 +154,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (kiểm tra độ dài) |
-| tuple `struct { A, B }` | `[A, B]` |
+| tuple `struct { A, B }` | `[A, B]` (kiểm tra độ dài) |
 | `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua; kiểu hàm được đặt trong ngoặc: `((arg0: A) => R) \| null`) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |

@@ -578,6 +578,9 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             .class => return (try class.Class(T).unwrap(env, value)).*,
             .tuple => {
                 if (!try isArray(env, value)) return env.throw(.type_error, "expected an array of length {d}", .{s.field_types.len});
+                var len: u32 = 0;
+                try env.check(c.napi_get_array_length(env.raw, value, &len));
+                if (len != s.field_types.len) return env.throw(.type_error, "expected an array of length {d}, got length {d}", .{ s.field_types.len, len });
                 var out: T = undefined;
                 inline for (s.field_types, 0..) |F, i| {
                     var element: c.napi_value = null;

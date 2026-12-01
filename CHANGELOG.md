@@ -22,6 +22,11 @@ what the version number covers.
   held for arrays of optional functions and for `napi.Typed` function
   types. A function type that is a member of a union is now
   parenthesized: `((arg0: number) => number) | null`.
+- **Tuples did not check the array's length** (#18). A JS array
+  converted to a tuple (`struct { A, B }`) ignored extra elements, and a
+  missing one came through as `undefined` and failed with an unrelated
+  type error. Like a `[N]T`, a tuple now takes an array of exactly its
+  length, else `TypeError: expected an array of length 2, got length 3`.
 
 ## [1.13.0]
 
