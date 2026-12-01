@@ -539,11 +539,16 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
     if (info.bits > 64) {
         if (info.bits > 128) @compileError("napi: integers wider than 128 bits are not supported");
         if (t != .bigint) return env.throw(.type_error, "expected bigint, got {s}", .{typeName(t)});
+        // Ask for the width first: V8 reports the words a bigint needs when
+        // given a short buffer, but Deno only fills what fits (so 2n**130n
+        // would read as 0n).
+        var count: usize = 0;
+        try env.check(c.napi_get_value_bigint_words(env.raw, value, null, &count, null));
+        if (count > 2) return env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
         var words: [2]u64 = .{ 0, 0 };
-        var count: usize = 2;
+        count = 2;
         var sign: c_int = 0;
         try env.check(c.napi_get_value_bigint_words(env.raw, value, &sign, &count, &words));
-        if (count > 2) return env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
         const magnitude: u128 = (@as(u128, words[1]) << 64) | words[0];
         if (sign == 0) {
             return std.math.cast(T, magnitude) orelse env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});

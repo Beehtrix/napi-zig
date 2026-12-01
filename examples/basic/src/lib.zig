@@ -39,6 +39,15 @@ pub fn factorial(n: u32) u128 {
     return result;
 }
 
+/// 128-bit integers are bigints; wider ones are a `RangeError`.
+pub fn negateI128(value: i128) !i128 {
+    return std.math.negate(value);
+}
+
+pub fn halveU128(value: u128) u128 {
+    return value / 2;
+}
+
 pub fn bigTimesTwo(value: napi.BigInt(i64)) napi.BigInt(i64) {
     return .{ .value = value.value * 2 };
 }

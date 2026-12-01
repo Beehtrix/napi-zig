@@ -53,6 +53,17 @@ describe('numbers and booleans', () => {
     assert.equal(addon.factorial(30), 265252859812191058636308480000000n)
     assert.equal(addon.bigTimesTwo(-(2n ** 40n)), -(2n ** 41n))
     assert.throws(() => addon.bigTimesTwo(2n ** 70n), RangeError)
+    assert.equal(addon.negateI128(-(2n ** 127n) + 1n), 2n ** 127n - 1n)
+    assert.equal(addon.negateI128(-5n), 5n)
+    assert.equal(addon.halveU128(2n ** 128n - 1n), 2n ** 127n - 1n)
+    // Too wide for 128 bits: a RangeError on every runtime (Deno used to
+    // read only the low words, so 2n ** 130n became 0n).
+    for (const wide of [2n ** 128n, 2n ** 130n, 2n ** 200n + 7n, -(2n ** 130n)]) {
+      assert.throws(() => addon.halveU128(wide), { name: 'RangeError', message: /does not fit in u128/ })
+      assert.throws(() => addon.negateI128(wide), { name: 'RangeError', message: /does not fit in i128/ })
+    }
+    assert.throws(() => addon.negateI128(2n ** 127n), RangeError)
+    assert.throws(() => addon.halveU128(-1n), RangeError)
     // Node-API's own message for the failed call (1.12.1: was "Node-API call failed").
     assert.throws(() => addon.bigTimesTwo(1), { name: 'TypeError', message: /^A bigint was expected/ })
   })
