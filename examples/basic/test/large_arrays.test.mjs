@@ -55,24 +55,33 @@ describe('large arrays convert in handle-scoped chunks (#36)', () => {
   // The memory itself, in a fresh process: converting 4M numbers used to
   // keep a handle (8 bytes) and a boxed number for each until the call
   // returned, about 26 bytes an element on top of the 8 the copy takes;
-  // now about 8. Node.js on Linux only, where resident memory is measured
-  // the same way every time (Bun and Deno manage handles their own way,
-  // and a wasm build keeps them in emnapi's store).
+  // now about 8. The same measurement of a plain JS copy into a
+  // Float64Array (8 bytes an element) is the baseline: natively it reads
+  // about 8, but under an emulator (the arm-linux-gnueabihf CI job runs
+  // Node.js through QEMU user mode, whose own memory counts in the RSS) it
+  // reads about 48, so the addon is allowed 8 bytes an element over it.
+  // Node.js on Linux only, where resident memory is measured the same way
+  // every time (Bun and Deno manage handles their own way, and a wasm build
+  // keeps them in emnapi's store).
   const measurable = runtime === 'node' && !wasm && process.platform === 'linux'
-  test('converting 4M numbers keeps no handle per element', { skip: !measurable, timeout: 120_000 }, () => {
-    const script = `
-      const m = require(${JSON.stringify(addonPath)})
-      const n = 4_000_000
-      const input = Array.from({ length: n }, (_, i) => i * 0.5)
-      m.average([1, 2])
-      gc()
-      const before = process.memoryUsage.rss()
-      if (m.average(input) !== (n - 1) / 4) throw new Error('wrong average')
-      console.log((process.resourceUsage().maxRSS * 1024 - before) / n)`
-    const result = spawnSync(process.execPath, ['--expose-gc', '-e', script], { encoding: 'utf8' })
-    assert.equal(result.status, 0, result.stderr)
-    const perElement = Number(result.stdout.trim())
-    assert.ok(perElement < 16, `${perElement.toFixed(1)} bytes per element`)
+  test('converting 4M numbers keeps no handle per element', { skip: !measurable, timeout: 300_000 }, () => {
+    const measure = (body) => {
+      const script = `
+        const m = require(${JSON.stringify(addonPath)})
+        const n = 4_000_000
+        const input = Array.from({ length: n }, (_, i) => i * 0.5)
+        m.average([1, 2])
+        gc()
+        const before = process.memoryUsage.rss()
+        ${body}
+        console.log((process.resourceUsage().maxRSS * 1024 - before) / n)`
+      const result = spawnSync(process.execPath, ['--expose-gc', '-e', script], { encoding: 'utf8' })
+      assert.equal(result.status, 0, result.stderr)
+      return Number(result.stdout.trim())
+    }
+    const baseline = measure('const copy = new Float64Array(n); for (let i = 0; i < n; i++) copy[i] = input[i]')
+    const perElement = measure("if (m.average(input) !== (n - 1) / 4) throw new Error('wrong average')")
+    assert.ok(perElement < baseline + 8, `${perElement.toFixed(1)} bytes per element (a plain 8-byte copy: ${baseline.toFixed(1)})`)
   })
 
   test('elements that are JS handles stay valid to the end', () => {
