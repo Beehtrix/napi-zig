@@ -3895,3 +3895,200 @@ pub const CounterRepro = struct {
         return iterator;
     }
 };
+
+// --- references between instances (napi-rs Reference / WeakReference) -----------
+
+/// The rules a style sheet and its rule lists share.
+const OwnedStyleSheet = struct {
+    rules: [][]u8,
+    refs: u32 = 1,
+
+    fn create(rules: []const []const u8) !*OwnedStyleSheet {
+        const copy = try napi.allocator.alloc([]u8, rules.len);
+        var done: usize = 0;
+        errdefer {
+            for (copy[0..done]) |rule| napi.allocator.free(rule);
+            napi.allocator.free(copy);
+        }
+        for (copy, rules) |*slot, rule| {
+            slot.* = try napi.allocator.dupe(u8, rule);
+            done += 1;
+        }
+        const owned = try napi.allocator.create(OwnedStyleSheet);
+        owned.* = .{ .rules = copy };
+        return owned;
+    }
+
+    fn retain(self: *OwnedStyleSheet) *OwnedStyleSheet {
+        self.refs += 1;
+        return self;
+    }
+
+    fn release(self: *OwnedStyleSheet) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        for (self.rules) |rule| napi.allocator.free(rule);
+        napi.allocator.free(self.rules);
+        napi.allocator.destroy(self);
+    }
+};
+
+/// A style sheet's rules, with a weak link back to the sheet
+/// (`napi.WeakRef`): napi-rs's `WeakReference<CSSStyleSheet>`.
+pub const CSSRuleList = struct {
+    _owned: *OwnedStyleSheet,
+    _parent: napi.WeakRef,
+
+    pub const napi_constructor = false;
+    pub const napi_accessors = .{
+        .parent_style_sheet = .{ .get = getParentStyleSheet },
+        .name = .{ .get = getName },
+    };
+
+    pub fn deinit(self: *CSSRuleList, env: Env) void {
+        self._parent.deinit(env);
+        self._owned.release();
+    }
+
+    pub fn getRules(self: *const CSSRuleList) []const []const u8 {
+        return @ptrCast(self._owned.rules);
+    }
+
+    fn getParentStyleSheet(self: *const CSSRuleList, env: Env) !Value {
+        return try self._parent.deref(env) orelse .{ .env = env, .raw = try env.getUndefined() };
+    }
+
+    fn getName(self: *const CSSRuleList, env: Env, alloc: Allocator) !?[]const u8 {
+        const parent = try self._parent.deref(env) orelse return null;
+        return (try parent.as(*CSSStyleSheet, alloc)).name;
+    }
+};
+
+/// Creates its rule list on first use and keeps it (a strong reference,
+/// napi-rs's `Reference<CSSRuleList>`), so `sheet.rules === sheet.rules`.
+pub const CSSStyleSheet = struct {
+    name: []u8,
+    _owned: *OwnedStyleSheet,
+    _rules: ?napi.Ref = null,
+
+    pub const napi_accessors = .{ .rules = .{ .get = getRules } };
+
+    pub fn init(name: []const u8, rules: []const []const u8) !CSSStyleSheet {
+        const owned = try OwnedStyleSheet.create(rules);
+        errdefer owned.release();
+        return .{ .name = try napi.allocator.dupe(u8, name), ._owned = owned };
+    }
+
+    pub fn deinit(self: *CSSStyleSheet, env: Env) void {
+        if (self._rules) |rules| rules.deinit(env);
+        self._owned.release();
+        napi.allocator.free(self.name);
+    }
+
+    fn getRules(self: *CSSStyleSheet, this: napi.This) !Value {
+        const env = this.value.env;
+        if (self._rules) |rules| return rules.get(env);
+        const parent = try napi.WeakRef.init(this.value);
+        errdefer parent.deinit(env);
+        const list: Value = .{ .env = env, .raw = try napi.toJs(env, CSSRuleList{ ._owned = self._owned.retain(), ._parent = parent }) };
+        self._rules = try list.ref();
+        return list;
+    }
+
+    pub fn anotherCssStyleSheet(self: *CSSStyleSheet, env: Env) !AnotherCSSStyleSheet {
+        const rules = self._rules orelse return throwCode(env, "GenericFailure", "the rules have not been created yet");
+        return .{ ._owned = self._owned.retain(), ._rules = try (try rules.get(env)).ref() };
+    }
+};
+
+pub const AnotherCSSStyleSheet = struct {
+    _owned: *OwnedStyleSheet,
+    _rules: napi.Ref,
+
+    pub const napi_constructor = false;
+    pub const napi_accessors = .{ .rules = .{ .get = getRules } };
+
+    pub fn deinit(self: *AnotherCSSStyleSheet, env: Env) void {
+        self._rules.deinit(env);
+        self._owned.release();
+    }
+
+    fn getRules(self: *const AnotherCSSStyleSheet, env: Env) !Value {
+        return self._rules.get(env);
+    }
+};
+
+/// napi-rs exports these classes under both spellings.
+pub const CssStyleSheet = CSSStyleSheet;
+pub const CssRuleList = CSSRuleList;
+pub const AnotherCssStyleSheet = AnotherCSSStyleSheet;
+
+/// Throws `new ErrorClass("Error message in Rust")` with napi-rs's `name`
+/// and a `nativeStackTrace`.
+pub fn extendsJavascriptError(env: Env, error_class: napi.Typed(Value, "new (message: string) => Error")) !void {
+    const instance = try construct(error_class.value, .{@as([]const u8, "Error message in Rust")});
+    try instance.set("name", @as([]const u8, "RustError"));
+    try instance.set("nativeStackTrace", @as([]const u8, "    at extendsJavascriptError (napi-rs-compat.node)"));
+    return env.throwValue(instance.raw);
+}
+
+// --- fetch (async-exit.spec) -------------------------------------------------------
+
+/// What `fetch` read: the status line's code, the headers and the body.
+const FetchedResponse = struct {
+    raw: []const u8,
+    status: u16,
+    header_end: usize,
+
+    /// `new Response(body, { status, headers })`, made on the JS thread when
+    /// the task settles.
+    pub fn toNapi(self: FetchedResponse, env: Env) !c.napi_value {
+        const headers = try construct(try global(env, "Headers"), .{});
+        const append = try headers.get("append");
+        var lines = std.mem.splitSequence(u8, self.raw[0..self.header_end], "\r\n");
+        _ = lines.next(); // the status line
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            _ = try append.call(headers, .{ std.mem.trim(u8, line[0..colon], " "), std.mem.trim(u8, line[colon + 1 ..], " ") });
+        }
+        const init = try newObject(env);
+        try init.set("status", self.status);
+        try init.set("headers", headers);
+        const body = self.raw[@min(self.header_end + 4, self.raw.len)..];
+        return (try construct(try global(env, "Response"), .{ body, init })).raw;
+    }
+};
+
+/// A minimal `fetch`: an HTTP/1.0 GET of a plain `http://<ipv4>:<port>/...`
+/// URL on the thread pool (napi-rs's example fetches with its HTTP client).
+/// Only what napi-rs's async-exit test needs.
+pub fn fetch(url: []const u8, options: ?Value) napi.Async(FetchedResponse) {
+    _ = options;
+    return .spawn(fetchWork, .{url});
+}
+
+fn fetchWork(alloc: Allocator, url: []const u8) !FetchedResponse {
+    const rest = if (std.mem.startsWith(u8, url, "http://")) url["http://".len..] else return error.UnsupportedUrl;
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = rest[0..slash];
+    const path = if (slash == rest.len) "/" else rest[slash..];
+    const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.UnsupportedUrl;
+    const port = try std.fmt.parseInt(u16, authority[colon + 1 ..], 10);
+    const address = try std.Io.net.IpAddress.parse(authority[0..colon], port);
+
+    const stream = try address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var write_buffer: [512]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try writer.interface.print("GET {s} HTTP/1.0\r\nHost: {s}\r\nAccept: application/json\r\nConnection: close\r\n\r\n", .{ path, authority });
+    try writer.interface.flush();
+
+    var read_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const raw = try reader.interface.allocRemaining(alloc, .limited(1 << 20));
+    const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadResponse;
+    var status_line = std.mem.tokenizeScalar(u8, raw[0 .. std.mem.indexOf(u8, raw, "\r\n") orelse header_end], ' ');
+    _ = status_line.next();
+    const status = try std.fmt.parseInt(u16, status_line.next() orelse return error.BadResponse, 10);
+    return .{ .raw = raw, .status = status, .header_end = header_end };
+}
