@@ -299,6 +299,9 @@ pub const sig = struct {
     pub const napi_open_escapable_handle_scope = fn (env: napi_env, result: *napi_escapable_handle_scope) callconv(.c) napi_status;
     pub const napi_close_escapable_handle_scope = fn (env: napi_env, scope: napi_escapable_handle_scope) callconv(.c) napi_status;
     pub const napi_escape_handle = fn (env: napi_env, scope: napi_escapable_handle_scope, escapee: napi_value, result: *napi_value) callconv(.c) napi_status;
+    /// Not for an addon built with napi-zig: napi-zig keeps its per-env
+    /// state here, and a call would replace it (classes, `Captured`, wakers
+    /// and more break; a safe build panics). Use `napi.InstanceData(T)`.
     pub const napi_set_instance_data = fn (env: napi_env, data: ?*anyopaque, finalize_cb: napi_finalize, finalize_hint: ?*anyopaque) callconv(.c) napi_status;
     pub const napi_get_instance_data = fn (env: napi_env, data: *?*anyopaque) callconv(.c) napi_status;
     pub const napi_adjust_external_memory = fn (env: napi_env, change_in_bytes: i64, adjusted_value: *i64) callconv(.c) napi_status;

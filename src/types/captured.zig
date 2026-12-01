@@ -11,7 +11,8 @@
 //! A `Captured` keeps the value alive until it is handed back to JS
 //! (returned, passed to a JS function, or rethrown through an `Outcome`) or
 //! released with `deinit`, which works from any thread while the JS
-//! environment lives. Any value can be held - an `Error` keeps its class,
+//! environment lives - and after it is gone (a worker that exited), when
+//! `deinit` only frees napi-zig's memory (#35). Any value can be held - an `Error` keeps its class,
 //! `cause` and own properties; a thrown string or `undefined` stays one.
 //! As a parameter it captures whatever JS passed (TypeScript: `unknown`),
 //! e.g. to hand it to a `ThreadsafeFunction` later. (1.8)
@@ -36,6 +37,8 @@ pub const Captured = struct {
         holder: c.napi_ref,
         /// The env's release queue (see `deinit`).
         release: c.napi_threadsafe_function,
+        /// The env's serial: `release` is only used while it is alive.
+        serial: u32,
     };
 
     /// May be moved to another thread (and through a `ThreadsafeFunction`).
@@ -64,7 +67,7 @@ pub const Captured = struct {
         try env.check(c.napi_set_element(env.raw, holder, 0, js_value));
         const box = try config.allocator.create(Box);
         errdefer config.allocator.destroy(box);
-        box.* = .{ .holder = null, .release = data.release_tsfn };
+        box.* = .{ .holder = null, .release = data.release_tsfn, .serial = data.serial };
         try env.check(c.napi_create_reference(env.raw, holder, 1, &box.holder));
         return .{ .box = box };
     }
@@ -75,8 +78,13 @@ pub const Captured = struct {
         return try capture(env, exception);
     }
 
-    /// The value (JS thread). It stays held.
+    /// The value (JS thread). It stays held. Throws an `Error` in another
+    /// env than the one it was captured in (e.g. a worker's value on the
+    /// main thread): its reference means nothing there.
     pub fn value(self: Captured, env: Env) Error!Value {
+        if (!self.ownedBy(env)) {
+            return env.throw(.@"error", "napi.Captured: the value belongs to another JavaScript environment (a worker thread, or one that has exited)", .{});
+        }
         var holder: c.napi_value = null;
         try env.check(c.napi_get_reference_value(env.raw, self.box.holder, &holder));
         var result: c.napi_value = null;
@@ -96,21 +104,31 @@ pub const Captured = struct {
         return env.throwValue(raw);
     }
 
-    /// Releases the value without handing it back. Any thread, while the JS
-    /// environment lives (from another thread the reference is dropped on
-    /// the JS thread a little later).
+    /// Releases the value without handing it back. Any thread (from
+    /// another thread the reference is dropped on the JS thread a little
+    /// later). Once the JS environment is gone - a worker that exited -
+    /// its references went with it, and this only frees napi-zig's memory.
     pub fn deinit(self: Captured) void {
-        switch (c.napi_call_threadsafe_function(self.box.release, self.box, .nonblocking)) {
-            .ok => {},
-            // The env is going away, and its references with it.
-            else => config.allocator.destroy(self.box),
+        const box = self.box;
+        if (env_mod.live.enter(box.serial)) {
+            defer env_mod.live.leave();
+            if (c.napi_call_threadsafe_function(box.release, box, .nonblocking) == .ok) return;
         }
+        // The env is going away, and its references with it.
+        config.allocator.destroy(box);
     }
 
-    /// `deinit` on the JS thread, at once.
+    /// `deinit` on the JS thread, at once (in another env: `deinit`).
     pub fn deinitOnJsThread(self: Captured, env: Env) void {
+        if (!self.ownedBy(env)) return self.deinit();
         _ = c.napi_delete_reference(env.raw, self.box.holder);
         config.allocator.destroy(self.box);
+    }
+
+    /// Whether `env` is the env the value was captured in.
+    fn ownedBy(self: Captured, env: Env) bool {
+        const data = env.existingInstanceData() orelse return false;
+        return data.serial == self.box.serial;
     }
 
     pub fn napiAbandon(self: Captured, env: Env) void {

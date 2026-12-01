@@ -24,6 +24,21 @@ export const awaited: Promise<number> = addon.sumAnswers(3, async (i: number) =>
 export const rewritten: Promise<string> = addon.rewriteAsync('a', (s: string) => s.toUpperCase())
 addon.reportFrom(true, (err: Error | null, n: number) => void [err, n])
 addon.echoLater({ any: 'value' }, (value: unknown) => void value)
+// Handles used after their env is gone, and napi.InstanceData(T) (#35).
+addon.holdCaptured({ any: 'value' })
+addon.holdCallback((n: number, text: string) => void [n, text])
+addon.holdStreamReader(new ReadableStream<string>())
+export const late: addon.LateUse = addon.useHeldLate()
+export const lateCall: string | null | undefined = late.call
+export const heldBack: unknown = addon.takeHeld()
+export const envHit: [string, number] = addon.envHit()
+addon.envReset('label')
+export const envTaken: number | null = addon.envTake()
+export const envCounted: number = addon.envCount(1)
+// @ts-expect-error envCount takes a number
+addon.envCount('1')
+// @ts-expect-error a reader of strings
+addon.holdStreamReader(new ReadableStream<Uint8Array>())
 // @ts-expect-error the answer must be a number
 addon.sumAnswers(3, (i: number) => String(i))
 

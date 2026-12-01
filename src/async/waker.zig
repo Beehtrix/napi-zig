@@ -71,6 +71,9 @@ pub const Waker = struct {
 pub const Hub = struct {
     tsfn: c.napi_threadsafe_function,
     instance: *InstanceData,
+    /// The env's serial: a wake only posts while the env is alive (an
+    /// `Async` task's waker may be called after the env is gone).
+    serial: u32,
     /// Runs on the JS thread for each post; `env` is null if the env is
     /// going away.
     on_wake: *const fn (hub: *Hub, env: ?Env) void,
@@ -91,7 +94,7 @@ pub const Hub = struct {
             _ = c.napi_unref_threadsafe_function(env.raw, tsfn);
             data.wake_tsfn = tsfn;
         }
-        return .{ .tsfn = data.wake_tsfn, .instance = data, .on_wake = on_wake };
+        return .{ .tsfn = data.wake_tsfn, .instance = data, .serial = data.serial, .on_wake = on_wake };
     }
 
     /// Any thread.
@@ -101,10 +104,13 @@ pub const Hub = struct {
         // it returns, and one that has not started needs no wake.
         if (hub.parked.load(.seq_cst) == 0) return;
         if (hub.posted.swap(true, .seq_cst)) return;
-        if (c.napi_call_threadsafe_function(hub.tsfn, hub, .nonblocking) != .ok) {
-            // (The env is shutting down: nothing will run any more.)
-            hub.posted.store(false, .seq_cst);
+        // (The env may be tearing down right now, on its own thread.)
+        if (env_mod.live.enter(hub.serial)) {
+            defer env_mod.live.leave();
+            if (c.napi_call_threadsafe_function(hub.tsfn, hub, .nonblocking) == .ok) return;
         }
+        // (The env is shutting down: nothing will run any more.)
+        hub.posted.store(false, .seq_cst);
     }
 
     fn dispatch(raw_env: c.napi_env, _: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {

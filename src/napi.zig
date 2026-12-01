@@ -27,6 +27,10 @@ pub const ErrorKind = @import("core/env.zig").ErrorKind;
 pub const Value = @import("core/value.zig").Value;
 pub const Ref = @import("core/value.zig").Ref;
 pub const This = @import("core/value.zig").This;
+/// A value of the addon's own per env (main thread, each worker), released
+/// at env teardown; use it instead of `napi_set_instance_data`, which
+/// napi-zig owns (Unreleased; experimental).
+pub const InstanceData = @import("core/instance_data.zig").InstanceData;
 
 pub const Buffer = @import("types/buffer.zig").Buffer;
 pub const ArrayBuffer = @import("types/buffer.zig").ArrayBuffer;

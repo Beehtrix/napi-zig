@@ -427,7 +427,7 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
         pub fn create(env: Env, state: T, writable_hwm: u32, readable_hwm: u32) Error!c.napi_value {
             const box = try config.allocator.create(Box);
             box.* = .{ .state = state, .refs = 1 };
-            if (polls) box.hub = .{ .tsfn = null, .instance = undefined, .on_wake = &onWake };
+            if (polls) box.hub = .{ .tsfn = null, .instance = undefined, .serial = 0, .on_wake = &onWake };
             // Until the sink owns it, the box is released here.
             var sink_owned = false;
             errdefer if (!sink_owned) box.release(env);

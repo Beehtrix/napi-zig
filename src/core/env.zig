@@ -295,12 +295,11 @@ pub const Env = struct {
     pub fn instanceData(env: Env) Error!*InstanceData {
         var raw: ?*anyopaque = null;
         try env.check(c.napi_get_instance_data(env.raw, &raw));
-        if (raw) |p| return @ptrCast(@alignCast(p));
-        const data = try config.allocator.create(InstanceData);
-        data.* = .{ .serial = next_serial.fetchAdd(1, .monotonic) };
-        errdefer config.allocator.destroy(data);
-        try env.check(c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null));
-        return data;
+        if (raw) |p| return InstanceData.fromRaw(p);
+        return InstanceData.create(env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Failed => return env.throw(.@"error", "napi-zig could not set up its per-env state (napi_set_instance_data failed)", .{}),
+        };
     }
 
     /// `instanceData` for callers that can do without it: null instead of
@@ -311,15 +310,19 @@ pub const Env = struct {
             _ = c.takeMissingCall();
             return null;
         }
-        if (raw) |p| return @ptrCast(@alignCast(p));
-        const data = config.allocator.create(InstanceData) catch return null;
-        data.* = .{ .serial = next_serial.fetchAdd(1, .monotonic) };
-        if (c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null) != .ok) {
+        if (raw) |p| return InstanceData.fromRaw(p);
+        return InstanceData.create(env) catch null;
+    }
+
+    /// The env's `InstanceData` if it has one; never creates it (e.g. at
+    /// teardown).
+    pub fn existingInstanceData(env: Env) ?*InstanceData {
+        var raw: ?*anyopaque = null;
+        if (c.napi_get_instance_data(env.raw, &raw) != .ok) {
             _ = c.takeMissingCall();
-            config.allocator.destroy(data);
             return null;
         }
-        return data;
+        return if (raw) |p| InstanceData.fromRaw(p) else null;
     }
 };
 
@@ -327,7 +330,103 @@ pub const Env = struct {
 /// no 64-bit atomics).
 var next_serial: std.atomic.Value(u32) = .init(1);
 
+/// Which envs are alive, by `InstanceData.serial` (#35). A handle that
+/// another thread may use after its env is gone (`napi.Captured`, a
+/// `ThreadsafeFunction`, a `Waker`) makes its Node-API call between
+/// `enter(serial)` and `leave()`: the env's teardown `retire`s its serial
+/// before the host frees the env's thread-safe functions, and waits for
+/// the calls in flight, so a late call becomes a no-op instead of a use of
+/// freed memory. A serial is never reused, so a new env at the address of
+/// an old one is not mistaken for it.
+///
+/// The lock is a readers-writer spin lock: calls from many threads (and to
+/// many envs) do not wait for each other, only for a teardown, which
+/// waits for the calls in flight. Nothing waits while holding it, except
+/// for the host's own short lock inside `napi_call_threadsafe_function`
+/// (every thread-safe function napi-zig creates has an unbounded queue,
+/// so a blocking call does not block on a full queue).
+pub const live = struct {
+    /// Bit 31: a teardown holds the lock or waits for it; the rest: how
+    /// many calls hold it.
+    var state: std.atomic.Value(u32) = .init(0);
+    const writer: u32 = 1 << 31;
+    /// The serials of the envs alive (a handful: the main thread and
+    /// the workers').
+    var serials: std.ArrayList(u32) = .empty;
+
+    /// Whether the env `serial` is alive; if so, it stays alive until
+    /// `leave()`. Any thread; must not be nested.
+    pub fn enter(serial: u32) bool {
+        var s = state.load(.monotonic);
+        while (true) {
+            if (s & writer != 0) {
+                std.atomic.spinLoopHint();
+                s = state.load(.monotonic);
+                continue;
+            }
+            s = state.cmpxchgWeak(s, s + 1, .acquire, .monotonic) orelse break;
+        }
+        for (serials.items) |item| if (item == serial) return true;
+        leave();
+        return false;
+    }
+
+    /// Ends what `enter` began (only after it returned true).
+    pub fn leave() void {
+        _ = state.fetchSub(1, .release);
+    }
+
+    fn lockExclusive() void {
+        while (true) {
+            const s = state.load(.monotonic);
+            if (s & writer == 0 and state.cmpxchgWeak(s, s | writer, .acquire, .monotonic) == null) break;
+            std.atomic.spinLoopHint();
+        }
+        // New calls wait now; let the ones in flight finish.
+        while (state.load(.acquire) != writer) std.atomic.spinLoopHint();
+    }
+
+    fn unlockExclusive() void {
+        state.store(0, .release);
+    }
+
+    fn add(serial: u32) error{OutOfMemory}!void {
+        lockExclusive();
+        defer unlockExclusive();
+        try serials.append(config.allocator, serial);
+    }
+
+    /// The env `serial` is going away. Idempotent.
+    pub fn retire(serial: u32) void {
+        lockExclusive();
+        defer unlockExclusive();
+        for (serials.items, 0..) |item, i| if (item == serial) {
+            _ = serials.swapRemove(i);
+            break;
+        };
+        if (serials.items.len == 0) serials.clearAndFree(config.allocator);
+    }
+
+    /// Whether the env `serial` is alive (a snapshot).
+    pub fn isAlive(serial: u32) bool {
+        if (!enter(serial)) return false;
+        leave();
+        return true;
+    }
+
+    /// An env cleanup hook whose argument is the serial.
+    fn retireHook(arg: ?*anyopaque) callconv(.c) void {
+        retire(@intCast(@intFromPtr(arg)));
+    }
+};
+
+/// napi-zig's per-env state, kept with `napi_set_instance_data`: an addon
+/// must not call that function itself (it would replace this; use
+/// `napi.InstanceData(T)` for state of its own).
 pub const InstanceData = struct {
+    /// Tells napi-zig's state apart from a pointer an addon stored with a
+    /// raw `napi_set_instance_data` (checked in safe builds).
+    magic: u64 = magic_value,
     /// Tells envs apart even when a new one reuses the address of one that
     /// is gone (worker threads): unique for the life of the process.
     serial: u32,
@@ -362,6 +461,58 @@ pub const InstanceData = struct {
     /// `convert.atPath`, 1.13): an outer value then extends that path
     /// instead of starting one.
     path_error: c.napi_ref = null,
+    /// The addon's own per-env values (`napi.InstanceData(T)`), in the
+    /// order they were made.
+    user_slots: std.ArrayList(UserSlot) = .empty,
+    /// The env is being torn down: no new user slot is made.
+    finalizing: bool = false,
+
+    const magic_value: u64 = 0x6e61_7069_7a69_6731; // "napizig1"
+
+    /// A value of `napi.InstanceData(T)`: `id` names `T`.
+    pub const UserSlot = struct {
+        id: *const anyopaque,
+        value: *anyopaque,
+        /// Runs `T.deinit` (if any) and frees the value.
+        destroy: *const fn (value: *anyopaque, env: Env) void,
+    };
+
+    fn create(env: Env) error{ OutOfMemory, Failed }!*InstanceData {
+        const data = try config.allocator.create(InstanceData);
+        data.* = .{ .serial = next_serial.fetchAdd(1, .monotonic) };
+        live.add(data.serial) catch |err| {
+            config.allocator.destroy(data);
+            return err;
+        };
+        if (c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null) != .ok) {
+            _ = c.takeMissingCall();
+            live.retire(data.serial);
+            config.allocator.destroy(data);
+            return error.Failed;
+        }
+        // The env's thread-safe functions are freed in its teardown, after
+        // its cleanup hooks have run (Node.js runs every hook, then closes
+        // the handles; the finalizer below covers a host that does not):
+        // from then on a late call from another thread is a no-op.
+        _ = c.napi_add_env_cleanup_hook(env.raw, &live.retireHook, @ptrFromInt(data.serial));
+        _ = c.takeMissingCall();
+        return data;
+    }
+
+    fn fromRaw(raw: *anyopaque) *InstanceData {
+        const data: *InstanceData = @ptrCast(@alignCast(raw));
+        if (std.debug.runtime_safety and data.magic != magic_value) {
+            @panic("napi-zig: this env's instance data is not napi-zig's: the addon (or a library it links) called napi_set_instance_data, which replaced the per-env state napi-zig keeps there. Use napi.InstanceData(T) for per-env data of your own.");
+        }
+        return data;
+    }
+
+    pub fn findUserSlot(data: *InstanceData, id: *const anyopaque) ?*UserSlot {
+        for (data.user_slots.items) |*slot| {
+            if (slot.id == id) return slot;
+        }
+        return null;
+    }
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };
@@ -382,10 +533,19 @@ pub const InstanceData = struct {
 
     fn finalize(raw_env: c.napi_env, raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
         const data: *InstanceData = @ptrCast(@alignCast(raw.?));
+        const env: Env = .{ .raw = raw_env };
+        // Other threads' late calls are no-ops from here on.
+        live.retire(data.serial);
+        // The addon's values first, newest first, while napi-zig's state
+        // is still whole (a `deinit` may delete its references, release
+        // its handles...).
+        data.finalizing = true;
+        while (data.user_slots.pop()) |slot| slot.destroy(slot.value, env);
+        data.user_slots.deinit(config.allocator);
         for (data.constructors.items) |entry| _ = c.napi_delete_reference(raw_env, entry.ref);
         data.constructors.deinit(config.allocator);
         data.instances.deinit(config.allocator);
-        data.task_hubs.deinit(.{ .raw = raw_env });
+        data.task_hubs.deinit(env);
         if (data.spare_call_arena) |state| state.promote(config.allocator).deinit();
         if (data.transcode_buffer) |buffer| config.allocator.free(buffer);
         if (data.path_error != null) _ = c.napi_delete_reference(raw_env, data.path_error);
