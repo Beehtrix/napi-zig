@@ -285,6 +285,10 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: method is bound to a '*unbound_property.Scale', so its first parameter must be '*unbound_property.Scale' or '*const unbound_property.Scale'",
         },
         .{
+            .file = "generator_extends.zig",
+            .expected = "napi: generator_extends.Gen is a generator class (napi_iterator), which cannot extend another class",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,
