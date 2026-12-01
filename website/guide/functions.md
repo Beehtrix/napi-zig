@@ -91,8 +91,12 @@ that was meant. A fraction, `NaN` or an infinity is a `TypeError`.
 
 ## Strings, slices, arrays and tuples
 
-`[]const u8` is a UTF-8 string. A function that builds a new string asks for
-an allocator - see [Allocators & memory](/guide/memory):
+`[]const u8` is a UTF-8 string. (A `[:0]const u8` parameter is the same
+string, 0-terminated for C APIs; it refuses a string with a NUL character
+inside - `TypeError: string contains a NUL character` - which C would read
+only up to there, while `[]const u8` keeps it whole.) A function that
+builds a new string asks for an allocator - see
+[Allocators & memory](/guide/memory):
 
 ```zig
 /// Builds a greeting. The allocator is a per-call arena: the result is

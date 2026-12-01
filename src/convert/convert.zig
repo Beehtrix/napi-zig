@@ -754,14 +754,21 @@ fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocato
     var stack: [256]u8 = undefined;
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env.raw, value, &stack, stack.len, &len) != .ok) return mismatch(env, value, "string");
-    if (len + 4 < stack.len) {
+    const buf = if (len + 4 < stack.len) short: {
         const copy = try arena.allocSentinel(u8, len, 0);
         @memcpy(copy, stack[0..len]);
-        return copy;
+        break :short copy;
+    } else long: {
+        try env.check(c.napi_get_value_string_utf8(env.raw, value, null, 0, &len));
+        const copy = try arena.allocSentinel(u8, len, 0);
+        try env.check(c.napi_get_value_string_utf8(env.raw, value, copy.ptr, len + 1, null));
+        break :long copy;
+    };
+    // A 0-terminated string ends at its first NUL for whoever reads it as
+    // one: refuse a string that has one inside rather than cut it (#21).
+    if (comptime p.sentinel() != null) {
+        if (std.mem.indexOfScalar(u8, buf, 0) != null) return env.throw(.type_error, "string contains a NUL character", .{});
     }
-    try env.check(c.napi_get_value_string_utf8(env.raw, value, null, 0, &len));
-    const buf = try arena.allocSentinel(u8, len, 0);
-    try env.check(c.napi_get_value_string_utf8(env.raw, value, buf.ptr, len + 1, null));
     return buf;
 }
 

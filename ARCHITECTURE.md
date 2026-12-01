@@ -500,7 +500,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `i64`, `u64`, `isize`, `usize` | `number` (checked: must be a safe integer, else `RangeError`; BigInt accepted as input) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool` / `void` | `boolean` / `undefined` (`void`) |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; as input, `[:0]const u8` refuses a string with a NUL inside: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (length checked) |
 | tuple `struct { A, B }` | `[A, B]` (length checked) |

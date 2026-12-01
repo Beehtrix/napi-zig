@@ -120,6 +120,23 @@ describe('strings', () => {
     assert.equal(addon.byteLength('x'.repeat(100_000)), 100_000)
   })
 
+  test('a 0-terminated string refuses an embedded NUL (#21)', () => {
+    const nul = { name: 'TypeError', message: 'string contains a NUL character' }
+    // `[]const u8` keeps the whole string.
+    assert.equal(addon.byteLength('a\0b'), 3)
+    assert.equal(addon.byteLength('\0'), 1)
+    assert.equal(addon.byteLength('x'.repeat(1000) + '\0y'), 1002)
+    // `[:0]const u8` would be cut at the NUL by whoever reads it as C.
+    assert.equal(addon.cLength('ab'), 2)
+    assert.equal(addon.cLength(''), 0)
+    assert.equal(addon.cLength('é'.repeat(500)), 1000)
+    assert.throws(() => addon.cLength('a\0b'), nul)
+    assert.throws(() => addon.cLength('\0'), nul)
+    assert.throws(() => addon.cLength('ab\0'), nul)
+    assert.throws(() => addon.cLength('x'.repeat(1000) + '\0y'), nul)
+    assert.throws(() => addon.makeObject('a\0b', 1), nul)
+  })
+
   // Strings just over the 255 bytes read in one call: Node-API writes
   // whole characters only, so a multi-byte character that does not fit
   // leaves the buffer a few bytes short of full.

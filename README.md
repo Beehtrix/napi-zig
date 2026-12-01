@@ -151,7 +151,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `i64`, `u64`, `isize`, `usize` | `number` (phải là safe integer, nếu không: `RangeError`; nhận cả `bigint` đầu vào) |
 | `i128`, `u128`, `napi.BigInt(i64)`, `napi.BigInt(u64)` | `bigint` |
 | `bool`, `void` | `boolean`, `undefined` |
-| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8) |
+| `[]const u8`, `[:0]const u8`, `[]u8` | `string` (UTF-8; đầu vào `[:0]const u8` từ chối chuỗi chứa ký tự NUL: `TypeError`) |
 | `[]const T` | `T[]` |
 | `[N]T` | `[T, T, ...]` (kiểm tra độ dài) |
 | tuple `struct { A, B }` | `[A, B]` (kiểm tra độ dài) |

@@ -43,6 +43,11 @@ what the version number covers.
   64-bit integer, which also takes a `bigint`), else `... does not fit in
   i32` like any other value out of range. A fraction, `NaN` or an
   infinity is still a `TypeError` (`expected an integer, got 1.5`).
+- **A 0-terminated string refuses an embedded NUL** (#21). A JS string
+  with a `\0` inside, converted to a `[:0]const u8`, reached Zig whole but
+  0-terminated, so any C API it was handed to read it only up to the NUL.
+  It now throws `TypeError: string contains a NUL character`. `[]const
+  u8` keeps taking the whole string.
 
 ## [1.13.0]
 

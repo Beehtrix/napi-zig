@@ -70,6 +70,12 @@ pub fn greet(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "Hello, {s}!", .{name});
 }
 
+/// A 0-terminated string, for C APIs: a string with a NUL inside is
+/// refused, since C would read it only up to there.
+pub fn cLength(text: [:0]const u8) usize {
+    return std.mem.len(text.ptr);
+}
+
 pub fn byteLength(text: []const u8) usize {
     return text.len;
 }
