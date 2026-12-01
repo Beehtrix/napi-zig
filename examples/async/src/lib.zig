@@ -96,7 +96,13 @@ pub fn statsAsync(values: []const f64) !napi.Async(Range) {
     return .spawn(statsWork, .{values});
 }
 
+/// `spin` work functions running right now (tests wait for one to start
+/// instead of sleeping).
+var spinning_now = std.atomic.Value(u32).init(0);
+
 fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
+    _ = spinning_now.fetchAdd(1, .monotonic);
+    defer _ = spinning_now.fetchSub(1, .monotonic);
     var i: u64 = 0;
     while (i < iterations) : (i += 1) {
         if (i % 1024 == 0 and token.isCancelled()) return error.Cancelled;
@@ -108,6 +114,11 @@ fn spinWork(token: napi.CancelToken, iterations: u64) !u64 {
 /// A long computation that can be cancelled with an `AbortSignal`.
 pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
     return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
+}
+
+/// How many `spin` tasks are running on the pool right now.
+pub fn spinning() u32 {
+    return spinning_now.load(.monotonic);
 }
 
 // --- results of aborted tasks (1.13) -----------------------------------------------
@@ -1699,6 +1710,8 @@ pub const Inbox = struct {
     _waker: ?napi.Waker = null,
     /// Steps that ran (atomic: read on the JS thread while one runs).
     _steps: std.atomic.Value(u32) = .init(0),
+    /// Whether the latest `next` step is parked, waiting for a message.
+    _parked: bool = false,
     /// `throw()` with an error is survived this many times.
     _tolerance: u32,
 
@@ -1721,9 +1734,11 @@ pub const Inbox = struct {
         _ = self._steps.fetchAdd(1, .monotonic);
         self._mutex.lockUncancelable(io);
         defer self._mutex.unlock(io);
+        self._parked = false;
         if (self._messages.items.len == 0) {
             if (self._ended) return .{ .ready = null };
             self._waker = waker;
+            self._parked = true;
             return .pending;
         }
         const message = self._messages.orderedRemove(0);
@@ -1776,6 +1791,14 @@ pub const Inbox = struct {
 
     pub fn steps(self: *const Inbox) u32 {
         return self._steps.load(.monotonic);
+    }
+
+    /// Whether a `next` step is parked, waiting for a message (tests wait
+    /// for this instead of sleeping).
+    pub fn parked(self: *Inbox) bool {
+        self._mutex.lockUncancelable(io);
+        defer self._mutex.unlock(io);
+        return self._parked;
     }
 };
 

@@ -5,6 +5,20 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- **Timing-dependent async tests** (#28). Tests in `examples/async` that
+  slept a few milliseconds and hoped the thread pool had got somewhere
+  (`async_generator`, `threadsafe_return`, `cancel`) now wait for the
+  state they need: `Inbox.parked()` (a step is parked), `spinning()` (a
+  `spin` task is running) and the pool gate's run count, through
+  `eventually(...)` / `collectUntil(...)` helpers with a generous deadline
+  in the example's `load.mjs`. The late answer of the `askTimeout` test is
+  held back until the wait has timed out instead of racing a 200 ms timer,
+  and the pool-gate test now checks that every job parked (24 runs).
+
 ## [1.13.0]
 
 ### Fixed

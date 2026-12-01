@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon } from '../load.mjs'
+import { addon, eventually } from '../load.mjs'
 
 describe('ThreadsafeFunction results (1.8)', () => {
   test('a thread waits for each answer', async () => {
@@ -52,12 +52,22 @@ describe('ThreadsafeFunction results (1.8)', () => {
 
   test('a wait can time out', async () => {
     assert.equal(await addon.askTimeout(5000, (n) => n + 1), 2)
+    // The answer is held back until the wait has timed out.
+    let called
+    const asked = new Promise((resolve) => { called = resolve })
+    let answer
     await assert.rejects(
-      addon.askTimeout(20, () => new Promise((resolve) => setTimeout(() => resolve(1), 200))),
+      addon.askTimeout(20, () => {
+        called()
+        return new Promise((resolve) => { answer = resolve })
+      }),
       { message: 'Timeout' },
     )
-    // (The late answer lands on a call nobody waits for.)
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    // The late answer lands on a call nobody waits for (the addon takes it
+    // before this function goes on: its reaction is queued first).
+    await asked
+    answer(1)
+    await null
   })
 
   test('waiting on the JS thread is refused', () => {
@@ -101,15 +111,16 @@ describe('spawnOnPool with a Waker (1.8)', () => {
     const through = Array.from({ length: 12 }, (_, id) => new Promise((resolve) => {
       addon.waitAtPoolGate(id, (n, label) => resolve([n, label]))
     }))
+    // Every job has run and parked...
+    await eventually(() => addon.poolGateRuns() - before === 12, 'every job parked')
+    // ...and the pool still runs other work.
     assert.equal(await addon.fibAsync(20), 6765)
-    await new Promise((resolve) => setTimeout(resolve, 20))
     addon.setPoolGate(true)
     const results = await Promise.all(through)
     assert.deepEqual(results, Array.from({ length: 12 }, (_, id) => [id, 'through']))
-    // Each job ran once to park and once more when woken (a job that ran
-    // after the gate opened ran once).
+    // Each job ran once to park and once more when woken.
     const runs = addon.poolGateRuns() - before
-    assert.ok(runs >= 12 && runs <= 24, `runs: ${runs}`)
+    assert.equal(runs, 24, `runs: ${runs}`)
     addon.setPoolGate(false)
   })
 })

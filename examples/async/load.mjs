@@ -24,3 +24,29 @@ export const runtime = globalThis.Bun ? 'bun' : globalThis.Deno ? 'deno' : 'node
 export const gc = runtime === 'bun'
   ? () => globalThis.Bun.gc(true)
   : (v8.setFlagsFromString('--expose-gc'), vm.runInNewContext('gc'))
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Waits until `condition()` holds, polling, and fails with `what` if it
+// does not within `timeoutMs` - a bound far beyond what it should take.
+// Tests wait for the state they need (a counter or flag the addon reports)
+// rather than sleeping for a fixed time, which a slow machine can outlast.
+export async function eventually(condition, what = 'the condition', timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`gave up after ${timeoutMs} ms waiting for ${what}`)
+    await pause(1)
+  }
+}
+
+// Collects garbage until `condition()` holds: for at least `rounds` rounds
+// and, with `timeoutMs`, until that much time has passed. Returns whether
+// it holds. (Finalizers run from the event loop, after a collection.)
+export async function collectUntil(condition, { rounds = 40, timeoutMs = 0 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (let round = 0; !condition() && (round < rounds || Date.now() < deadline); round++) {
+    gc()
+    await pause(1)
+  }
+  return condition()
+}

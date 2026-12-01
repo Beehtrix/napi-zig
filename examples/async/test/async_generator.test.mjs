@@ -1,18 +1,8 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, gc, runtime } from '../load.mjs'
+import { addon, collectUntil, eventually, runtime } from '../load.mjs'
 
 const { Inbox } = addon
-
-async function collectUntil(condition) {
-  for (let attempt = 0; attempt < 40 && !condition(); attempt++) {
-    gc()
-    await new Promise((resolve) => setTimeout(resolve, 1))
-  }
-  return condition()
-}
-
-const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms))
 
 describe('throw() on napi.AsyncIterator (1.12)', () => {
   test('without a throw hook the iteration ends, rejecting with the value itself', async () => {
@@ -76,9 +66,11 @@ describe('async generator classes (napi_iterator = .async)', () => {
     const promise = inbox.next()
     assert.ok(promise instanceof Promise)
     assert.deepEqual(await promise, { value: 'a', done: false })
-    setTimeout(() => inbox.end(), 5)
+    // Ended while the loop waits for a third message.
+    const ending = eventually(() => inbox.parked(), 'a parked step').then(() => inbox.end())
     const seen = []
     for await (const message of inbox) seen.push(message)
+    await ending
     assert.deepEqual(seen, ['b'])
     assert.deepEqual(await inbox.next(), { value: undefined, done: true })
   })
@@ -94,7 +86,8 @@ describe('async generator classes (napi_iterator = .async)', () => {
   test('a step waits without a thread until woken (napi.Poll)', async () => {
     const inboxes = Array.from({ length: 16 }, () => new Inbox())
     const pending = inboxes.map((inbox) => inbox.next())
-    await tick()
+    // All 16 parked at once: more than there are pool threads.
+    await eventually(() => inboxes.every((inbox) => inbox.parked()), 'every step parked')
     inboxes.forEach((inbox, i) => inbox.push(`m${i}`))
     const results = await Promise.all(pending)
     assert.deepEqual(results.map((r) => r.value), inboxes.map((_, i) => `m${i}`))
@@ -103,9 +96,10 @@ describe('async generator classes (napi_iterator = .async)', () => {
   test('requests are answered in order, one step at a time', async () => {
     const inbox = new Inbox(1)
     const answers = Promise.all([inbox.next(), inbox.throw(new Error('survived')), inbox.next('#'), inbox.return(), inbox.next()])
-    await tick()
+    await eventually(() => inbox.parked(), 'the first next() parked')
     inbox.push('1')
-    await tick()
+    // Steps: next (parked), next (woken), throw, next('#') (parked).
+    await eventually(() => inbox.steps() >= 4 && inbox.parked(), "next('#') parked")
     inbox.push('2')
     inbox.push('unread')
     assert.deepEqual(await answers, [
@@ -157,7 +151,7 @@ describe('async generator classes (napi_iterator = .async)', () => {
     const inbox = new Inbox()
     const waiting = inbox.next()
     const ended = inbox.return()
-    await tick()
+    await eventually(() => inbox.parked(), 'the step parked')
     inbox.push('late')
     assert.deepEqual(await waiting, { value: 'late', done: false })
     assert.deepEqual(await ended, { value: 0, done: true })
@@ -182,6 +176,6 @@ describe('async generator classes (napi_iterator = .async)', () => {
       }
       for (let i = 0; i < 10; i++) new Inbox()
     })()
-    assert.ok(await collectUntil(() => addon.liveInboxes() <= before), `live=${addon.liveInboxes()} before=${before}`)
+    assert.ok(await collectUntil(() => addon.liveInboxes() <= before, { timeoutMs: 10_000 }), `live=${addon.liveInboxes()} before=${before}`)
   })
 })
