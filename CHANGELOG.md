@@ -5,6 +5,42 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.11.0]
+
+### Added
+
+- **`napi.ReadableStream(Iter)`** (experimental): a Zig producer handed to
+  JS as a `ReadableStream<Item>` that pulls it. `Iter` is an
+  `napi.AsyncIterator`'s (`next` on the pool, `!?Item`, or
+  `napi.Poll(?Item)` with a `napi.Waker`; optional `deinit`); fields
+  `state`, `high_water_mark` (default 1: the chunks the stream queues
+  ahead of its reader; 0: a step only while a `read()` waits) and
+  `class` (another `ReadableStream` class to construct, e.g. a polyfill).
+  The stream is made with `new ReadableStream({ pull, cancel }, {
+  highWaterMark })`, so it works where `ReadableStream.from` does not
+  (Node.js 20). `null` closes it, an error errors it, `cancel` ends the
+  iteration like `return()` (a parked step is not run again); once the
+  stream has ended it lets go of the iterator, whose `deinit` then runs
+  on collection. A pull waiting for a step holds the stream, so whoever
+  waits on it stays reachable.
+
+### Changed
+
+- Stable now (unchanged since 1.10, after a release of green CI):
+  `napi_union`, `napi_members` for plain structs, the caller's stack on
+  async rejections (`napi_async_stack_traces`), `napi.defineClass` /
+  `napi.defineProperties` / `napi.Property` / `napi.bind`, and
+  `napi_init`.
+- The napi-rs compatibility suite passes 214 tests (from 209): the three
+  `createReadableStream*` tests (and the erroring-stream regression test
+  now drains real errored streams), `Option<T>` validation from `strict`,
+  and references across two loads of the addon from `multi-env`. The
+  `strict`, `multi-env` and `async-task-settle` files are classified test
+  by test - most assert napi-rs's error texts or internals - so the tests
+  not ported went from 87 to 30. The harness maps `web-streams-polyfill`
+  to a subclass of the host's `ReadableStream`, and the manifest takes an
+  explicit `pass` status.
+
 ## [1.10.0]
 
 ### Fixed

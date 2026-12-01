@@ -66,6 +66,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` calls, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). |
+| `async/readable_stream.zig` | `ReadableStream(Iter)` (1.11): an `AsyncIterator` handed to JS inside a `ReadableStream` the host constructs; the underlying source's `pull` / `cancel` are native functions that call the iterator's `next()` / `return()` and enqueue, close or error through the controller. |
 | `async/stream_reader.zig` | `ReadableStreamReader(T)` (1.9): a JS `ReadableStream` read from Zig. Two thread-safe functions whose JS callbacks are native functions bound to the JS reader (`read`, `cancel`), built on the reply machinery of `threadsafe_function.zig`; a refcounted state (spin lock) holds the read in flight and the `Waker` of the `next` waiting for it, which a cancel wakes. |
 | `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
 | `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) and `Async` work functions that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams and tasks to the JS thread). |
@@ -166,7 +167,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
    Nothing is linked or executed, and since only signatures are inspected,
    no function body of the addon is analyzed.
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
-   live in per-env instance data, so the addon works in worker threads.
+   live in per-env instance data, so the addon works in worker threads,
+   and an image loaded twice in one thread has two sets of classes. Type
+   tags (item 8) belong to the image, not the env, so such loads accept
+   each other's instances: same code, same layout, same thread.
 8. **Type-safe unwrapping.** Every wrapped object carries one napi-zig type
    tag and a header pointing to a static `ClassInfo`; passing a foreign
    object where a class is expected is a `TypeError`, never a bad pointer
@@ -380,6 +384,20 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     cleanup hook releases it), not until GC; one value may back any
     number of properties and classes and is released once. A bound
     function's first parameter is that data, the way a method's is `self`.
+30. **A Zig `ReadableStream` is an async iterator the stream pulls (1.11).**
+    Rather than a third mode of the stream engine, `napi.ReadableStream`
+    is the very `AsyncIterator` object, read by the underlying source of a
+    stream made with the host's (or a given) `ReadableStream` constructor:
+    `pull` returns `next().then(onItem, onError)` (bound to the source and
+    the controller), so the stream's own queue and `highWaterMark` are the
+    read-ahead, steps stay one at a time, and `napi.Poll` steps work
+    unchanged. No `ReadableStream.from` (Node.js 20 lacks it, and it would
+    add a queue). The lesson of item 13 holds by construction: the
+    iterator's pending `napi_deferred` holds the promise whose reaction
+    holds the source, the controller and so the stream, for as long as the
+    step can settle it. Once the stream closes, errors or is cancelled the
+    source drops its iterator, so `deinit` does not wait for the stream
+    object to go.
 
 ## Lifetimes
 
@@ -395,6 +413,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Ref` | `deinit(env)` |
 | `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread, while the env lives) |
 | `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
+| `napi.ReadableStream(Iter)` state (1.11) | as an `AsyncIterator`'s; the stream holds the iterator until it closes, errors or is cancelled, and a pull waiting for a step holds the stream |
 | `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
 | `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)` |
 | Data bound with `napi.bind` (1.10) | its env is torn down (`D.deinit` then runs once) |
@@ -425,6 +444,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.AsyncIterator(Iter)` | `AsyncIterableIterator<Item>` |
 | `napi.Sink(S)` | `WritableStream<Chunk>` |
 | `napi.Duplex(D)` | `{ readable: ReadableStream<Out>; writable: WritableStream<In> }` (transform or concurrent) |
+| `napi.ReadableStream(Iter)` | `ReadableStream<Item>` (result; pulled from the iterator, 1.11) |
 | `napi.ReadableStreamReader(T)` | `ReadableStream<T>` (parameter only; 1.9) |
 | `napi.Bytes` | `Uint8Array` (as input: string, typed array or `ArrayBuffer`, copied) |
 | `napi.Typed(T, "ts")` | `ts` (converted like `T`) |

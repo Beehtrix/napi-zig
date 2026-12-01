@@ -82,7 +82,10 @@ export const manifest = {
     "should return Promise.reject() if arg is not Promise": { status: 'na', reason: "napi-rs's #[napi(return_if_invalid)] on an async fn" },
     "should validate Option<T>": { status: 'pass', reason: "asserts behaviour only (optional arguments, a TypeError for a wrong type)" },
   },
-  "hidden-property.spec.ts": { '*': { status: 'not-ported', reason: "passes vacuously when CounterRepro is missing; CounterRepro (an async-iterable class) not implemented yet", run: false } },
+  "hidden-property.spec.ts": {
+    '*': { status: 'not-ported', reason: "CounterRepro is a napi-rs AsyncGenerator class (an instance whose [Symbol.asyncIterator]() has next/return/throw); napi-zig has no generator classes yet (a napi.AsyncIterator has no throw())", run: false },
+    "[[InstanceRef]] should be non-writable and non-configurable": { status: 'na', reason: "asserts the attributes of napi-rs's internal [[InstanceRef]] property of its generator objects" },
+  },
   "well-known-symbol.spec.ts": {
     "declarations use computed well-known symbol keys": { status: 'na', reason: "compares napi-rs's generated index.d.cts (napi-zig writes `[Symbol.toStringTag]` members to its own index.d.ts)" },
   },

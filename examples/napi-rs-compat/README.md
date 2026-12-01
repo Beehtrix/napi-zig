@@ -37,12 +37,11 @@ yet (not run); **skipped upstream** - `test.skip` / `skipIf` in napi-rs.
 The runner fails if a test expected to pass fails, or if a test marked as a
 gap or not ported passes (so the manifest stays honest).
 
-| Spec file | Pass | Gap (fails) | N/A (skipped) | Not ported | Skipped upstream |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `async-arg-refs.spec.ts` | 0 | 0 | 6 | 0 | 0 |
 | `async-exit.spec.ts` | 0 | 0 | 0 | 1 | 0 |
 | `async-generator-gc.spec.ts` | 0 | 0 | 0 | 0 | 3 |
-| `async-task-settle.spec.ts` | 0 | 0 | 0 | 31 | 0 |
+| `async-task-settle.spec.ts` | 0 | 0 | 31 | 0 | 0 |
 | `constructor-typedef.spec.ts` | 0 | 0 | 3 | 0 | 0 |
 | `copy-from.spec.ts` | 0 | 0 | 15 | 0 | 0 |
 | `deferred-abandon-release.spec.ts` | 0 | 0 | 10 | 0 | 0 |
@@ -51,25 +50,25 @@ gap or not ported passes (so the manifest stays honest).
 | `error-msg.spec.ts` | 0 | 0 | 1 | 0 | 0 |
 | `external.spec.ts` | 5 | 0 | 6 | 0 | 0 |
 | `generator.spec.ts` | 0 | 0 | 0 | 24 | 0 |
-| `hidden-property.spec.ts` | 0 | 0 | 0 | 3 | 0 |
-| `multi-env.spec.ts` | 0 | 0 | 0 | 4 | 0 |
+| `hidden-property.spec.ts` | 0 | 0 | 1 | 2 | 0 |
+| `multi-env.spec.ts` | 1 | 0 | 3 | 0 | 0 |
 | `object-attr.spec.ts` | 2 | 0 | 0 | 0 | 0 |
 | `property-names.spec.ts` | 0 | 0 | 4 | 0 | 0 |
-| `strict.spec.ts` | 0 | 0 | 0 | 18 | 0 |
+| `strict.spec.ts` | 1 | 0 | 17 | 0 | 0 |
 | `symbol-for.spec.mjs` | 12 | 0 | 1 | 0 | 0 |
 | `type-tag.spec.ts` | 5 | 0 | 0 | 1 | 0 |
 | `typed-array-input-gc.spec.ts` | 1 | 0 | 1 | 0 | 0 |
 | `typed-array-sync.spec.ts` | 0 | 0 | 8 | 0 | 0 |
-| `values.spec.ts` | 170 | 0 | 43 | 5 | 1 |
+| `values.spec.ts` | 173 | 0 | 43 | 2 | 1 |
 | `well-known-symbol.spec.ts` | 10 | 0 | 1 | 0 | 0 |
-| **Total** | **209** | **0** | **126** | **87** | **4** |
+| **Total** | **214** | **0** | **178** | **30** | **4** |
 
 `values.spec.ts` (napi-rs's main suite: numbers, strings, arrays, maps,
 sets, enums, objects, classes, callbacks, promises, async tasks, abort
 signals, BigInt, dates, buffers and typed arrays, thread-safe functions,
 handle scopes, ...): of its 175 tests that are not specific to Rust or
-napi-rs, 170 pass and 5 are not ported yet, with no gap left (164, 6 and 5
-before napi-zig 1.10; 144, 27 and 6 before 1.9; 126, 45 and 6 before 1.8 -
+napi-rs, 173 pass and 2 are not ported yet, with no gap left (170, 0 and 5
+before napi-zig 1.11; 164, 6 and 5 before 1.10; 144, 27 and 6 before 1.9; 126, 45 and 6 before 1.8 -
 see the gaps closed below).
 
 Not copied: napi-rs's other 30 spec files - the `wasi-*` files (napi-rs's
@@ -124,6 +123,34 @@ hand with `napi.Value` and `napi.c` - that is noted in the source:
 
 ## Gaps, by value
 
+Closed in napi-zig 1.11 (with tests in the regular suites; 5 more copied
+tests pass, and 54 more are classified test by test):
+
+- **Creating a JS `ReadableStream` from Zig** (3): `napi.ReadableStream(Iter)`,
+  an async iterator's producer pulled by a stream the host constructs
+  (`createReadableStream`, `createReadableStreamWithObject`, and
+  `createReadableStreamFromClass` with a given class -
+  `web-streams-polyfill` resolves to `harness/web-streams-polyfill.mjs`, a
+  subclass of the host's `ReadableStream`); `createErroringReadableStream`
+  is ported too, so the heap-corruption regression test now drains real
+  errored streams (it passed before only because the export was missing);
+- **`strict.spec`**: the `Option<T>` test passes (`validateOptional`); the
+  other 17 assert napi-rs's `#[napi(strict)]` / `return_if_invalid`
+  error codes and texts (N/A: napi-zig always validates and throws its own
+  `TypeError`);
+- **`multi-env.spec`**: two loads of the addon in one worker keep their own
+  references (passes as is). The Reflect cache and the env-less class
+  lookup are napi-rs internals (N/A). Each load builds, accepts and checks
+  its own classes, but napi-zig recognizes instances by a type tag that
+  belongs to the image, not the env, so one load accepts another load's
+  instance where napi-rs throws its own text (N/A, a deliberate
+  difference: same code, same layout, same thread);
+- **`async-task-settle.spec`** (31): every test asserts napi-rs's settle
+  mode or settle counters (N/A);
+- **`hidden-property.spec`**: one test asserts the attributes of napi-rs's
+  internal `[[InstanceRef]]` property (N/A); the other two need a
+  generator class (not ported).
+
 Closed in napi-zig 1.10 (with tests in the regular suites; 10 more copied
 tests pass, and 6 newly ported ones):
 
@@ -174,16 +201,21 @@ tests pass):
 - **Per-member property attributes** (2): `napi_members` with
   `.writable` / `.enumerable` / `.configurable`.
 
-No gap is open. Candidates for the not-ported files, most valuable first:
+No gap is open. What is left to port, most valuable first:
 
-1. **Creating a JS `ReadableStream` from Zig** (3 in `values.spec`): today
-   a `napi.AsyncIterator` handed to `ReadableStream.from` in JS;
-2. **Generator classes** (`generator`, 24; `hidden-property`, 3, mostly
-   napi-rs's generator object shape): `napi.Iterator` /
-   `napi.AsyncIterator` are the napi-zig equivalents, without `throw`;
-3. **`AsyncTask` settle modes and teardown** (`async-task-settle`, 31;
-   `async-exit`, 1), **strict mode** (`strict`, 18, mostly napi-rs error
-   texts), **multiple envs** (`multi-env`, 4);
+1. **Generator classes** (`generator`, 24; `hidden-property`, 2): an
+   instance that is itself an iterator (its prototype inherits
+   `Iterator.prototype`, so the iterator helpers work) with `next(value)`,
+   `return(value)`, `throw(error)`, and the async flavour. `napi.Iterator`
+   / `napi.AsyncIterator` are today's equivalents, as separate objects and
+   without `throw`. A framework feature (a class marker plus typegen), not
+   a fixture;
+2. **`fetch`** (`async-exit`, 1): an HTTP client returning a `Response`
+   whose body is a `napi.ReadableStream` - the stream part exists now, the
+   HTTP client is a fixture of its own;
+3. `values.spec` (2): `CssStyleSheet` / `CssRuleList` (a weak reference to
+   the parent instance) and `extendsJavascriptError`; `type-tag` (1):
+   napi-rs's manual wrap helpers;
 4. **Static data for `napi.ExternalString`** (0 failing, worked around):
    it always frees what it is given, so static text must be copied first
    (napi-rs `from_static`); handing it a no-op allocator is not enough,
@@ -205,7 +237,8 @@ Fixed in napi-zig along the way (with tests in the regular suites):
 
 - `harness/register.mjs` (`node --import`) maps the test-only dependencies
   to local stand-ins: `ava` -> `harness/ava.mjs`, `sinon` (`spy`) and `rxjs`
-  (`Subject`, `take`) to tiny shims, `core-js/*` to an empty module (Node.js
+  (`Subject`, `take`) to tiny shims, `web-streams-polyfill` to a subclass
+  of the host's `ReadableStream`, `core-js/*` to an empty module (Node.js
   has the polyfills). `__tests__/test.framework.js` is napi-rs's own file:
   it imports `ava` and so gets the shim.
 - `harness/ava.mjs` implements the part of ava's API the files use on top
