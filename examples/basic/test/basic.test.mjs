@@ -48,6 +48,15 @@ describe('numbers and booleans', () => {
     assert.throws(() => addon.addU64(Number.MAX_SAFE_INTEGER, 1), { name: 'RangeError', message: /not a safe integer/ })
   })
 
+  test('u64 arguments: unsafe integers are a RangeError, fractions a TypeError', () => {
+    assert.throws(() => addon.addU64(2 ** 53, 1), { name: 'RangeError', message: /^9007199254740992 is not a safe integer/ })
+    assert.throws(() => addon.addU64(2 ** 60, 1), { name: 'RangeError', message: /not a safe integer/ })
+    assert.throws(() => addon.addU64(1.5, 1), { name: 'TypeError', message: /expected an integer/ })
+    // Narrower types keep their own range message.
+    assert.throws(() => addon.sum(2 ** 53, 0), { name: 'RangeError', message: /does not fit in i32/ })
+    assert.throws(() => addon.sum(Infinity, 0), { name: 'TypeError', message: /expected an integer/ })
+  })
+
   test('u128 and BigInt wrappers map to bigint', () => {
     assert.equal(addon.factorial(5), 120n)
     assert.equal(addon.factorial(30), 265252859812191058636308480000000n)

@@ -5,6 +5,17 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- **A whole number past 2^53 as an integer argument was a `TypeError`
+  ("expected an integer").** `addon.add(2 ** 53)` for an `i64` parameter
+  now throws `RangeError: 9007199254740992 is not a safe integer; pass a
+  bigint instead`, like the other out-of-range values. Fractions, `NaN` and
+  `Infinity` stay a `TypeError`, and integer types narrower than 54 bits
+  keep their `does not fit in` message.
+
 ## [1.12.1]
 
 ### Added

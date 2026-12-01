@@ -588,8 +588,13 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
 }
 
 fn intFromDouble(comptime T: type, env: Env, double: f64) Error!T {
-    if (!(double == @trunc(double)) or @abs(double) > max_safe_integer) {
+    if (!std.math.isFinite(double) or double != @trunc(double)) {
         return env.throw(.type_error, "expected an integer, got {d}", .{double});
+    }
+    // A whole number past 2^53 is still an integer, but it may have been
+    // rounded on its way from JS: 64-bit types take a bigint for these.
+    if (@typeInfo(T).int.bits > 53 and @abs(double) > max_safe_integer) {
+        return env.throw(.range_error, "{d} is not a safe integer; pass a bigint instead", .{double});
     }
     const min: f64 = @floatFromInt(std.math.minInt(T));
     const max: f64 = @floatFromInt(@min(std.math.maxInt(T), max_safe_integer));

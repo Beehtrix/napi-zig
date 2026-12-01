@@ -30,6 +30,19 @@ describe('classes', () => {
     assert.throws(() => counter.add(Number.MAX_SAFE_INTEGER), { name: 'RangeError', message: /not a safe integer/ })
   })
 
+  test('integer arguments past the safe range are a RangeError, not a TypeError', () => {
+    const counter = new Counter(0)
+    // 2 ** 53 is a whole number, so "expected an integer" would mislead.
+    assert.throws(() => counter.add(2 ** 53), { name: 'RangeError', message: /^9007199254740992 is not a safe integer/ })
+    assert.throws(() => counter.add(-(2 ** 53)), { name: 'RangeError', message: /^-9007199254740992 is not a safe integer/ })
+    assert.throws(() => counter.add(1.5), { name: 'TypeError', message: /expected an integer, got 1\.5/ })
+    assert.throws(() => counter.add(Infinity), { name: 'TypeError', message: /expected an integer/ })
+    assert.equal(counter.get(), 0)
+    // The edges of the safe range, and bigint input, still convert.
+    assert.equal(counter.add(Number.MAX_SAFE_INTEGER - 1), Number.MAX_SAFE_INTEGER - 1)
+    assert.equal(new Counter(2n ** 40n).get(), 2 ** 40)
+  })
+
   test('fields are accessor properties', () => {
     const counter = new Counter(1)
     counter.value = 10
