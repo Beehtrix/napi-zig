@@ -7,6 +7,12 @@ describe('constants', () => {
     assert.equal(addon.VERSION, '0.1.0')
     assert.equal(addon.MAX_ITEMS, 1024)
   })
+
+  test('napi_init adds exports a declaration cannot name (1.10)', () => {
+    assert.equal(addon[Symbol.for('basic.initialized')], true)
+    assert.equal('napi_init' in addon, false)
+    assert.equal('napiInit' in addon, false)
+  })
 })
 
 describe('numbers and booleans', () => {

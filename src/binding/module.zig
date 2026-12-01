@@ -10,6 +10,7 @@ const class = @import("class.zig");
 const naming = @import("../core/naming.zig");
 const Env = @import("../core/env.zig").Env;
 const Error = @import("../core/env.zig").Error;
+const Value = @import("../core/value.zig").Value;
 
 /// Decl names with a meaning to napi-zig; never exported to JS.
 pub fn isReservedDecl(comptime name: []const u8) bool {
@@ -176,7 +177,29 @@ pub fn module(comptime Root: type) void {
                 env.throwZigError(err);
                 return null;
             };
+            if (@hasDecl(Root, "napi_init")) {
+                initHook(env, exports) catch |err| {
+                    env.throwZigError(err);
+                    return null;
+                };
+            }
             return exports;
+        }
+
+        /// `pub fn napi_init(env: napi.Env, exports: napi.Value) !void` in
+        /// the root runs once per env after the declarations are exported,
+        /// to add what a declaration cannot say (a symbol-keyed export,
+        /// values computed at load time). (1.10)
+        fn initHook(env: Env, exports: c.napi_value) anyerror!void {
+            const F = @TypeOf(Root.napi_init);
+            const info = @typeInfo(F);
+            if (info != .@"fn" or info.@"fn".param_types.len != 2 or info.@"fn".param_types[0] != Env or
+                info.@"fn".param_types[1] != Value or function.Payload(F) != void)
+            {
+                @compileError("napi: napi_init must be `fn (napi.Env, napi.Value) void` or `!void` (the env and the exports object)");
+            }
+            const result = Root.napi_init(env, .{ .env = env, .raw = exports });
+            if (@typeInfo(@TypeOf(result)) == .error_union) try result;
         }
 
         fn apiVersion() callconv(.c) i32 {

@@ -598,3 +598,9 @@ pub const version = struct {
         return major >= m;
     }
 };
+
+/// Runs once per env after the declarations are exported (1.10): adds an
+/// export a declaration cannot name.
+pub fn napi_init(env: napi.Env, exports: napi.Value) !void {
+    try exports.setProperty(try napi.Symbol.forKey(env, "basic.initialized"), true);
+}
