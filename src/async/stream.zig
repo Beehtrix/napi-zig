@@ -421,14 +421,8 @@ fn Engine(comptime T: type, comptime duplex: bool) type {
             }
         };
 
-        const sink_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d736e6b, // "napi-snk"
-            .upper = std.hash.Wyhash.hash(4, @typeName(T)),
-        };
-        const source_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d737263, // "napi-src"
-            .upper = std.hash.Wyhash.hash(5, @typeName(T)),
-        };
+        const sink_tag: c.napi_type_tag = config.typeTag(0x6e6170692d736e6b, @typeName(T)); // "napi-snk"
+        const source_tag: c.napi_type_tag = config.typeTag(0x6e6170692d737263, @typeName(T)); // "napi-src"
 
         pub fn create(env: Env, state: T, writable_hwm: u32, readable_hwm: u32) Error!c.napi_value {
             const box = try config.allocator.create(Box);

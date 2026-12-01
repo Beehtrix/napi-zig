@@ -11,9 +11,10 @@
 //!     }
 //!
 //! The JS value is a Node-API external: it has no properties or prototype
-//! and JS can only pass it back. It is type-tagged with `T`, so an external
-//! of another type - from this addon, another addon or `napi_create_external`
-//! - is refused with a `TypeError` instead of being reinterpreted. When the
+//! and JS can only pass it back. It is type-tagged with `T` and the addon
+//! (its name, 1.13), so an external of another type, one made by another
+//! addon (even for a type of the same name) or by `napi_create_external`
+//! is refused with a `TypeError` instead of being reinterpreted. When the
 //! handle is garbage collected, `T.deinit` runs (if declared; it may take a
 //! `napi.Env`) and the memory is freed. TypeScript sees a branded type
 //! (`ExternalObject<'Cursor'>`), so externals of different types do not mix
@@ -43,11 +44,11 @@ pub fn External(comptime T: type) type {
         pub const napi_ts = .{ .literal = "ExternalObject<'" ++ name ++ "'>" };
         pub const napi_external = T;
 
-        /// What identifies externals of `T`.
-        pub const tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d657874, // "napi-ext"
-            .upper = std.hash.Wyhash.hash(2, @typeName(T)),
-        };
+        /// What identifies externals of `T` made by this addon: `T`'s
+        /// type name, and from 1.13 the addon's (`config.image_id`), so
+        /// that two addons with a type of the same name refuse each
+        /// other's handles.
+        pub const tag: c.napi_type_tag = config.typeTag(0x6e6170692d657874, @typeName(T)); // "napi-ext"
 
         /// Moves `value` to the heap, for returning to JS. If it is never
         /// returned, release it with `deinit`.

@@ -338,12 +338,10 @@ const Header = struct {
     info: *const ClassInfo,
 };
 
-/// One tag for every object wrapped by this build of napi-zig; the class is
-/// then identified through the header. (A foreign object never has the tag.)
-const box_tag: c.napi_type_tag = .{
-    .lower = 0x6e6170692d7a6967, // "napi-zig"
-    .upper = std.hash.Wyhash.hash(1, @typeName(Header) ++ @typeName(ClassInfo)),
-};
+/// One tag for every object wrapped by this addon; the class is then
+/// identified through the header. (A foreign object never has the tag:
+/// another napi-zig addon's has another `config.image_id` mixed in, 1.13.)
+const box_tag: c.napi_type_tag = config.typeTag(0x6e6170692d7a6967, @typeName(Header) ++ @typeName(ClassInfo)); // "napi-zig"
 
 pub fn Class(comptime T: type) type {
     if (!isClass(T)) @compileError("napi: '" ++ @typeName(T) ++ "' is not a class (it needs fields and at least one pub fn)");

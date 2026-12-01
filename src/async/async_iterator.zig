@@ -77,10 +77,7 @@ pub fn AsyncIterator(comptime Iter: type) type {
         pub const Item = E.Item;
         pub const napi_ts = .{ .async_iterator = Item };
 
-        const type_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d616974, // "napi-ait"
-            .upper = std.hash.Wyhash.hash(3, @typeName(Iter)),
-        };
+        const type_tag: c.napi_type_tag = config.typeTag(0x6e6170692d616974, @typeName(Iter)); // "napi-ait"
 
         /// Runs `Iter.deinit` for a value that never reached JS (an aborted
         /// `Async` result, 1.13).

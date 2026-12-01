@@ -37,6 +37,16 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{ .binding = .dynamic, .dir = "examples-dynamic" },
         .{ .binding = .import, .delay_load = true, .dir = "examples-delay-load" },
     };
+    // The basic example once more under another name (1.13): a second
+    // napi-zig addon with the very same types, whose handles the suite
+    // checks each build refuses (NAPI_ZIG_TWIN).
+    const twin = addAddonFrom(b, b, .{
+        .name = "basic_twin",
+        .root_source_file = b.path("examples/basic/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+    });
     for (node_examples) |name| {
         for (variants) |variant| {
             if (variant.delay_load and target.result.os.tag == .windows) continue;
@@ -53,8 +63,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             example.installTo(b, if (variant.binding == .import) example_step else dynamic_step, .{ .custom = dir });
             const tests = nodeTests(b, b.fmt("examples/{s}/test", .{name}), example);
             (if (variant.binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
+            const is_basic = std.mem.eql(u8, name, "basic");
+            if (is_basic) tests.addPrefixedFileArg("--env=NAPI_ZIG_TWIN=", twin.node_file);
             inline for (.{ "bun", "deno" }) |runtime| {
-                @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example).step);
+                const runtime_tests = runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example);
+                if (is_basic) runtime_tests.addPrefixedFileArg("--env=NAPI_ZIG_TWIN=", twin.node_file);
+                @field(runtime_steps, runtime).dependOn(&runtime_tests.step);
             }
         }
     }
