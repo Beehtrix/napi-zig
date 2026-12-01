@@ -125,8 +125,11 @@ good default:
 
 1. **build**: one `ubuntu-latest` job runs `npx napi-zig build --all` and
    uploads every binary and `index.d.ts`;
-2. **test**: the binaries are tested on Linux (x64 and arm64), macOS (arm64
-   and x64) and Windows, with Node.js 20 and 22;
+2. **test**: the binaries are tested on Linux (x64 and arm64), macOS and
+   Windows, with Node.js 20, 22 and 24; the `darwin-x64` binary (built,
+   like every other, on the Linux runner) runs under an x64 Node.js on an
+   Apple silicon runner, through Rosetta 2 - GitHub is retiring its Intel
+   macOS runners;
 3. **publish** (on a `v*` tag): `napi-zig artifacts` and
    `napi-zig publish --provenance`, with an npm token in the `NPM_TOKEN`
    secret.

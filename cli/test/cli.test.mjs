@@ -278,6 +278,16 @@ describe('napi-zig', () => {
     assert.deepEqual(pkg.exports['.'], { types: './index.d.ts', node: './index.js', browser: './browser.mjs', default: './index.js' })
     assert.match(readFileSync(join(project, 'browser.mjs'), 'utf8'), /export \{ default, load \} from '@acme\/hello-zig-wasm32-wasi'/)
     assert.match(readFileSync(join(project, 'build.zig.zon'), 'utf8'), /\.name = \.hello_zig,/)
+    // The workflow: no retired runner, current Node.js versions, darwin-x64
+    // tested with an x64 Node.js on Apple silicon, every job time-limited.
+    const workflow = readFileSync(join(project, '.github', 'workflows', 'ci.yml'), 'utf8')
+    assert.doesNotMatch(workflow, /macos-1[0-3]\b/)
+    assert.match(workflow, /node: \[20, 22, 24\]/)
+    assert.match(workflow, /- os: macos-latest\n\s+node: 22\n\s+arch: x64/)
+    const jobs = workflow.slice(workflow.indexOf('\njobs:\n'))
+    assert.deepEqual(jobs.match(/^ {2}[a-z]+:$/gm), ['  build:', '  test:', '  publish:'])
+    assert.equal(jobs.match(/^ {4}timeout-minutes: \d+$/gm)?.length, 3)
+    assert.match(workflow, /^permissions:\n {2}contents: read$/m)
     assert.equal(napiZig(['new', '@acme/hello-zig'], tmp).status, 1, 'refuses to overwrite')
     assert.equal(napiZig(['new', 'Not A Name'], tmp).status, 1)
   })

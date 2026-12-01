@@ -186,8 +186,8 @@ npx napi-zig publish            # platform packages first, the main package last
 
 `npm run release` does all three steps. In practice you let CI do it: the
 generated `.github/workflows/ci.yml` builds every target on one Linux
-runner, tests the binaries on Linux, macOS and Windows with Node.js 20 and
-22, and publishes when you push a `v*` tag (it needs an npm automation token
+runner, tests the binaries on Linux, macOS and Windows with Node.js 20, 22
+and 24, and publishes when you push a `v*` tag (it needs an npm automation token
 in the `NPM_TOKEN` repository secret, and publishes with `--provenance`).
 
 ```sh

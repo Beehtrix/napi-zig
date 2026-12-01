@@ -27,6 +27,13 @@ what the version number covers.
 
 ### Changed
 
+- **The CI workflow of new projects** (#26) no longer uses the retired
+  `macos-13` runner: every binary is still cross-compiled on the Linux
+  runner, and the `darwin-x64` one is now tested with an x64 Node.js on
+  `macos-latest` (Apple silicon, through Rosetta 2). Node.js 24 joins 20
+  and 22 in the test matrix, and the workflow gets a top-level
+  `permissions: contents: read` and a `timeout-minutes` on every job.
+  Existing projects can copy `.github/workflows/ci.yml` from a new one.
 - **CI** (#25): the test matrix adds Node.js 24 on Linux, macOS and
   Windows (next to 22, and 20 on Linux). Bun and Deno are pinned
   (`BUN_VERSION` 1.4.5, `DENO_VERSION` 2.9.6 in `ci.yml`) instead of
