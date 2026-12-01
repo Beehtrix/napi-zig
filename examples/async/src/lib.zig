@@ -849,8 +849,10 @@ const Channel = struct {
                 self.messages.clearRetainingCapacity();
                 self.head = 0;
             }
-            // A write may be waiting for the room.
-            waker.wake();
+            // A write may be waiting for the room - unless this read is
+            // about to fail: the error tears the stream down and ends that
+            // write with it, whereas a wake could let it complete first.
+            if (!std.mem.eql(u8, message, "boom")) waker.wake();
             break :taken message;
         };
         defer napi.allocator.free(message);
