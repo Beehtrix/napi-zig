@@ -3,7 +3,7 @@
 // Turns the `--json` output of run.mjs into the Markdown tables of
 // README.md. Several files from the same runtime (repeated runs) are
 // merged: each cell is the median of the runs' medians, with the best batch
-// of any run in parentheses, and the spread between the runs' medians is
+// of any run in parentheses, and how far the runs' medians stray from it is
 // reported per runtime. With `--readme`, the tables replace what is between
 // the `<!-- results:<runtime> -->` and `<!-- /results:<runtime> -->`
 // markers (runtime: `node` or `bun`); otherwise they are printed.
@@ -56,8 +56,9 @@ function table(group) {
       const results = group.map((run) => run.results[index]?.results[label]).filter((r) => r && !r.error)
       if (results.length === 0) return group.some((run) => run.results[index]?.results[label]?.error) ? 'error' : '-'
       const medians = results.map((r) => r.median)
-      if (medians.length > 1) spreads.push(Math.max(...medians) / Math.min(...medians) - 1)
-      return `${format(median(medians))} (${format(Math.max(...results.map((r) => r.best)))})`
+      const merged = median(medians)
+      if (medians.length > 1) spreads.push(median(medians.map((m) => Math.abs(m - merged) / merged)))
+      return `${format(merged)} (${format(Math.max(...results.map((r) => r.best)))})`
     })
     lines.push(`| \`${row.name}\` - ${row.note} | ${cells.join(' | ')} |`)
   }
@@ -65,8 +66,8 @@ function table(group) {
     const sorted = spreads.sort((a, b) => a - b)
     lines.push('')
     lines.push(
-      `Between runs, a cell's median moved by ${Math.round(100 * median(sorted))}% at the median` +
-        ` and ${Math.round(100 * sorted[Math.floor(sorted.length * 0.9)])}% at the 90th percentile.`,
+      `Run-to-run noise: a run's median is typically ${Math.round(100 * median(sorted))}% away from the merged one` +
+        ` (the median over cells of the median deviation; ${Math.round(100 * sorted[Math.floor(sorted.length * 0.9)])}% at the 90th percentile).`,
     )
   }
   return lines.join('\n')

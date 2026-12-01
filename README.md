@@ -889,20 +889,26 @@ trên), và từ 1.5 CI nạp cả bản đó trong Electron thật: trên Windo
 
 ## Hiệu năng
 
-`zig build bench` so sánh với C viết tay trên Node-API, napi-rs và JS thuần
-(chi tiết và cách đọc: [bench/README.md](bench/README.md)). Tóm tắt trên
-linux-x64, số lần gọi mỗi giây:
+`zig build bench` so sánh với C viết tay trên Node-API, napi-rs 3 và JS thuần
+(`zig build bench-bun` chạy cùng bộ đo trên Bun; chi tiết và cách đọc:
+[bench/README.md](bench/README.md)). Tóm tắt trên linux-x64, Node.js 22, số
+thao tác mỗi giây (trung vị):
 
-| | napi-zig | C (Node-API) | napi-rs |
+| | napi-zig | C (Node-API) | napi-rs 3 |
 | --- | ---: | ---: | ---: |
-| `add(1, 2)` | 28.2M | 33.9M | 30.3M |
-| `greet('napi-zig')` | 12.3M | 7.1M | 8.2M |
-| `midpoint(a, b)` (object) | 2.5M | 2.7M | 2.1M |
-| `counter.inc()` (method) | 17.9M | 19.3M | 19.3M |
-| `sumBuffer(64 KiB)` (`@Vector`) | 584.5k | 383.5k | 162.4k |
+| `add(1, 2)` | 28.1M | 38.1M | 17.9M |
+| `greet('napi-zig')` | 13.5M | 8.8M | 7.3M |
+| `counter.inc()` (method) | 16.9M | 20.2M | 4.7M |
+| `sumBuffer(64 KiB)` (`@Vector`) | 534.7k | 379.3k | 177.3k |
+| `upperAscii` (chuỗi UTF-8 64 KiB vào và ra) | 8.4k | 5.1k | 7.7k |
+| `new Particle(x, y, z)` (tạo + GC) | 684.3k | 1.4M | 540.0k |
+| `summarizeOrders` (100 object lồng nhau) | 9.6k | - | 6.7k |
+| `await addAsync(1, 2)` | 32.4k | 31.4k | 30.0k |
+| thread-safe function, mỗi lần gọi | 2.7M | 3.0M | 1.4M |
 
-Chi phí binding nằm trong khoảng ~20% so với C viết tay và ngang napi-rs, dù
-napi-zig kiểm tra kiểu/khoảng giá trị của mọi đối số.
+Chi phí gọi hàm cách C viết tay khoảng 25% (napi-zig kiểm tra kiểu/khoảng
+giá trị của mọi đối số) và nhanh hơn hoặc ngang napi-rs 3 ở hầu hết các
+workload (ngoại lệ: xem bench/README.md).
 
 ## Kiến trúc và bố cục repo
 
@@ -1245,7 +1251,8 @@ for browsers while Node.js keeps the native-then-wasm loader - and
 publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
-20% of hand-written C and on par with napi-rs ([benchmarks](bench/README.md)).
+25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on
+almost every workload measured ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build
