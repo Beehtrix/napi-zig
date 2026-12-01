@@ -16,12 +16,15 @@ Usage:
 
   napi-zig build [--target <id>]... [--all] [--debug] [--out-dir <dir>] [-- <zig build args>]
       Run zig build and write <name>.<target>.node (+ index.d.ts) next to
-      package.json. Defaults to the host platform, optimized.
+      package.json. Defaults to the host platform, optimized, for the host's
+      own CPU and libc (local development). With --target or --all every
+      target, the host's included, gets an explicit portable triple
+      (baseline CPU, glibc 2.28 for *-gnu): use those for releases.
         --target <id>   build for a platform (repeatable); see "targets"
         --all           build every target listed in package.json "napi.targets"
         --debug         same as --optimize debug
         --optimize <m>  debug | safe | fast (default) | small
-        --portable      pass an explicit target even for the host platform
+        --portable      a portable build of the host platform without --target
         --glibc <ver>   minimum glibc for *-gnu targets (default 2.28)
         --dynamic-host  resolve Node-API at load time (Electron, renamed hosts)
       The target darwin-universal merges darwin-x64 and darwin-arm64 into one
