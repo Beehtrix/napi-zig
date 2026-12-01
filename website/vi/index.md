@@ -107,6 +107,7 @@ comptime {
 ```
 
 </div>
+<div class="stack">
 <div class="step">
 
 ### JavaScript
@@ -116,7 +117,7 @@ const addon = require('./zig-out/my-addon.node')
 
 addon.sum(2, 3)              // 5
 addon.greet('Zig')           // 'Hello, Zig!'
-addon.greet('')              // ném Error { message: 'EmptyName', code: 'EmptyName' }
+addon.greet('')              // ném lỗi: err.code === 'EmptyName'
 new addon.Counter(41).inc()  // 42
 await addon.fib(40)          // 102334155, không chặn event loop
 ```
@@ -138,6 +139,7 @@ export declare class Counter {
 export declare function fib(n: number): Promise<number>
 ```
 
+</div>
 </div>
 </div>
 </div>

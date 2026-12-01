@@ -72,7 +72,7 @@ pub fn sum(a: i32, b: i32) i32 {
     return a + b;
 }
 
-/// Zig errors become JS errors. `alloc` is a per-call arena, freed for you.
+/// Zig errors become JS errors; `alloc` is a per-call arena.
 pub fn greet(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
     if (name.len == 0) return error.EmptyName;
     return std.fmt.allocPrint(alloc, "Hello, {s}!", .{name});
@@ -107,6 +107,7 @@ comptime {
 ```
 
 </div>
+<div class="stack">
 <div class="step">
 
 ### JavaScript
@@ -116,10 +117,10 @@ const addon = require('./zig-out/my-addon.node')
 
 addon.sum(2, 3)              // 5
 addon.greet('Zig')           // 'Hello, Zig!'
-addon.greet('')              // throws Error { message: 'EmptyName', code: 'EmptyName' }
-addon.sum('1', 2)            // throws TypeError: expected number, got string
+addon.greet('')              // throws: err.code === 'EmptyName'
+addon.sum('1', 2)            // throws TypeError
 new addon.Counter(41).inc()  // 42
-await addon.fib(40)          // 102334155, without blocking the event loop
+await addon.fib(40)          // 102334155, off the JS thread
 ```
 
 </div>
@@ -130,7 +131,7 @@ await addon.fib(40)          // 102334155, without blocking the event loop
 ```ts
 /** Adds two numbers. */
 export declare function sum(a: number, b: number): number
-/** Zig errors become JS errors. `alloc` is a per-call arena, freed for you. */
+/** Zig errors become JS errors; `alloc` is a per-call arena. */
 export declare function greet(name: string): string
 /** Structs with pub fns become JS classes. */
 export declare class Counter {
@@ -142,6 +143,7 @@ export declare class Counter {
 export declare function fib(n: number): Promise<number>
 ```
 
+</div>
 </div>
 </div>
 </div>

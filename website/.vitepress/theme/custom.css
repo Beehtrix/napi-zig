@@ -22,11 +22,12 @@
   overflow-x: auto;
 }
 
-/* The three-step example on the home page. */
+/* The three-step example on the home page (the container around home
+   page content already has the side padding of the features). */
 .home-example {
   max-width: 1152px;
   margin: 0 auto;
-  padding: 0 24px 48px;
+  padding: 0 0 48px;
 }
 .home-example h2 {
   font-size: 24px;
@@ -38,18 +39,20 @@
   color: var(--vp-c-text-2);
   margin: 0 0 16px;
 }
-.home-example .steps {
+.home-example .steps,
+.home-example .stack {
   display: grid;
   gap: 16px;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
 }
 @media (min-width: 960px) {
   .home-example .steps {
-    grid-template-columns: 1.15fr 1fr;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
   }
-  .home-example .steps > .step:first-child {
-    grid-row: span 2;
-  }
+}
+.home-example .step {
+  min-width: 0;
 }
 .home-example .step h3 {
   font-size: 14px;
