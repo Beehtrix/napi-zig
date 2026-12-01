@@ -3195,3 +3195,111 @@ pub const deep = struct {
         };
     };
 };
+
+// --- classes and accessors defined at run time (napi.defineClass, 1.10) ----------------
+// napi-rs `Env::define_class` and `Property::with_getter_closure` /
+// `with_setter_closure`. A napi-zig run-time property binds one piece of
+// data to its getter and setter (a Node-API property has one data
+// pointer), so napi-rs's two captured `DropCounter`s live in one bound
+// value that counts both when the env releases it.
+
+fn rustClassConstructor(this: napi.This, value: i32) !void {
+    try this.value.set("dynamicValue", value);
+}
+
+fn rustClassMethod(this: napi.This) !i32 {
+    return (try this.value.get("dynamicValue")).as(i32, undefined);
+}
+
+pub fn defineClass(env: Env) !napi.Typed(Value, "typeof DynamicRustClass") {
+    return .{ .value = try napi.defineClass(env, "DynamicRustClass", rustClassConstructor, &[_]napi.Property{
+        .method("rustMethod", rustClassMethod, null),
+    }) };
+}
+
+var closure_drops: std.atomic.Value(u32) = .init(0);
+
+/// What napi-rs's getter and setter closures capture: a counter each.
+const ClosureCounters = struct {
+    getter_value: u32 = 42,
+    setter_value: u32 = 0,
+
+    pub fn deinit(self: *ClosureCounters) void {
+        _ = self;
+        _ = closure_drops.fetchAdd(2, .seq_cst);
+    }
+};
+
+fn closureGet(counters: *const ClosureCounters) u32 {
+    return counters.getter_value;
+}
+
+fn closureSet(counters: *const ClosureCounters, this: napi.This, value: u32) !void {
+    try this.value.set("lastSet", value + counters.setter_value);
+}
+
+fn closureProperties(env: Env) ![1]napi.Property {
+    const counters = try napi.bind(env, ClosureCounters{});
+    return .{.accessor("value", closureGet, closureSet, counters)};
+}
+
+fn noConstructor() void {}
+
+const closure_class_ts = "new () => { value: number; readonly lastSet?: number }";
+
+pub fn defineClassWithClosures(env: Env) !napi.Typed(Value, closure_class_ts) {
+    const properties = try closureProperties(env);
+    return .{ .value = try napi.defineClass(env, "ClosureAccessorClass", noConstructor, &properties) };
+}
+
+pub fn defineClassTwiceWithClosures(env: Env) ![2]napi.Typed(Value, closure_class_ts) {
+    const properties = try closureProperties(env);
+    return .{
+        .{ .value = try napi.defineClass(env, "ClosureAccessorClassA", noConstructor, &properties) },
+        .{ .value = try napi.defineClass(env, "ClosureAccessorClassB", noConstructor, &properties) },
+    };
+}
+
+pub fn definePropertiesTwiceWithClosures(env: Env) ![2]napi.Typed(Value, "{ value: number; readonly lastSet?: number }") {
+    const properties = try closureProperties(env);
+    const first = try newObject(env);
+    try napi.defineProperties(first, &properties);
+    const second = try newObject(env);
+    try napi.defineProperties(second, &properties);
+    return .{ .{ .value = first }, .{ .value = second } };
+}
+
+pub fn closureDropCount() u32 {
+    return closure_drops.load(.seq_cst);
+}
+
+/// Accessors defined on the instance by its constructor.
+pub const GetterSetterWithClosures = struct {
+    pub fn init(env: Env, this: napi.This) !GetterSetterWithClosures {
+        const age_symbol = try napi.Symbol.create(env, "age");
+        try napi.defineProperties(this.value, &[_]napi.Property{
+            .accessor("name", getClosureName, setClosureName, null),
+            .accessor("age", getAge, null, null),
+            .accessor(age_symbol, getAge, null, null),
+        });
+        try this.value.set("ageSymbol", age_symbol);
+        return .{};
+    }
+
+    fn getClosureName(this: napi.This) !Value {
+        return this.value.get("_name");
+    }
+
+    fn setClosureName(alloc: Allocator, this: napi.This, value: []const u8) !void {
+        try this.value.set("_name", try std.fmt.allocPrint(alloc, "I'm {s}", .{value}));
+    }
+
+    fn getAge() f64 {
+        return 0.3;
+    }
+};
+
+/// napi-rs `#[napi(module_exports)]`: adds a value to the exports.
+pub fn napi_init(env: Env, exports: Value) !void {
+    try exports.set("NAPI_RS_SYMBOL", try napi.Symbol.forKey(env, "NAPI_RS_SYMBOL"));
+}
