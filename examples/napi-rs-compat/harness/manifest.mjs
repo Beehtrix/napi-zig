@@ -16,8 +16,6 @@
 // Every entry carries a reason; README.md summarizes them.
 export const manifest = {
   'values.spec.ts': {
-    "structured enum": { status: 'gap', reason: "union(enum) maps to { type, value }: no flattened payload fields and no custom tag name (`type2`); also asserts napi-rs's conversion error texts" },
-    "objects created from Rust have Object.prototype": { status: 'gap', reason: "needs validateStructuredEnum (flattened tagged union, see \"structured enum\") and serde_json values" },
     "mutable receiver is borrowed after reentrant input conversion": { status: 'na', reason: "napi-rs's RefCell-style borrow tracking of `&mut self`; napi-zig hands out plain pointers and has no borrow checker at run time" },
     "shared receiver borrow is held across return-value conversion": { status: 'na', reason: "same: napi-rs's run-time borrow errors ('cannot be borrowed mutably while another borrow is active')" },
     "define class": { status: 'gap', reason: "no way to define a class at run time from Zig (napi-rs `Env::define_class` with closures)" },

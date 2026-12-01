@@ -355,7 +355,109 @@ pub fn enumToI32(e: i32) i32 {
     return e;
 }
 
+// --- structured enums (napi_union, 1.10) -----------------------------------------------
+// napi-rs `#[napi(discriminant = "type2")] enum` with struct and tuple
+// variants: a flattened tagged union with a custom tag. napi-rs leaves
+// `None` fields out of the object (napi-zig sets `null`), and words its
+// errors about the tag its own way: both are done by hand here.
+
+pub const StructuredKind = union(enum) {
+    pub const napi_union = .{ .tag = "type2", .flatten = true };
+
+    Hello,
+    Greeting: struct { name: []const u8 },
+    Optional: struct { name: ?[]const u8 = null },
+    Birthday: struct { name: []const u8, age: u8 },
+    Tuple: struct { field0: u32, field1: u32 },
+};
+
+/// `#[napi(discriminant_case = "lowercase")]`: the variants are lowercase
+/// in Zig too, tagged by the default `type`.
+pub const StructuredKindLowercase = union(enum) {
+    pub const napi_union = .{ .flatten = true };
+
+    hello,
+    greeting: struct { name: []const u8 },
+    optional: struct { name: ?[]const u8 = null },
+    birthday: struct { name: []const u8, age: u8 },
+    tuple: struct { field0: u32, field1: u32 },
+};
+
+pub fn validateStructuredEnum(env: Env, alloc: Allocator, kind: napi.Typed(Value, "StructuredKind")) !Value {
+    const tag = try kind.value.get("type2");
+    switch (try tag.typeOf()) {
+        .string => {},
+        .undefined => return throwCode(env, "InvalidArg", "Missing field `type2`"),
+        else => {
+            const text = try std.fmt.allocPrintSentinel(alloc, "Failed to convert JavaScript value `{s} {s} ` into rust type `String` on StructuredKind.type2", .{
+                jsTypeName(try tag.typeOf()), try coerceToString(alloc, tag),
+            }, 0);
+            return throwCode(env, "StringExpected", text);
+        },
+    }
+    return withoutNulls(try napi.Value.from(env, try kind.value.as(StructuredKind, alloc)));
+}
+
+pub fn validateStructuredEnumLowercase(env: Env, alloc: Allocator, kind: StructuredKindLowercase) !Value {
+    _ = alloc;
+    return withoutNulls(try napi.Value.from(env, kind));
+}
+
+fn jsTypeName(t: c.napi_valuetype) []const u8 {
+    return switch (t) {
+        .number => "Number",
+        .boolean => "Boolean",
+        .object => "Object",
+        .null => "Null",
+        .bigint => "BigInt",
+        .symbol => "Symbol",
+        .function => "Function",
+        else => "Unknown",
+    };
+}
+
+fn coerceToString(alloc: Allocator, value: Value) ![]const u8 {
+    var result: c.napi_value = null;
+    try value.env.check(c.napi_coerce_to_string(value.env.raw, value.raw, &result));
+    return (Value{ .env = value.env, .raw = result }).as([]const u8, alloc);
+}
+
+/// Deletes the own properties of `object` that are `null`.
+fn withoutNulls(object: Value) !Value {
+    const env = object.env;
+    var keys: c.napi_value = null;
+    try env.check(c.napi_get_property_names(env.raw, object.raw, &keys));
+    const names: Value = .{ .env = env, .raw = keys };
+    const count = try names.len();
+    for (0..count) |i| {
+        const key = try names.at(@intCast(i));
+        var prop: c.napi_value = null;
+        try env.check(c.napi_get_property(env.raw, object.raw, key.raw, &prop));
+        if (try env.typeOf(prop) == .null) {
+            var deleted = false;
+            try env.check(c.napi_delete_property(env.raw, object.raw, key.raw, &deleted));
+        }
+    }
+    return object;
+}
+
 // --- objects ----------------------------------------------------------------------
+
+/// napi-rs `#[napi(object, object_to_js)]` with a serde_json value; the
+/// test only checks the prototype. `napi_members` renames a field to a key
+/// Zig cannot spell.
+pub const ObjectOnlyToJs = struct {
+    name: u32,
+    dependencies: struct {
+        pub const napi_members = .{ .cli = .{ .name = "@napi-rs/cli" } };
+        cli: []const u8,
+        rollup: []const u8,
+    },
+};
+
+pub fn returnObjectOnlyToJs() ObjectOnlyToJs {
+    return .{ .name = 42, .dependencies = .{ .cli = "^3.0.0", .rollup = "^4.0.0" } };
+}
 
 /// Fields that are `null` are left out of the object (napi-rs's default
 /// for `Option` fields), unlike napi-zig's conversion of `?T` (`null`).
