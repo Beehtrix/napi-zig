@@ -97,9 +97,18 @@ test CallAllocator {
 
 /// What a parameter receives. Everything except `.js` is injected by the
 /// framework and does not consume a JS argument.
-pub const ParamKind = enum { js, env, allocator, this, self };
+pub const ParamKind = enum { js, env, allocator, this, self, bound };
 
 pub fn paramKind(comptime P: type, comptime index: usize, comptime Self: ?type) ParamKind {
+    return boundParamKind(P, index, Self, null);
+}
+
+/// `paramKind` for a function bound to data of type `Bound` (a run-time
+/// property, see `property.zig`): its first parameter is that data.
+fn boundParamKind(comptime P: type, comptime index: usize, comptime Self: ?type, comptime Bound: ?type) ParamKind {
+    if (Bound) |B| {
+        if (index == 0 and (P == *B or P == *const B)) return .bound;
+    }
     if (P == Env) return .env;
     if (P == Allocator) return .allocator;
     if (P == This) return .this;
@@ -114,9 +123,13 @@ pub fn isSelfType(comptime P: type, comptime S: type) bool {
 }
 
 pub fn jsParamCount(comptime F: type, comptime Self: ?type) usize {
+    return boundJsParamCount(F, Self, null);
+}
+
+fn boundJsParamCount(comptime F: type, comptime Self: ?type, comptime Bound: ?type) usize {
     var n: usize = 0;
     for (@typeInfo(F).@"fn".param_types, 0..) |P, i| {
-        if (paramKind(P orelse return n, i, Self) == .js) n += 1;
+        if (boundParamKind(P orelse return n, i, Self, Bound) == .js) n += 1;
     }
     return n;
 }
@@ -134,12 +147,22 @@ pub fn Payload(comptime F: type) type {
 /// Compile-time check of an exported signature. `label` names the export
 /// in the error, e.g. "function 'resize'" or "method 'Image.resize'".
 pub fn validate(comptime label: []const u8, comptime F: type, comptime Self: ?type, comptime Root: ?type) void {
+    validateBound(label, F, Self, null, Root);
+}
+
+pub fn validateBound(comptime label: []const u8, comptime F: type, comptime Self: ?type, comptime Bound: ?type, comptime Root: ?type) void {
     const hint = " Use a supported type or napi.Value, or make the declaration non-pub.";
     const info = @typeInfo(F).@"fn";
     if (info.is_generic) @compileError("napi: " ++ label ++ " is generic and cannot be exported");
+    if (Bound) |B| {
+        if (info.param_types.len == 0 or boundParamKind(info.param_types[0].?, 0, Self, B) != .bound) {
+            @compileError("napi: " ++ label ++ " is bound to a '*" ++ @typeName(B) ++ "', so its first parameter must be '*" ++
+                @typeName(B) ++ "' or '*const " ++ @typeName(B) ++ "'");
+        }
+    }
     for (info.param_types, 0..) |maybe, i| {
         const P = maybe.?;
-        if (paramKind(P, i, Self) != .js) continue;
+        if (boundParamKind(P, i, Self, Bound) != .js) continue;
         if (convert.problem(P, .input, Root)) |p| {
             @compileError(std.fmt.comptimePrint("napi: {s}: parameter {d} ('{s}'): '{s}' {s}." ++ hint, .{
                 label, i + 1, @typeName(P), @typeName(p.culprit), p.reason,
@@ -165,21 +188,36 @@ pub fn invoke(
     info: c.napi_callback_info,
     arena: Allocator,
 ) anyerror!Payload(@TypeOf(func)) {
+    return invokeBound(func, Self, null, env, info, arena);
+}
+
+/// `invoke` for a function whose first parameter is a `*Bound`: the data
+/// the JS function was created with.
+fn invokeBound(
+    comptime func: anytype,
+    comptime Self: ?type,
+    comptime Bound: ?type,
+    env: Env,
+    info: c.napi_callback_info,
+    arena: Allocator,
+) anyerror!Payload(@TypeOf(func)) {
     const F = @TypeOf(func);
     const fn_info = @typeInfo(F).@"fn";
     if (fn_info.is_generic) @compileError("napi: generic functions cannot be exported");
 
-    const js_count = comptime jsParamCount(F, Self);
+    const js_count = comptime boundJsParamCount(F, Self, Bound);
     var argv: [js_count]c.napi_value = undefined;
     var argc: usize = js_count;
     var this: c.napi_value = null;
-    try env.check(c.napi_get_cb_info(env.raw, info, &argc, if (js_count == 0) null else &argv, &this, null));
+    var data: ?*anyopaque = null;
+    try env.check(c.napi_get_cb_info(env.raw, info, &argc, if (js_count == 0) null else &argv, &this, if (Bound == null) null else &data));
 
     var args: std.meta.ArgsTuple(F) = undefined;
     comptime var js_index: usize = 0;
     inline for (fn_info.param_types, 0..) |maybe_param, i| {
         const P = maybe_param.?;
-        switch (comptime paramKind(P, i, Self)) {
+        switch (comptime boundParamKind(P, i, Self, Bound)) {
+            .bound => args[i] = @ptrCast(@alignCast(data.?)),
             .env => args[i] = env,
             .allocator => args[i] = arena,
             .this => args[i] = .{ .value = .{ .env = env, .raw = this } },
@@ -200,18 +238,18 @@ pub fn invoke(
     }
 
     const result = @call(.auto, func, args);
-    if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, env, &args, &argv);
+    if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
 }
 
 /// WebAssembly: emnapi hands native code a copy of a JS buffer's contents
 /// in wasm memory, so what the call wrote into a `Buffer`, `ArrayBuffer`
 /// or `TypedArray` argument is copied back (`napiWriteBack`).
-fn writeBack(comptime F: type, comptime Self: ?type, env: Env, args: anytype, argv: anytype) void {
+fn writeBack(comptime F: type, comptime Self: ?type, comptime Bound: ?type, env: Env, args: anytype, argv: anytype) void {
     comptime var js_index: usize = 0;
     inline for (@typeInfo(F).@"fn".param_types, 0..) |maybe_param, i| {
         const P = maybe_param.?;
-        if (comptime paramKind(P, i, Self) == .js) {
+        if (comptime boundParamKind(P, i, Self, Bound) == .js) {
             const Inner = switch (@typeInfo(P)) {
                 .optional => |o| o.child,
                 else => P,
@@ -233,6 +271,12 @@ fn abandon(env: Env, arg: anytype) void {
 
 /// Wraps a free function (or, with `Self`, a method) as a `napi_callback`.
 pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
+    return boundCallback(func, Self, null);
+}
+
+/// `callback` for a function bound to data of type `Bound`, passed as the
+/// callback's data pointer.
+pub fn boundCallback(comptime func: anytype, comptime Self: ?type, comptime Bound: ?type) c.napi_callback {
     const P = Payload(@TypeOf(func));
     const is_async = comptime async_mod.isAsync(P);
 
@@ -251,7 +295,7 @@ pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
                 // released when the promise settles.
                 const arena = try config.allocator.create(ArenaAllocator);
                 arena.* = .init(config.allocator);
-                const task = invoke(func, Self, env, info, arena.allocator()) catch |err| {
+                const task = invokeBound(func, Self, Bound, env, info, arena.allocator()) catch |err| {
                     arena.deinit();
                     config.allocator.destroy(arena);
                     return err;
@@ -260,7 +304,7 @@ pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
             }
             var call: CallAllocator = .init();
             defer call.deinit();
-            const result = try invoke(func, Self, env, info, call.allocator());
+            const result = try invokeBound(func, Self, Bound, env, info, call.allocator());
             return convert.toJs(env, result);
         }
     }.cb;

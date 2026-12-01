@@ -281,6 +281,10 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: unknown option .symbol in object_member_option.Point.napi_members.x (a plain object's field takes .name, .writable, .enumerable or .configurable)",
         },
         .{
+            .file = "unbound_property.zig",
+            .expected = "napi: method is bound to a '*unbound_property.Scale', so its first parameter must be '*unbound_property.Scale' or '*const unbound_property.Scale'",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,

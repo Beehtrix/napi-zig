@@ -84,3 +84,10 @@ export const voucher: addon.Voucher = addon.Voucher.issue()
 export const voucherNumber: number = voucher.next().number
 // @ts-expect-error its constructor is private
 new addon.Voucher()
+// Classes defined at run time (napi.defineClass, 1.10).
+const Meter: addon.UnitClass = addon.defineUnitClass('Meter', 1)
+export const km: addon.Unit = new Meter('km', 1000)
+export const kmInBase: number = km.toBase(2) + km.scaled + Meter.version
+export const meterBase: string = Meter.base()
+// @ts-expect-error the constructor takes a symbol and a ratio
+new Meter(1)
