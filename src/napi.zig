@@ -53,6 +53,8 @@ pub const DuplexMode = @import("async/stream.zig").DuplexMode;
 /// Reads a JS `ReadableStream` from Zig, a chunk at a time (1.9).
 pub const ReadableStreamReader = @import("async/stream_reader.zig").ReadableStreamReader;
 pub const ReadError = @import("async/stream_reader.zig").ReadError;
+/// A Zig iterator handed to JS as a `ReadableStream`, pulled by it (1.11).
+pub const ReadableStream = @import("async/readable_stream.zig").ReadableStream;
 pub const Poll = @import("async/waker.zig").Poll;
 pub const Waker = @import("async/waker.zig").Waker;
 pub const Symbol = @import("types/symbol.zig").Symbol;

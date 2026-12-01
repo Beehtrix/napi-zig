@@ -447,6 +447,45 @@ pub fn countThenFail(fail_at: u32, read_ahead: u32) napi.AsyncIterator(FailingCo
     return .{ .state = .{ .fail_at = fail_at }, .read_ahead = read_ahead };
 }
 
+// --- a ReadableStream made in Zig (napi.ReadableStream, 1.11) -------------------------
+
+/// Counts to `limit` as a `ReadableStream<number>`, pulled by the stream:
+/// it produces only while fewer than `high_water_mark` values are queued.
+/// (Shares `countedSoFar` with `countTo`.)
+pub fn countStream(limit: u32, high_water_mark: ?u32) napi.ReadableStream(Counting) {
+    counted.store(0, .monotonic);
+    return .{ .state = .{ .limit = limit }, .high_water_mark = high_water_mark orelse 1 };
+}
+
+/// `countStream` built with another `ReadableStream` class (a subclass or
+/// a polyfill) instead of the global one.
+pub fn countStreamOf(stream_class: napi.Typed(napi.Value, "typeof ReadableStream"), limit: u32) napi.ReadableStream(Counting) {
+    counted.store(0, .monotonic);
+    return .{ .state = .{ .limit = limit }, .class = stream_class.value };
+}
+
+/// `text` upper-cased in pieces of `size` bytes as a byte stream; a piece
+/// containing `!` errors the stream. Counted in `liveAsyncIterators`.
+pub fn upperStream(text: []const u8, size: u32) !napi.ReadableStream(ByteChunks) {
+    if (size == 0) return error.EmptyChunk;
+    const copy = try napi.allocator.dupe(u8, text);
+    _ = live_async_iterators.fetchAdd(1, .monotonic);
+    return .{ .state = .{ .inner = .{ .text = copy, .size = size } } };
+}
+
+const ByteChunks = struct {
+    inner: Chunks,
+
+    pub fn next(self: *ByteChunks, alloc: std.mem.Allocator) !?napi.Bytes {
+        const chunk = try self.inner.next(alloc) orelse return null;
+        return .{ .data = chunk };
+    }
+
+    pub fn deinit(self: *ByteChunks) void {
+        self.inner.deinit();
+    }
+};
+
 // --- streams --------------------------------------------------------------------
 
 /// What a `Tally` and the sinks it hands out share.
@@ -1012,6 +1051,13 @@ pub const Feed = struct {
     /// The reader fails once it has read the rest.
     pub fn fail(self: *Feed) void {
         self._shared.finish(true);
+    }
+
+    /// The feed's one reader as a `ReadableStream<string>`: its steps wait
+    /// without a thread, and a cancel ends a waiting one.
+    pub fn stream(self: *Feed, high_water_mark: ?u32) !napi.ReadableStream(FeedReader) {
+        const iterator = try self.reader(0);
+        return .{ .state = iterator.state, .high_water_mark = high_water_mark orelse 1 };
     }
 
     /// The feed's one reader, reading up to `read_ahead` messages ahead.
