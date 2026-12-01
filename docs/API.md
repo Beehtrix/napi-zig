@@ -281,6 +281,10 @@ Every Node-API function napi-zig declares is exported by Bun 1.4 and Deno
 2.9 on Linux; with dynamic host binding a function a host lacks fails with
 an error naming it, and `napi.sys.isAvailable(name)` tells beforehand.
 
+napi-zig type-checks the receiver of class getters and setters (fields,
+`napi_accessors`) on every runtime, Node.js included: V8 checks `this`
+only for methods.
+
 ## Supported versions
 
 - Zig 0.17.x. Zig's reflection and build APIs changed substantially in 0.17

@@ -814,7 +814,9 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 | WebAssembly (emnapi) | ổn định (từ 1.5) | Node.js, Bun, Deno (cả bộ test của các ví dụ native build ra wasm); trình duyệt Chromium, Firefox, WebKit; giới hạn: [docs/API.md](docs/API.md#webassembly) |
 
 Khác biệt đã biết: Bun và Deno không tự kiểm tra `this` của method native như
-V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này;
+V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này
+(getter/setter thì V8 cũng không kiểm tra, nên napi-zig luôn tự kiểm tra trên
+mọi runtime);
 hệ quả là `Base.prototype.method.call(derived)` chạy được ở đó. Bun quét stack
 theo kiểu conservative, nên finalizer (`deinit`) của object còn được tham chiếu
 từ stack có thể chạy muộn hơn. Từ 1.4, trên Windows addon import binding được
@@ -1256,7 +1258,9 @@ the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
 `node.dll` / `libnode.dll`, the effect of node-gyp's delay-load hook - so
 import-bound addons load under Bun, Deno, Electron (`electron.exe`) and renamed hosts. Known differences: Bun and Deno do not check the receiver of
 native methods the way V8 does under Node.js, so napi-zig checks it itself
-there (and borrowing a base class method for a derived instance works);
+there (and borrowing a base class method for a derived instance works; the
+receiver of a getter or setter, which V8 does not check either, is checked
+by napi-zig on every runtime);
 Bun's conservative stack scanning can delay finalizers; Deno reports its
 own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 

@@ -317,12 +317,20 @@ pub const ClassInfo = struct {
     value_delta: isize,
 };
 
-/// Whether the receiver of a method or accessor has to be type-checked by
-/// napi-zig. V8 under Node.js and Electron checks it before the callback
-/// runs; Bun, Deno and emnapi call the callback with any `this`, which may
-/// even be an object wrapped by another addon. Starts out safe; module
-/// registration clears it on hosts known to check. (A process-wide flag:
-/// every env of a process runs on the same host.)
+/// What kind of class member a callback's receiver (`this`) belongs to.
+/// V8 under Node.js and Electron checks the receiver of a *method* (one
+/// defined with `napi_define_class`, which gives it a signature) before the
+/// callback runs, but not the receiver of a getter or setter. So an
+/// `.accessor` receiver is always type-checked, while a `.method` receiver
+/// is checked only where `check_receivers` says the host does not.
+pub const Receiver = enum { method, accessor };
+
+/// Whether the receiver of a method has to be type-checked by napi-zig.
+/// V8 under Node.js and Electron checks it before the callback runs; Bun,
+/// Deno and emnapi call the callback with any `this`, which may even be an
+/// object wrapped by another addon. Starts out safe; module registration
+/// clears it on hosts known to check. (A process-wide flag: every env of a
+/// process runs on the same host.) Accessors are always checked.
 pub var check_receivers: std.atomic.Value(bool) = .init(true);
 
 /// What `napi_wrap` actually stores: a header followed by the struct.
@@ -428,8 +436,8 @@ pub fn Class(comptime T: type) type {
                 const spec = memberSpec(O, name);
                 list[n] = .{ .key = spec.key, .desc = .{
                     .utf8name = named(spec.key),
-                    .getter = function.callback(A.get, O),
-                    .setter = if (A.has_set) function.callback(A.set, O) else null,
+                    .getter = function.accessorCallback(A.get, O),
+                    .setter = if (A.has_set) function.accessorCallback(A.set, O) else null,
                     .attributes = spec.attributes(accessor_defaults) & ~@as(c.napi_property_attributes, c.napi_writable),
                 } };
                 n += 1;
@@ -439,8 +447,8 @@ pub fn Class(comptime T: type) type {
                 const spec = memberSpec(O, name);
                 list[n] = .{ .key = spec.key, .desc = .{
                     .utf8name = named(spec.key),
-                    .getter = function.callback(A.get, null),
-                    .setter = if (A.has_set) function.callback(A.set, null) else null,
+                    .getter = function.accessorCallback(A.get, null),
+                    .setter = if (A.has_set) function.accessorCallback(A.set, null) else null,
                     .attributes = (spec.attributes(accessor_defaults) & ~@as(c.napi_property_attributes, c.napi_writable)) | c.napi_static,
                 } };
                 n += 1;
@@ -574,13 +582,16 @@ pub fn Class(comptime T: type) type {
         }
 
         /// `unwrap` for the receiver of a method or accessor defined by
-        /// `napi_define_class`. Under Node.js, V8 only lets those run on
-        /// objects created by the class's own constructor (anything else is
-        /// an "Illegal invocation" before native code is reached), so the
-        /// type tag does not need to be checked again. Other hosts (Bun,
-        /// Deno, emnapi) make no such promise; see `check_receivers`.
-        pub fn unwrapThis(env: Env, this: c.napi_value) Error!*T {
-            if (check_receivers.load(.monotonic)) return unwrap(env, this);
+        /// `napi_define_class`. Under Node.js, V8 only lets a *method* run
+        /// on objects created by the class's own constructor (anything else
+        /// is an "Illegal invocation" before native code is reached), so
+        /// the type tag of a method's receiver does not need to be checked
+        /// again. Accessors get no such check from V8 (Node passes no
+        /// signature for getters and setters), and other hosts (Bun, Deno,
+        /// emnapi) make no promise for methods either; see `Receiver` and
+        /// `check_receivers`.
+        pub fn unwrapThis(comptime receiver: Receiver, env: Env, this: c.napi_value) Error!*T {
+            if (receiver == .accessor or check_receivers.load(.monotonic)) return unwrap(env, this);
             var raw: ?*anyopaque = null;
             if (c.napi_unwrap(env.raw, this, &raw) == .ok) {
                 if (raw) |pointer| {
@@ -807,7 +818,7 @@ fn FieldAccessor(comptime O: type, comptime field: []const u8) type {
             const env: Env = .{ .raw = raw_env };
             var this: c.napi_value = null;
             if (c.napi_get_cb_info(raw_env, cb_info, null, null, &this, null) != .ok) return null;
-            const self = Class(O).unwrapThis(env, this) catch return null;
+            const self = Class(O).unwrapThis(.accessor, env, this) catch return null;
             return convert.toJs(env, @field(self, field)) catch |err| {
                 env.throwZigError(err);
                 return null;
@@ -820,7 +831,7 @@ fn FieldAccessor(comptime O: type, comptime field: []const u8) type {
             var argv: [1]c.napi_value = undefined;
             var argc: usize = 1;
             if (c.napi_get_cb_info(raw_env, cb_info, &argc, &argv, &this, null) != .ok) return null;
-            const self = Class(O).unwrapThis(env, this) catch return null;
+            const self = Class(O).unwrapThis(.accessor, env, this) catch return null;
             // Only pointer-free field types get a setter, so no
             // allocation can happen here.
             @field(self, field) = convert.fromJs(@FieldType(O, field), env, argv[0], config.allocator) catch return null;

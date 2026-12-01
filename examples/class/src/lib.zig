@@ -537,6 +537,17 @@ pub fn decorate(env: napi.Env, object: napi.Value, text: []const u8) !void {
     });
 }
 
+/// What another addon's wrapped object looks like to this one: an object
+/// `napi_wrap`ped with a pointer that is not a napi-zig instance. Methods,
+/// field accessors and `napi_accessors` must refuse it as a receiver.
+pub fn foreignWrapped(env: napi.Env) !napi.Value {
+    const object = try env.createObject();
+    try env.check(napi.sys.napi_wrap(env.raw, object, &foreign_payload, null, null, null));
+    return .{ .env = env, .raw = object };
+}
+
+var foreign_payload: [4]usize = .{ 0x4141414141414141 & std.math.maxInt(usize), 0x4242424242424242 & std.math.maxInt(usize), 0, 0 };
+
 // --- generator classes (1.12) -----------------------------------------------
 
 var live_fibs = std.atomic.Value(i32).init(0);
