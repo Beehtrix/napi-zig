@@ -8,17 +8,24 @@ on:
 permissions:
   contents: read
 
+# Pinned, so that a new release of a runtime cannot turn CI red on its own.
+# Bump them by hand (see "Runtime versions" in CONTRIBUTING.md); the
+# runtimes-latest workflow runs the same suites against the newest
+# releases every week, to show what a bump would break.
 env:
   ZIG_VERSION: 0.17.1
+  BUN_VERSION: 1.4.5
+  DENO_VERSION: 2.9.6
 
 jobs:
   test:
     name: test (${{ matrix.os }}, node ${{ matrix.node }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [22]
+        node: [22, 24]
         include:
           - os: ubuntu-latest
             node: 20
@@ -62,6 +69,7 @@ jobs:
   # here only (it is a large download).
   electron:
     name: electron (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -97,6 +105,7 @@ jobs:
   # deno.exe - and both wasm examples. Required on every system since 1.4.
   runtimes:
     name: ${{ matrix.runtime }} (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -116,11 +125,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: matrix.runtime == 'bun'
         with:
-          bun-version: latest
+          bun-version: ${{ env.BUN_VERSION }}
       - uses: denoland/setup-deno@v2
         if: matrix.runtime == 'deno'
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
       - run: zig build test-${{ matrix.runtime }} --summary all
         env:
           NAPI_ZIG_REQUIRE_RUNTIME: '1'
@@ -131,6 +140,7 @@ jobs:
   # isolated page. All three are required since 1.4.
   browser:
     name: browser (${{ matrix.browser }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -153,6 +163,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -166,6 +177,7 @@ jobs:
   cross:
     name: cross-compile (${{ matrix.target }})
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -195,5 +207,5 @@ jobs:
         run: |
           node -e "import('./cli/lib/targets.mjs').then((t) => process.stdout.write(t.androidLibcFile(t.androidNdk(), t.findTarget('android-arm64'))))" > "$RUNNER_TEMP/android-libc.txt"
           cat "$RUNNER_TEMP/android-libc.txt"
-          echo "ZIG_LIBC_ARGS=--libc $RUNNER_TEMP/android-libc.txt" >> "$GITHUB_ENV"
-      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small $ZIG_LIBC_ARGS
+          echo "ZIG_LIBC=$RUNNER_TEMP/android-libc.txt" >> "$GITHUB_ENV"
+      - run: zig build example example-dynamic -Dtarget=${{ matrix.target }} -Doptimize=small ${ZIG_LIBC:+--libc "$ZIG_LIBC"}

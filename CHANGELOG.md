@@ -27,6 +27,16 @@ what the version number covers.
 
 ### Changed
 
+- **CI** (#25): the test matrix adds Node.js 24 on Linux, macOS and
+  Windows (next to 22, and 20 on Linux). Bun and Deno are pinned
+  (`BUN_VERSION` 1.4.5, `DENO_VERSION` 2.9.6 in `ci.yml`) instead of
+  `latest` / `v2.x`, so a runtime release can no longer turn CI red by
+  itself; a weekly **Runtimes (latest)** workflow runs the suites against
+  the newest releases to show when to bump them (CONTRIBUTING.md, "Runtime
+  versions"), and Dependabot keeps the actions up to date. Every job of
+  the CI, docs and release workflows has a `timeout-minutes`; the three
+  workflows already had a top-level `permissions: contents: read` (from
+  1.12.1).
 - **`napi-zig publish` is resumable** (#33). Before uploading anything it
   asks the registry (`npm view <name>@<version>`, against the package's
   `publishConfig.registry` if it has one) which packages are already

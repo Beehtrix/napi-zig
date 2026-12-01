@@ -290,7 +290,7 @@ napi-zig addons are Node-API addons; where Node-API is, they load.
 
 | Runtime | Status | What is tested | Known gaps |
 | --- | --- | --- | --- |
-| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22, and 20 on Linux | 18 is supported (Node-API 8) but not run in CI |
+| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22 and 24, and 20 on Linux | 18 is supported (Node-API 8) but not run in CI |
 | Electron | stable | the Electron example in the main process, a renderer and a utility process, with dynamic and (from 1.5) import host binding - delay-loaded from `electron.exe` on Windows; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
 | Bun | stable (from 1.4; experimental in 1.3) | `zig build test-bun`: every native example with both host bindings (plus the delay-loaded variant off Windows), both wasm examples and the native examples' suites built for wasm, through `bun test` (the same `node:test` suites); Linux, macOS, Windows | Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). Windows import binding works from 1.4 (delay-loaded); 1.3 needed dynamic host binding there. |
 | Deno 2 | stable (from 1.4; experimental in 1.3) | `zig build test-deno`, as for Bun, through `deno test`; Linux, macOS, Windows | Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). Windows import binding as for Bun. |
@@ -311,6 +311,6 @@ only for methods.
   targets.
 - Node.js 18.17 and later (Node-API version 8), for addons and the CLI
   (whose `engines` says the same; before 1.12.1 the CLI needed 20.15).
-  CI tests Node.js 22 on Linux, macOS and Windows and 20 on Linux; 18 is
-  not run in CI. Bun 1.4 and Deno 2 (stable
+  CI tests Node.js 22 and 24 on Linux, macOS and Windows and 20 on Linux;
+  18 is not run in CI. Bun 1.4 and Deno 2 (stable
   from napi-zig 1.4). emnapi 1.x for WebAssembly (stable from napi-zig 1.5).

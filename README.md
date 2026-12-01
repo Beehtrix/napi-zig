@@ -93,7 +93,7 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 
 ## Bắt đầu
 
-Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20 và 22,
+Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20, 22 và 24,
 xem [docs/API.md](docs/API.md#supported-versions)).
 
 ### Dùng CLI (khuyến nghị)
@@ -825,7 +825,7 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
-| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 (và 20 trên Linux) |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 và 24 (và 20 trên Linux) |
 | Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |

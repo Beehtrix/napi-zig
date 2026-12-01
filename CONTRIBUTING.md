@@ -9,7 +9,7 @@ code is organised and why.
 | Tool | Version | Needed for |
 | --- | --- | --- |
 | [Zig](https://ziglang.org/download/) | **0.17.1** (0.17.x) | everything |
-| [Node.js](https://nodejs.org) | 20 or 22 (what CI runs; addons and the CLI support >= 18.17) | end-to-end tests, CLI |
+| [Node.js](https://nodejs.org) | 20, 22 or 24 (what CI runs; addons and the CLI support >= 18.17) | end-to-end tests, CLI |
 | Python 3 | any recent | only to regenerate `src/sys/sys.zig` wrappers |
 | Rust / cargo | optional | only for the napi-rs column of the benchmarks |
 
@@ -63,11 +63,25 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 
 To work on one example in isolation: `cd examples/class && zig build && node --test`.
 
-CI runs the test suites on Linux, macOS and Windows. If your change touches
+CI runs the test suites on Linux, macOS and Windows. Every job has a
+`timeout-minutes`, so a hung test fails in minutes rather than after six
+hours. If your change touches
 paths, process spawning, linking or threads, think about all three - and say
 in the pull request what you could not test locally. For Windows linking,
 `zig build test-unit` at least checks the import directories of
 cross-compiled builds, and the delay-load code path runs everywhere.
+
+### Runtime versions
+
+CI pins the Bun and Deno it tests with (`BUN_VERSION` and `DENO_VERSION`
+at the top of `.github/workflows/ci.yml`), so a runtime release cannot
+turn a pull request red on its own. The **Runtimes (latest)** workflow
+(`runtimes-latest.yml`) runs the same suites against the newest releases
+every Monday and can be started by hand. To bump a pin: check that
+workflow (or run `zig build test-bun` / `test-deno` with the new release,
+`NAPI_ZIG_BUN` / `NAPI_ZIG_DENO` pointing at it), fix what it finds,
+change the version in `ci.yml`, and say so in `CHANGELOG.md`. Dependabot
+keeps the GitHub Actions themselves up to date (`.github/dependabot.yml`).
 
 ## Common tasks
 
