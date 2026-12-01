@@ -57,7 +57,7 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-electron` | `examples/electron`, built with each host binding, inside a real Electron; needs `npm install --no-save electron`, and a display on Linux (`xvfb-run -a zig build test-electron`); skipped without Electron unless `NAPI_ZIG_REQUIRE_RUNTIME` is set |
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
 | `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |
-| `zig build example example-dynamic -Dtarget=<triple> -Doptimize=small` | cross-compilation; CI does this for ten targets |
+| `zig build example example-dynamic -Dtarget=<triple> -Doptimize=small` | cross-compilation; CI does this for every target the CLI offers |
 | `zig build bench` | benchmarks (`cd bench/rs && cargo build --release` first to include napi-rs); `zig build bench-bun` runs them under Bun |
 | `zig fmt --check build.zig build src examples tests bench cli/template` | formatting, as CI checks it |
 
@@ -65,7 +65,26 @@ To work on one example in isolation: `cd examples/class && zig build && node --t
 
 CI runs the test suites on Linux, macOS and Windows. Every job has a
 `timeout-minutes`, so a hung test fails in minutes rather than after six
-hours. If your change touches
+hours. Besides x64 and Apple silicon, the suites run on arm64 Linux and
+Windows runners (`ubuntu-24.04-arm`, `windows-11-arm`), as 32-bit Windows
+binaries under a 32-bit Node.js, and as `arm-linux-gnueabihf` binaries
+under QEMU user mode; riscv64, FreeBSD and Android builds are only
+cross-compiled (GitHub has no such runners, and Node.js publishes no
+official binaries for riscv64 or Android).
+
+To run the suites for another Linux CPU on an x64 machine the way CI does
+(here 32-bit ARM; `aarch64-linux-gnu` with `qemu-aarch64`, the `arm64`
+cross packages and Node.js's `linux-arm64` build works the same way):
+
+```sh
+sudo apt-get install qemu-user qemu-user-binfmt libc6-armhf-cross libstdc++6-armhf-cross libatomic1-armhf-cross
+# unpack node-v22.x.y-linux-armv7l.tar.xz from nodejs.org, then:
+PATH=/path/to/node-armv7l/bin:$PATH QEMU_LD_PREFIX=/usr/arm-linux-gnueabihf \
+  NODE_OPTIONS=--max-old-space-size=1024 zig build test-node -Dtarget=arm-linux-gnueabihf.2.28
+```
+
+(`--max-old-space-size`: a 32-bit V8 sizes its heap from the host's memory
+and fails at once without it.) If your change touches
 paths, process spawning, linking or threads, think about all three - and say
 in the pull request what you could not test locally. For Windows linking,
 `zig build test-unit` at least checks the import directories of

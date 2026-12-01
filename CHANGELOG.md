@@ -27,6 +27,20 @@ what the version number covers.
 
 ### Changed
 
+- **CI runs the 32-bit and arm64 builds, not only compiles them** (#32).
+  The test job adds `ubuntu-24.04-arm` and `windows-11-arm` (the whole
+  suite, as `aarch64-linux-gnu` and `aarch64-windows-gnu`). A new
+  `run-32-bit` job runs `zig build test-node test-node-dynamic` for
+  `x86-windows-gnu` under a 32-bit Node.js 22 on `windows-latest`, and
+  `zig build test-node` for `arm-linux-gnueabihf` under the official
+  `linux-armv7l` Node.js through QEMU user mode (binfmt_misc, so the
+  suites' child processes run through it too, and with
+  `--max-old-space-size=1024` in `NODE_OPTIONS`, without which a 32-bit
+  V8 under QEMU runs out of heap at start-up). The two Windows ones are marked
+  `continue-on-error` until they have a record. riscv64, FreeBSD and
+  Android are still only cross-compiled: GitHub has no such runners, and
+  Node.js has no official riscv64 or Android binaries. CONTRIBUTING.md
+  shows how to run the suites under QEMU locally.
 - **The CI workflow of new projects** (#26) no longer uses the retired
   `macos-13` runner: every binary is still cross-compiled on the Linux
   runner, and the `darwin-x64` one is now tested with an x64 Node.js on

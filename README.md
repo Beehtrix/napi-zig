@@ -825,7 +825,7 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
-| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 và 24 (và 20 trên Linux) |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 và 24 (và 20 trên Linux); cả trên arm64 (Linux, Windows), Windows 32-bit (Node.js 32-bit) và ARM 32-bit (`arm-linux-gnueabihf`, qua QEMU) |
 | Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
@@ -1302,7 +1302,9 @@ almost every workload measured ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build
-test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows. On
+test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows; the
+Node.js suites also run on arm64 Linux and Windows, as 32-bit Windows
+binaries and as 32-bit ARM binaries (under QEMU). On
 Windows, import binding is delay-loaded from 1.4: the addon imports nothing
 from `node.exe`, and each Node-API function is resolved on first use from
 the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
