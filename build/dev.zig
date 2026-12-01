@@ -285,6 +285,11 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: method is bound to a '*unbound_property.Scale', so its first parameter must be '*unbound_property.Scale' or '*const unbound_property.Scale'",
         },
         .{
+            .file = "function_call_alloc.zig",
+            .expected = "napi.Function: return type 'types.collections.Record(i32)' needs memory; use callAlloc(arena, args)" ++
+                " (a type with its own fromNapi that never allocates can declare `pub const napi_no_arena = true;`)",
+        },
+        .{
             .file = "generator_extends.zig",
             .expected = "napi: generator_extends.Gen is a generator class (napi_iterator), which cannot extend another class",
         },

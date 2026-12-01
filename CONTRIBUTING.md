@@ -9,7 +9,7 @@ code is organised and why.
 | Tool | Version | Needed for |
 | --- | --- | --- |
 | [Zig](https://ziglang.org/download/) | **0.17.1** (0.17.x) | everything |
-| [Node.js](https://nodejs.org) | 20 or 22 | end-to-end tests, CLI |
+| [Node.js](https://nodejs.org) | 20 or 22 (what CI runs; addons and the CLI support >= 18.17) | end-to-end tests, CLI |
 | Python 3 | any recent | only to regenerate `src/sys/sys.zig` wrappers |
 | Rust / cargo | optional | only for the napi-rs column of the benchmarks |
 
@@ -97,6 +97,28 @@ checks `wasm` from `load.mjs` and says why (load through `wasmLoaderPath`
 in workers and child processes). Features with a compile-time failure mode get
 a fixture in `tests/compile_errors/` and an entry in `build/dev.zig`.
 
+**Work on the documentation site.** <https://hunghg255.github.io/napi-zig/>
+is built with [VitePress](https://vitepress.dev) from `website/`, which has
+its own `package.json` (not part of the root one):
+
+```sh
+cd website
+npm ci
+npm run docs:dev       # live preview at http://localhost:5173/napi-zig/
+npm run docs:build     # what CI runs; fails on dead links
+npm run docs:preview   # serve the built site
+```
+
+The guide pages are `website/guide/*.md` (and `website/vi/` for the
+Vietnamese ones). The API reference, the changelog, this page, the
+benchmarks and the type mapping table are generated from `docs/API.md`,
+`CHANGELOG.md`, `CONTRIBUTING.md`, `bench/README.md` and `ARCHITECTURE.md`
+by `website/scripts/sync.mjs` on every build - edit those files, not the
+generated pages. Code in the guide should come from an example (whose
+tests cover it) or be compiled and run before it goes in.
+`.github/workflows/docs.yml` builds the site on pull requests that touch
+it and deploys it to GitHub Pages from `main`.
+
 **Change the public API.** [docs/API.md](docs/API.md) is the contract. Stable
 entries only change in a major release; new things start as experimental.
 Add a `CHANGELOG.md` entry under the next version.
@@ -127,9 +149,11 @@ Add a `CHANGELOG.md` entry under the next version.
 ## Releasing (maintainers)
 
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
-   and move the `CHANGELOG.md` entries under the new version; merge that to
-   `main`.
-2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.12.0`). It
+   the `version` constant in `website/.vitepress/config.mts` and the
+   `zig fetch ...#vX.Y.Z` lines of the two `website/**/getting-started.md`
+   pages, and move the `CHANGELOG.md` entries under the new version; merge
+   that to `main`.
+2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.12.1`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no
    token: the package's npm settings trust `release.yml` of this repository).

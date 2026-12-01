@@ -10,6 +10,8 @@ test('index.d.ts is generated with names and docs from the source', () => {
   assert.match(dts, /\/\*\* Adds two 32-bit integers\. \*\/\nexport declare function sum\(a: number, b: number\): number/)
   assert.match(dts, /export declare function greet\(name: string\): string/, 'injected parameters are not part of the signature')
   assert.match(dts, /export type Color = 'red' \| 'green' \| 'blue'/)
+  assert.match(dts, /export type Level = 'low' \| 'high' \| number\n/)
+  assert.match(dts, /export declare function levelOf\(n: number\): Level/)
   assert.match(dts, /export interface Rect \{\n {2}topLeft: Point\n {2}bottomRight: Point\n {2}fillColor\?: Color\n\}/)
   assert.match(dts, /export type Event = \{ kind: 'click'; x: number; y: number; button\?: string \| null \} \| \{ kind: 'key'; code: string; repeat\?: boolean \} \| \{ kind: 'close' \}\n/)
   assert.match(dts, /export type Command = \{ op: 'say'; value: string \} \| \{ op: 'stop' \}\n/)

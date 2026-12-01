@@ -15,6 +15,11 @@ napi-zig targets                          list supported targets
 linkers for every target, so `napi-zig build --all` on one machine produces
 the binaries for Linux (glibc and musl), macOS (also as one universal file)
 and Windows, plus WebAssembly (`wasm32-wasi`, `wasm32-wasi-threads`).
+With `--target` or `--all` each binary is built for an explicit, portable
+triple - baseline CPU, glibc 2.28 for `*-gnu` - the host platform's too, so
+what you publish runs on other machines. A plain `napi-zig build` (no
+target) is for local development: Zig's `native` target, tuned to the
+build machine's CPU and libc (`--portable` makes it portable as well).
 
 Project configuration lives in `package.json`:
 

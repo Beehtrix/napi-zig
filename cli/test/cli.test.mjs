@@ -5,8 +5,9 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import { tmpdir } from 'node:os'
 import { dirname, join, parse, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { fingerprint, zigName } from '../lib/new.mjs'
-import { optimizeMode } from '../lib/build.mjs'
+import * as zlib from 'node:zlib'
+import { crc32, fingerprint, zigName } from '../lib/new.mjs'
+import { buildsNative, optimizeMode, zigBuildArgs } from '../lib/build.mjs'
 import { TARGETS, findTarget, hostTargetId, zigTriple } from '../lib/targets.mjs'
 import { createUniversal, machoArch, readUniversal } from '../lib/macho.mjs'
 import { npmCommand } from '../lib/publish.mjs'
@@ -28,6 +29,19 @@ describe('helpers', () => {
     assert.equal(zigName('7zip'), '_7zip')
   })
 
+  test('crc32 needs no zlib.crc32 (Node.js < 20.15)', () => {
+    assert.equal(crc32(''), 0)
+    assert.equal(crc32('123456789'), 0xcbf43926)
+    assert.equal(crc32('napi'), 0xa8f95e31)
+    for (const text of ['hello-zig', 'my_addon', 'ünïcode-名前', 'x'.repeat(1000)]) {
+      if (zlib.crc32) assert.equal(crc32(text), zlib.crc32(text), text)
+    }
+    // No module of the CLI may need a newer Node.js than engines.node says.
+    for (const file of readdirSync(join(here, '..', 'lib')).map((f) => join(here, '..', 'lib', f)).concat(cli)) {
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /import \{[^}]*\bcrc32\b[^}]*\} from 'node:zlib'/, file)
+    }
+  })
+
   test('fingerprint embeds the CRC-32 of the name', () => {
     // 0xa8f95e31 is the checksum zig expects for a package named "napi".
     assert.match(fingerprint('napi'), /^0xa8f95e31[0-9a-f]{8}$/)
@@ -45,6 +59,66 @@ describe('helpers', () => {
     assert.equal(zigTriple(findTarget('linux-x64-gnu')), 'x86_64-linux-gnu.2.28')
     assert.equal(zigTriple(findTarget('darwin-arm64')), 'aarch64-macos')
     assert.throws(() => findTarget('plan9-x64'), /unknown target/)
+  })
+})
+
+describe('portable builds', () => {
+  const host = findTarget(hostTargetId())
+  const hostTriple = `-Dtarget=${zigTriple(host)}`
+
+  test('only a plain build is native', () => {
+    assert.equal(buildsNative(host, {}), true)
+    assert.deepEqual(zigBuildArgs(host, { optimize: 'debug' }), ['-Doptimize=debug'])
+    // Anything that may be published gets an explicit (baseline CPU,
+    // glibc 2.28) triple, the host platform included.
+    for (const options of [{ all: true }, { targets: [host.id] }, { targets: [host.id, 'win32-x64'] }, { portable: true }]) {
+      assert.equal(buildsNative(host, options), false, JSON.stringify(options))
+      assert.ok(zigBuildArgs(host, options).includes(hostTriple), JSON.stringify(options))
+    }
+    assert.deepEqual(zigBuildArgs(findTarget('linux-x64-gnu'), { all: true, glibc: '2.31' }), ['-Doptimize=fast', '-Dtarget=x86_64-linux-gnu.2.31'])
+    assert.deepEqual(zigBuildArgs(findTarget('wasm32-wasi-threads'), { all: true, dynamicHost: true, zigArgs: ['-Dx=1'] }), [
+      '-Doptimize=fast', '-Dtarget=wasm32-wasi', '-Dcpu=baseline+atomics+bulk_memory', '-Ddynamic-host=true', '-Dx=1',
+    ])
+  })
+
+  // `zig` is replaced by a script that records its arguments and writes
+  // the expected output.
+  test('build --all passes -Dtarget for every target', { skip: process.platform === 'win32' && 'needs an executable script as zig' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'napi-zig-portable-'))
+    try {
+      const log = join(dir, 'zig-args.jsonl')
+      const fakeZig = join(dir, 'fake-zig.mjs')
+      writeFileSync(fakeZig, [
+        `#!${process.execPath}`,
+        "import { appendFileSync, writeFileSync } from 'node:fs'",
+        'const args = process.argv.slice(2)',
+        `appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n')`,
+        "const prefix = args[args.indexOf('--prefix') + 1]",
+        "writeFileSync(prefix + '/demo.node', '')",
+        '',
+      ].join('\n'))
+      chmodSync(fakeZig, 0o755)
+      const project = join(dir, 'demo')
+      mkdirSync(project)
+      const targets = [host.id, 'linux-arm64-musl', 'win32-x64']
+      writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'demo', napi: { targets } }))
+      const calls = (args) => {
+        rmSync(log, { force: true })
+        const result = napiZig(args, project, { NAPI_ZIG_ZIG: fakeZig })
+        assert.equal(result.status, 0, result.output)
+        return readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+      }
+      const all = calls(['build', '--all'])
+      assert.equal(all.length, targets.length)
+      for (const [i, id] of targets.entries()) {
+        assert.ok(all[i].includes(`-Dtarget=${zigTriple(findTarget(id))}`), `${id}: ${all[i].join(' ')}`)
+      }
+      assert.ok(calls(['build', '--target', host.id])[0].includes(hostTriple))
+      // A plain build stays native, for local development.
+      assert.ok(!calls(['build'])[0].some((arg) => arg.startsWith('-Dtarget=')))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

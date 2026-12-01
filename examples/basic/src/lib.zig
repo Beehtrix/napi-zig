@@ -39,6 +39,15 @@ pub fn factorial(n: u32) u128 {
     return result;
 }
 
+/// 128-bit integers are bigints; wider ones are a `RangeError`.
+pub fn negateI128(value: i128) !i128 {
+    return std.math.negate(value);
+}
+
+pub fn halveU128(value: u128) u128 {
+    return value / 2;
+}
+
 pub fn bigTimesTwo(value: napi.BigInt(i64)) napi.BigInt(i64) {
     return .{ .value = value.value * 2 };
 }
@@ -79,6 +88,18 @@ pub fn findIndex(haystack: []const i32, needle: i32) ?u32 {
 // --- structs, enums, unions, tuples --------------------------------------------
 
 pub const Color = enum { red, green, blue };
+
+/// A non-exhaustive enum: named values cross as strings, unnamed ones
+/// (`_`) as their number.
+pub const Level = enum(u8) { low, high, _ };
+
+pub fn levelOf(n: u8) Level {
+    return @fromBackingInt(n);
+}
+
+pub fn levelNumber(level: Level) u8 {
+    return @backingInt(level);
+}
 
 /// A point in the plane. Plain structs cross the boundary as objects.
 pub const Point = struct {
@@ -314,6 +335,27 @@ pub fn makeAdder(env: napi.Env) !napi.Typed(napi.Value, "(a: number, b: number) 
 
 pub fn callWithGreeting(alloc: std.mem.Allocator, f: napi.Function(fn ([]const u8) []const u8)) ![]const u8 {
     return f.callAlloc(alloc, .{"hello from zig"});
+}
+
+/// `array.length` through `napi.Value` (any other value fails the
+/// Node-API call, which reports its own message).
+pub fn arrayLength(value: napi.Value) !u32 {
+    return value.len();
+}
+
+/// A callback returning a type that allocates (`napi.Record`) goes through
+/// `callAlloc`; `call` would not compile.
+pub fn sumScores(alloc: std.mem.Allocator, f: napi.Function(fn () napi.Record(i32))) !i64 {
+    const scores = try f.callAlloc(alloc, .{});
+    var total: i64 = 0;
+    for (scores.entries) |entry| total += entry.value;
+    return total;
+}
+
+/// A callback returning a type that never allocates (`napi.BigInt`) can use
+/// `call`.
+pub fn bigFromCallback(f: napi.Function(fn () napi.BigInt(u64))) !napi.BigInt(u64) {
+    return f.call(.{});
 }
 
 // --- iterators -----------------------------------------------------------------

@@ -7,6 +7,10 @@ thường, framework lo phần binding, sinh file TypeScript `.d.ts` và đóng 
 structs; the framework derives the bindings, the TypeScript declarations and
 the npm packaging. [English summary below](#english).*
 
+📖 **Tài liệu / Documentation: <https://hunghg255.github.io/napi-zig/>**
+(hướng dẫn cho người mới, tham chiếu API, chuyển từ napi-rs - a guide for
+newcomers, the API reference, migrating from napi-rs).
+
 ```zig
 const std = @import("std");
 const napi = @import("napi");
@@ -89,14 +93,15 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 
 ## Bắt đầu
 
-Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
+Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20 và 22,
+xem [docs/API.md](docs/API.md#supported-versions)).
 
 ### Dùng CLI (khuyến nghị)
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.1
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +113,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.1
 ```
 
 `build.zig`:
@@ -153,7 +158,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `?T` | `T \| null` (nhận cả `undefined`; tham số cuối có thể bỏ qua) |
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
-| `enum` | union chuỗi: `'red' \| 'green'` |
+| `enum` | union chuỗi: `'red' \| 'green'`; enum non-exhaustive (`_`) thêm `\| number`: giá trị không có tên là số (1.12.1) |
 | `union(enum)` | `{ type: 'circle', value: number } \| { type: 'empty' }`; tên tag và field phẳng tuỳ chọn với `napi_union` (1.10) |
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
@@ -807,14 +812,16 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
-| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 (và 20 trên Linux) |
 | Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
 | WebAssembly (emnapi) | ổn định (từ 1.5) | Node.js, Bun, Deno (cả bộ test của các ví dụ native build ra wasm); trình duyệt Chromium, Firefox, WebKit; giới hạn: [docs/API.md](docs/API.md#webassembly) |
 
 Khác biệt đã biết: Bun và Deno không tự kiểm tra `this` của method native như
-V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này;
+V8 trong Node.js, nên napi-zig tự kiểm tra (type tag) trên các runtime này
+(getter/setter thì V8 cũng không kiểm tra, nên napi-zig luôn tự kiểm tra trên
+mọi runtime);
 hệ quả là `Base.prototype.method.call(derived)` chạy được ở đó. Bun quét stack
 theo kiểu conservative, nên finalizer (`deinit`) của object còn được tham chiếu
 từ stack có thể chạy muộn hơn. Từ 1.4, trên Windows addon import binding được
@@ -954,6 +961,8 @@ zig build bench           # benchmark
 cd cli && npm test        # test CLI (scaffold, build, cross-compile, universal, publish dry-run)
 python3 tools/gen_c_wrappers.py    # sau khi sửa bảng chữ ký trong src/sys/sys.zig
 ```
+
+Trang tài liệu nằm trong `website/` (VitePress): `cd website && npm ci && npm run docs:dev`.
 
 Xem [CONTRIBUTING.md](CONTRIBUTING.md) để biết quy ước commit/PR và cách thêm tính năng.
 
@@ -1141,6 +1150,9 @@ Tiếp theo:
 
 ## English
 
+The documentation site, with a step-by-step guide, is at
+<https://hunghg255.github.io/napi-zig/>.
+
 napi-zig turns a plain Zig file into a Node.js addon. `napi.module(@This())`
 reflects over the root file's `pub` declarations at comptime:
 
@@ -1221,7 +1233,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.1
 npm install && npm run build && npm test
 ```
 
@@ -1256,7 +1268,9 @@ the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or
 `node.dll` / `libnode.dll`, the effect of node-gyp's delay-load hook - so
 import-bound addons load under Bun, Deno, Electron (`electron.exe`) and renamed hosts. Known differences: Bun and Deno do not check the receiver of
 native methods the way V8 does under Node.js, so napi-zig checks it itself
-there (and borrowing a base class method for a derived instance works);
+there (and borrowing a base class method for a derived instance works; the
+receiver of a getter or setter, which V8 does not check either, is checked
+by napi-zig on every runtime);
 Bun's conservative stack scanning can delay finalizers; Deno reports its
 own name as the release. The matrix is in [docs/API.md](docs/API.md#runtimes).
 

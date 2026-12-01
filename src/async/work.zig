@@ -83,6 +83,9 @@ pub const AbortSignal = struct {
 
     pub const napi_ts = .{ .literal = "AbortSignal" };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!AbortSignal {
         const signal: Value = .{ .env = env, .raw = raw };
         if (try env.typeOf(raw) == .object and

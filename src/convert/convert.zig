@@ -5,6 +5,7 @@
 //!     pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!@This()
 //!     pub fn toNapi(self: @This(), env: Env) Error!c.napi_value
 //!     pub const napi_ts = .{ .literal = "TypeScriptType" };
+//!     pub const napi_no_arena = true; // fromNapi never uses `arena`
 //!
 //! Everything else follows the mapping documented in ARCHITECTURE.md.
 
@@ -248,7 +249,9 @@ pub fn problem(comptime T: type, comptime dir: Direction, comptime Root: ?type) 
         return if (hasHook(T, if (dir == .input) "fromNapi" else "toNapi")) null else unsupported;
     }
     switch (@typeInfo(T)) {
-        .void, .bool, .float, .@"enum" => return null,
+        .void, .bool, .float => return null,
+        // The unnamed values of a non-exhaustive enum are numbers.
+        .@"enum" => |e| return if (e.mode == .exhaustive) null else problem(e.tag_type, dir, Root),
         .int => |i| return if (i.bits <= 128) null else unsupported,
         .comptime_int, .comptime_float, .null, .error_set => return if (dir == .output) null else unsupported,
         .optional => |o| return problem(o.child, dir, Root),
@@ -406,6 +409,13 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             return out;
         },
         .@"enum" => |e| {
+            if (e.mode == .nonexhaustive) {
+                // A non-exhaustive enum also takes its unnamed values, as
+                // numbers (1.12.1).
+                const t = try env.typeOf(value);
+                if (t == .number or t == .bigint) return @fromBackingInt(try intFromJs(e.tag_type, env, value));
+                if (t != .string) return mismatch(env, value, "string or number");
+            }
             var buf: [256]u8 = undefined;
             var len: usize = 0;
             if (c.napi_get_value_string_utf8(env.raw, value, &buf, buf.len, &len) != .ok) return mismatch(env, value, "string");
@@ -538,11 +548,16 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
     if (info.bits > 64) {
         if (info.bits > 128) @compileError("napi: integers wider than 128 bits are not supported");
         if (t != .bigint) return env.throw(.type_error, "expected bigint, got {s}", .{typeName(t)});
+        // Ask for the width first: V8 reports the words a bigint needs when
+        // given a short buffer, but Deno only fills what fits (so 2n**130n
+        // would read as 0n).
+        var count: usize = 0;
+        try env.check(c.napi_get_value_bigint_words(env.raw, value, null, &count, null));
+        if (count > 2) return env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
         var words: [2]u64 = .{ 0, 0 };
-        var count: usize = 2;
+        count = 2;
         var sign: c_int = 0;
         try env.check(c.napi_get_value_bigint_words(env.raw, value, &sign, &count, &words));
-        if (count > 2) return env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
         const magnitude: u128 = (@as(u128, words[1]) << 64) | words[0];
         if (sign == 0) {
             return std.math.cast(T, magnitude) orelse env.throw(.range_error, "bigint does not fit in " ++ @typeName(T), .{});
@@ -660,7 +675,14 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
             @compileError("napi: cannot convert '" ++ @typeName(T) ++ "' to a JS value");
         },
         .array => return sliceToJs(env, &value),
-        .@"enum" => return env.createString(@tagName(value)),
+        .@"enum" => |e| {
+            // An unnamed value of a non-exhaustive enum is its number.
+            if (e.mode == .nonexhaustive) {
+                if (std.enums.tagName(T, value)) |name| return env.createString(name);
+                return toJs(env, @backingInt(value));
+            }
+            return env.createString(@tagName(value));
+        },
         .@"union" => |u| {
             if (u.tag_type == null) @compileError("napi: untagged union '" ++ @typeName(T) ++ "' cannot be converted; use union(enum)");
             const layout = comptime unionLayout(T);

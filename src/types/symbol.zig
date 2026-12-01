@@ -63,6 +63,9 @@ pub const Symbol = struct {
         }
     };
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Symbol {
         if (try env.typeOf(raw) != .symbol) return env.throw(.type_error, "expected a symbol", .{});
         return .{ .env = env, .raw = raw };

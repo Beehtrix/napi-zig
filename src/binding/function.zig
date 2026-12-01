@@ -188,7 +188,7 @@ pub fn invoke(
     info: c.napi_callback_info,
     arena: Allocator,
 ) anyerror!Payload(@TypeOf(func)) {
-    return invokeBound(func, Self, null, env, info, arena);
+    return invokeBound(func, Self, null, .method, env, info, arena);
 }
 
 /// `invoke` for a function whose first parameter is a `*Bound`: the data
@@ -197,13 +197,14 @@ fn invokeBound(
     comptime func: anytype,
     comptime Self: ?type,
     comptime Bound: ?type,
+    comptime receiver: class.Receiver,
     env: Env,
     info: c.napi_callback_info,
     arena: Allocator,
 ) anyerror!Payload(@TypeOf(func)) {
     const F = @TypeOf(func);
     var argv: [boundJsParamCount(F, Self, Bound)]c.napi_value = undefined;
-    var args = try decodeInto(func, Self, Bound, env, info, arena, &argv);
+    var args = try decodeInto(func, Self, Bound, receiver, env, info, arena, &argv);
     const result = @call(.auto, func, args);
     if (comptime @import("builtin").cpu.arch.isWasm()) writeBack(F, Self, Bound, env, &args, &argv);
     return if (@typeInfo(@TypeOf(result)) == .error_union) try result else result;
@@ -222,7 +223,7 @@ pub fn decodeArgs(
     arena: Allocator,
 ) anyerror!std.meta.ArgsTuple(@TypeOf(func)) {
     var argv: [jsParamCount(@TypeOf(func), Self)]c.napi_value = undefined;
-    return decodeInto(func, Self, null, env, info, arena, &argv);
+    return decodeInto(func, Self, null, .method, env, info, arena, &argv);
 }
 
 /// Gives back what decoded arguments acquired (see `decodeArgs`).
@@ -234,6 +235,7 @@ fn decodeInto(
     comptime func: anytype,
     comptime Self: ?type,
     comptime Bound: ?type,
+    comptime receiver: class.Receiver,
     env: Env,
     info: c.napi_callback_info,
     arena: Allocator,
@@ -259,7 +261,7 @@ fn decodeInto(
             .allocator => args[i] = arena,
             .this => args[i] = .{ .value = .{ .env = env, .raw = this } },
             .self => {
-                const ptr = try class.Class(Self.?).unwrapThis(env, this);
+                const ptr = try class.Class(Self.?).unwrapThis(receiver, env, this);
                 args[i] = if (P == Self.?) ptr.* else ptr;
             },
             .js => {
@@ -305,12 +307,22 @@ fn abandon(env: Env, arg: anytype) void {
 
 /// Wraps a free function (or, with `Self`, a method) as a `napi_callback`.
 pub fn callback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
-    return boundCallback(func, Self, null);
+    return callbackFor(func, Self, null, .method);
+}
+
+/// `callback` for the getter or setter of a class accessor: unlike a
+/// method's, its receiver is always type-checked (see `class.Receiver`).
+pub fn accessorCallback(comptime func: anytype, comptime Self: ?type) c.napi_callback {
+    return callbackFor(func, Self, null, .accessor);
 }
 
 /// `callback` for a function bound to data of type `Bound`, passed as the
 /// callback's data pointer.
 pub fn boundCallback(comptime func: anytype, comptime Self: ?type, comptime Bound: ?type) c.napi_callback {
+    return callbackFor(func, Self, Bound, .accessor);
+}
+
+fn callbackFor(comptime func: anytype, comptime Self: ?type, comptime Bound: ?type, comptime receiver: class.Receiver) c.napi_callback {
     const P = Payload(@TypeOf(func));
     const is_async = comptime async_mod.isAsync(P);
 
@@ -329,7 +341,7 @@ pub fn boundCallback(comptime func: anytype, comptime Self: ?type, comptime Boun
                 // released when the promise settles.
                 const arena = try config.allocator.create(ArenaAllocator);
                 arena.* = .init(config.allocator);
-                const task = invokeBound(func, Self, Bound, env, info, arena.allocator()) catch |err| {
+                const task = invokeBound(func, Self, Bound, receiver, env, info, arena.allocator()) catch |err| {
                     arena.deinit();
                     config.allocator.destroy(arena);
                     return err;
@@ -338,7 +350,7 @@ pub fn boundCallback(comptime func: anytype, comptime Self: ?type, comptime Boun
             }
             var call: CallAllocator = .init();
             defer call.deinit();
-            const result = try invokeBound(func, Self, Bound, env, info, call.allocator());
+            const result = try invokeBound(func, Self, Bound, receiver, env, info, call.allocator());
             return convert.toJs(env, result);
         }
     }.cb;

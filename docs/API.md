@@ -138,7 +138,7 @@ numbers, `err.code` = Zig error name for error unions).
 | `napi.BigInt(i64 \| u64)` | field `value` |
 | `napi.Date` | field `ms`; `seconds()`, `fromSeconds()` |
 | `napi.Record(T)`, `napi.Map(K, V)` | field `entries` (`Entry{ key, value }`); `Record.get(key)` |
-| `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()` |
+| `napi.Function(fn (...) R)` | `call(args)`, `callAlloc(arena, args)`, `value()`. `call` is a compile error when converting `R` may allocate - strings, slices, `napi.Record`, `napi.Map`, `napi.Bytes`, and (from 1.12.1) any type with its own `fromNapi` that does not declare `napi_no_arena = true`; use `callAlloc` there |
 | `napi.Async(T)` | `spawn(work_fn, args)`, `cancelOn(signal)`; work functions may take leading `std.mem.Allocator` and `napi.CancelToken` parameters, and a `napi.Waker` with a `napi.Poll(T)` result (below) |
 | `napi.Poll` for `napi.Async` | A work function may take a `napi.Waker` (injected, like the allocator and `napi.CancelToken`) and return `napi.Poll(T)` / `!napi.Poll(T)`: `.pending` gives its pool thread back and the work function runs again (same arguments, same arena) after `waker.wake()` - from any thread; a wake during the run is not lost, spurious wakes are harmless. A parked task keeps the process alive; aborting its `cancelOn` signal rejects it at once with `signal.reason`, without running it again. The waker may be called at any time while the process lives, even after the task settled (a late wake is ignored), so it can stay registered. Misuse (`Poll` without a `Waker`, the reverse, `napi.Async(napi.Poll(T))`) is a compile error. (1.7; stable from 1.8) |
 | `napi.AbortSignal`, `napi.CancelToken` | `isAborted()`; `isCancelled()` |
@@ -175,7 +175,7 @@ numbers, `err.code` = Zig error name for error unions).
 | Caller's stack on async rejections (1.10; stable from 1.11) | A `napi.Async` promise records the JS frames of the call that starts it (an `Error` created then, formatted only on rejection); a rejection made as the task settles - a Zig error, or (natively) any error without frames of its own, such as one thrown by a result's `toNapi` - gets them (`Error: message` then the call's frames). Errors thrown by JS keep their stack. On WebAssembly only Zig errors of the work function get them (emnapi gives every error frames). Costs about 4.5 us per task on V8 in a loop of trivial tasks, so it is off by default; `pub const napi_async_stack_traces = true;` in the root turns it on. |
 | `napi.defineClass`, `napi.defineProperties`, `napi.Property`, `napi.bind` (1.10; stable from 1.11) | `defineClass(env, name, constructor, properties) !Value` (the constructor gets the new object as `napi.This`), `defineProperties(object, properties) !void`. `Property.method(key, func, data)`, `.accessor(key, get, set, data)` (`get`/`set` may be `null`), `.value(key, value)`, `.with(.{ .writable, .enumerable, .configurable, .static })`; keys are strings, `napi.Symbol`s or values. Functions convert like exports. With `data` a `*D` (from `bind`), each function takes it first (`*D` / `*const D`; a compile error otherwise); `null` binds nothing. `bind(env, value) !*D` moves a value into memory the env owns; `D.deinit(self)` / `deinit(self, env)` runs once at env teardown, never on GC (accessors and methods can outlive their class). Decl literals work in `&[_]napi.Property{ .method(...) }`; a chained `.with` needs `napi.Property.method(...).with(...)`. |
 | `napi_init` (1.10; stable from 1.11) | `pub fn napi_init(env: napi.Env, exports: napi.Value) void` / `!void` in the root runs once per env after the declarations are exported (an error fails the load). Not in the `.d.ts`. Another signature is a compile error. |
-| custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types |
+| custom conversion hooks | `fromNapi(env, raw, arena)`, `toNapi(self, env)`, `napi_ts = .{ .literal = "..." }` on your own types; `napi_no_arena = true` promises that `fromNapi` never uses `arena` (so `napi.Function.call` may return the type) |
 
 ### Build API (`build.zig`)
 
@@ -241,7 +241,7 @@ browser entries the CLI generates for them.
 | Single-threaded `wasm32-wasi` | no `std.Thread`, `Async`, `ThreadsafeFunction`, `spawnDetached`, `spawnOnPool` or streams; use the threaded target |
 | Threaded pool | `Async`, `spawnOnPool` jobs and stream steps run on napi-zig's own bounded pool (`pub const napi_wasm_pool_size`, default 4), not emnapi's |
 | Buffers are copies | emnapi gives native code a copy of a JS buffer's contents in wasm memory; what a call writes into a `Buffer` / `ArrayBuffer` / `TypedArray` argument is copied back when it returns (from 1.5), but not later writes on either side |
-| Error messages | `napi_get_last_error_info` and `napi_get_node_version` are C functions of emnapi that a Zig build does not link: a failed call reports its status (`Node-API call failed (napi_invalid_arg)`) |
+| Error messages | `napi_get_last_error_info` and `napi_get_node_version` are C functions of emnapi that a Zig build does not link: a failed call reports Node.js's text for its status, and the status (`Invalid argument (napi_invalid_arg)`; before 1.12.1 `Node-API call failed (napi_invalid_arg)`). Native builds report the host's own message (`An array was expected`) |
 | Function names | emnapi only accepts identifiers as function names (`[Symbol.iterator]` functions are anonymous there) |
 | `napi.WeakRef` | a JS `WeakRef` underneath: `deref()` keeps the target alive at least until the end of the current job |
 | Instances | each `load()` is an instance with its own memory; a worker that loads the addon shares no Zig globals with the main thread |
@@ -271,7 +271,7 @@ napi-zig addons are Node-API addons; where Node-API is, they load.
 
 | Runtime | Status | What is tested | Known gaps |
 | --- | --- | --- | --- |
-| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows | - |
+| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22, and 20 on Linux | 18 is supported (Node-API 8) but not run in CI |
 | Electron | stable | the Electron example in the main process, a renderer and a utility process, with dynamic and (from 1.5) import host binding - delay-loaded from `electron.exe` on Windows; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
 | Bun | stable (from 1.4; experimental in 1.3) | `zig build test-bun`: every native example with both host bindings (plus the delay-loaded variant off Windows), both wasm examples and the native examples' suites built for wasm, through `bun test` (the same `node:test` suites); Linux, macOS, Windows | Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). Windows import binding works from 1.4 (delay-loaded); 1.3 needed dynamic host binding there. |
 | Deno 2 | stable (from 1.4; experimental in 1.3) | `zig build test-deno`, as for Bun, through `deno test`; Linux, macOS, Windows | Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). Windows import binding as for Bun. |
@@ -281,10 +281,17 @@ Every Node-API function napi-zig declares is exported by Bun 1.4 and Deno
 2.9 on Linux; with dynamic host binding a function a host lacks fails with
 an error naming it, and `napi.sys.isAvailable(name)` tells beforehand.
 
+napi-zig type-checks the receiver of class getters and setters (fields,
+`napi_accessors`) on every runtime, Node.js included: V8 checks `this`
+only for methods.
+
 ## Supported versions
 
 - Zig 0.17.x. Zig's reflection and build APIs changed substantially in 0.17
   and may change again; each napi-zig minor release names the Zig version it
   targets.
-- Node.js 18.17 and later (Node-API version 8). Bun 1.4 and Deno 2 (stable
+- Node.js 18.17 and later (Node-API version 8), for addons and the CLI
+  (whose `engines` says the same; before 1.12.1 the CLI needed 20.15).
+  CI tests Node.js 22 on Linux, macOS and Windows and 20 on Linux; 18 is
+  not run in CI. Bun 1.4 and Deno 2 (stable
   from napi-zig 1.4). emnapi 1.x for WebAssembly (stable from napi-zig 1.5).

@@ -29,6 +29,7 @@ pub fn Function(comptime Signature: type) type {
         pub const Args = std.meta.ArgsTuple(Signature);
         pub const Return = Ret;
         pub const napi_ts = .{ .function = Signature };
+        pub const napi_no_arena = true;
 
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             if (try env.typeOf(raw) != .function) return env.throw(.type_error, "expected a function", .{});
@@ -45,9 +46,13 @@ pub fn Function(comptime Signature: type) type {
 
         /// Calls the JS function. A JS exception surfaces as
         /// `error.PendingException` and keeps propagating if returned.
+        /// Return types whose conversion may allocate (strings, slices,
+        /// `Record`, `Map`, `Bytes`, types with a custom `fromNapi` that do
+        /// not declare `napi_no_arena`) need `callAlloc` instead.
         pub fn call(self: Self, args: Args) Error!Ret {
             if (comptime needsArena(Ret)) {
-                @compileError("napi.Function: return type '" ++ @typeName(Ret) ++ "' needs memory; use callAlloc(arena, args)");
+                @compileError("napi.Function: return type '" ++ @typeName(Ret) ++ "' needs memory; use callAlloc(arena, args)" ++
+                    " (a type with its own fromNapi that never allocates can declare `pub const napi_no_arena = true;`)");
             }
             return self.callAlloc(undefined, args);
         }
@@ -63,9 +68,15 @@ pub fn Function(comptime Signature: type) type {
     };
 }
 
-/// Whether converting a JS value to `T` may allocate.
+/// Whether converting a JS value to `T` may allocate. A type with its own
+/// `fromNapi` is assumed to use the allocator it is handed (as `Record`,
+/// `Map`, `Bytes` or a user hook type may) unless it declares
+/// `pub const napi_no_arena = true;`.
 pub fn needsArena(comptime T: type) bool {
-    if (convert.hasHook(T, "fromNapi")) return false;
+    if (convert.hasHook(T, "fromNapi")) {
+        if (@hasDecl(T, "napi_no_arena")) return !T.napi_no_arena;
+        return true;
+    }
     return switch (@typeInfo(T)) {
         .pointer => |p| p.size == .slice,
         .optional => |o| needsArena(o.child),

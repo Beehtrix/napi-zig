@@ -217,7 +217,11 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     rejects a foreign `this` before a class method's callback runs; Bun,
     Deno and emnapi do not. Registration notes which kind of host it is
     (`class.check_receivers`), and on the others `unwrapThis` checks the
-    type tag like any other argument.
+    type tag like any other argument. V8 gives getters and setters no such
+    signature, so an accessor's receiver (`class.Receiver.accessor`: field
+    accessors and `napi_accessors`) is type-tag checked on every host
+    (1.12.1; before, an object wrapped by another addon could reach an
+    accessor on Node.js and be read as a napi-zig instance).
 15. **Generic classes are concrete, with a shared interface.** Zig generics
     are instantiated at comptime; each exported instantiation is a separate
     struct, constructor and set of runtime checks, so it becomes a class of
@@ -459,7 +463,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `?T` | `T \| null` (also accepts `undefined`) |
 | plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |
-| `enum` | string union `'a' \| 'b'` |
+| `enum` | string union `'a' \| 'b'`; a non-exhaustive enum (`_`) adds `\| number`: its unnamed values cross as their integer, both ways (1.12.1) |
 | `union(enum)` | `{ type: 'a', value: A } \| ...`; with `napi_union = .{ .tag = "kind", .flatten = true }` (1.10) `{ kind: 'a', ...fields of A } \| ...` (payloads: plain structs or `void`) |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |

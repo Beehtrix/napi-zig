@@ -73,6 +73,31 @@ describe('classes', () => {
     assert.throws(() => inc.call(new Vec2()), TypeError)
   })
 
+  test('members reject an object wrapped by another addon', () => {
+    // V8 checks the receiver of a method, but not of a getter or setter:
+    // those used to trust any wrapped pointer as a napi-zig instance.
+    const { Temperature } = addon
+    const fields = Object.getOwnPropertyDescriptor(Counter.prototype, 'value')
+    const computed = Object.getOwnPropertyDescriptor(Temperature.prototype, 'fahrenheit')
+    const readOnly = Object.getOwnPropertyDescriptor(Temperature.prototype, 'isFreezing')
+    const expected = { name: 'TypeError', message: /expected an instance of (Counter|Temperature)|Illegal invocation|incompatible/ }
+    const foreign = addon.foreignWrapped()
+    assert.throws(() => fields.get.call(foreign), expected)
+    assert.throws(() => fields.set.call(foreign, 1), expected)
+    assert.throws(() => computed.get.call(foreign), expected)
+    assert.throws(() => computed.set.call(foreign, 1), expected)
+    assert.throws(() => readOnly.get.call(foreign), expected)
+    assert.throws(() => Counter.prototype.inc.call(foreign), TypeError)
+    // The same object reached through the prototype chain.
+    const disguised = Object.setPrototypeOf(addon.foreignWrapped(), Counter.prototype)
+    assert.throws(() => disguised.value, expected)
+    assert.throws(() => { disguised.value = 2 }, expected)
+    assert.throws(() => Object.setPrototypeOf(addon.foreignWrapped(), Temperature.prototype).fahrenheit, expected)
+    // Static accessors take no receiver: any receiver reads the class's value.
+    const precision = Object.getOwnPropertyDescriptor(Temperature, 'precision')
+    assert.equal(precision.get.call(foreign), Temperature.precision)
+  })
+
   test('classes without init are built from their fields', () => {
     const v = new Vec2({ x: 3, y: 4 })
     assert.equal(v.length(), 5)

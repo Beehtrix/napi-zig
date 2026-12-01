@@ -36,8 +36,9 @@ Limitations:
   its later Zig writes;
 - the two Node-API functions emnapi implements in C
   (`napi_get_last_error_info`, `napi_get_node_version`) are unavailable:
-  a failed Node-API call reports its status (`Node-API call failed
-  (napi_invalid_arg)`) instead of the engine's message;
+  a failed Node-API call reports Node.js's text for its status, and the
+  status (`Invalid argument (napi_invalid_arg)`), instead of the engine's
+  message;
 - emnapi only accepts identifiers as function names (napi-zig's own
   `[Symbol.iterator]` functions are anonymous there);
 - `napi.WeakRef` is a JS `WeakRef` underneath: `deref()` keeps the target

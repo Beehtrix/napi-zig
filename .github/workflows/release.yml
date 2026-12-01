@@ -1,11 +1,12 @@
 # Releases napi-zig. Two ways to start it:
 #   - push a v* tag, or
-#   - run this workflow by hand (Actions > Release > Run workflow) with the
-#     tag to create, e.g. v1.12.0: it verifies the default branch, creates and
+#   - run this workflow by hand (Actions > Release > Run workflow) on the
+#     default branch, with the tag to create, e.g. v1.12.1: it verifies that
+#     branch (a run started from any other branch fails), creates and
 #     pushes the annotated tag, then continues as for a pushed tag.
 #
 # The Zig package needs no publishing step: consumers fetch the tagged source
-#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.0
+#   zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.12.1
 # @hunghg255/napi-zig-cli is published with npm Trusted Publishing (OIDC): the
 # package's npm settings trust this repository's release.yml, so no token or
 # secret is involved and provenance is attached automatically.
@@ -17,8 +18,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to create on the default branch, e.g. v1.12.0'
+        description: 'Tag to create on the default branch, e.g. v1.12.1'
         required: true
+
+# Least privilege: jobs that need more ask for it.
+permissions:
+  contents: read
 
 env:
   ZIG_VERSION: 0.17.1
@@ -32,6 +37,14 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
+      - name: A manual run releases the default branch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::run the release from $DEFAULT_BRANCH, not $GITHUB_REF"; exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
@@ -39,6 +52,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      # The test dependencies (TypeScript for the generated declarations,
+      # emnapi for the WebAssembly builds): without them those tests are
+      # skipped, not failed, so make sure they are there.
+      - run: npm install
+      - name: Test dependencies are installed
+        run: node -e "for (const m of ['typescript', '@emnapi/core', '@emnapi/runtime', '@emnapi/wasi-threads']) require.resolve(m)"
       - run: zig build test
       - run: npm test
         working-directory: cli
@@ -84,7 +103,10 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      # Trusted Publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@latest
+      # Trusted Publishing needs npm 11.5.1 or later. A known major, not
+      # whatever is latest, runs in this job with id-token: write.
+      - run: npm install -g npm@11
+      - name: npm supports Trusted Publishing
+        run: node -e "const [a, b, c] = process.argv[1].split('.').map(Number); if (a * 1e6 + b * 1e3 + c < 11005001) { console.error('npm ' + process.argv[1] + ' < 11.5.1'); process.exit(1) }" "$(npm --version)"
       - run: npm publish --access public
         working-directory: cli

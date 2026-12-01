@@ -40,6 +40,9 @@ pub const WeakRef = struct {
         return .{ .raw = result };
     }
 
+    /// Converting from JS never allocates (see `napi.Function.call`).
+    pub const napi_no_arena = true;
+
     pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!WeakRef {
         return init(.{ .env = env, .raw = raw });
     }

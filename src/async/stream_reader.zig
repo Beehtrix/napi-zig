@@ -177,6 +177,9 @@ pub fn ReadableStreamReader(comptime T: type) type {
             }
         };
 
+        /// Converting from JS never allocates (see `napi.Function.call`).
+        pub const napi_no_arena = true;
+
         pub fn fromNapi(env: Env, raw: c.napi_value, _: Allocator) Error!Self {
             const stream: Value = .{ .env = env, .raw = raw };
             const kind = try env.typeOf(raw);

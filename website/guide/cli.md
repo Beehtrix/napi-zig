@@ -1,0 +1,122 @@
+# Cross-compiling & the CLI
+
+Zig ships the libc headers and linkers for every target it supports, and
+napi-zig declares the Node-API ABI in Zig, so **one machine builds every
+platform** - no cross toolchains, no Docker, no macOS runner to build Mac
+binaries.
+
+## `zig build`
+
+`addAddon` uses the standard `-Dtarget` and `-Doptimize` options:
+
+```sh
+zig build -Dtarget=aarch64-macos -Doptimize=fast
+zig build -Dtarget=x86_64-windows-gnu -Doptimize=fast
+zig build -Dtarget=x86_64-linux-musl -Doptimize=small
+zig build -Dtarget=x86_64-linux-gnu.2.28 -Doptimize=fast   # pin the minimum glibc
+```
+
+Supported targets: `x86_64` and `aarch64` on `linux-gnu`, `linux-musl`,
+`macos` and `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; and
+`wasm32-wasi` (single-threaded, or threaded with
+`-Dcpu=baseline+atomics+bulk_memory`). The `.d.ts` is generated for the
+target, so cross-compiled builds get correct declarations too.
+
+### `addAddon` options
+
+| Option | Default | |
+| --- | --- | --- |
+| `name` | - | output is `<name>.node` (or `.wasm`) |
+| `root_source_file`, `target`, `optimize` | - | as for any Zig artifact |
+| `napi` | - | `b.dependency("napi", .{})` |
+| `imports` | none | extra modules importable from the addon |
+| `dts` | `"index.d.ts"` | file name of the declarations; `null` disables them |
+| `napi_version` | `8` | Node-API version the addon declares (10 for zero-copy external strings) |
+| `host_binding` | `.import` | `.dynamic`: find Node-API at load time ([Electron](/guide/electron)) |
+| `link_libc` | true except on Windows | |
+| `wasm_initial_memory`, `wasm_max_memory` | 32 MiB, 1 GiB | threaded wasm only |
+| `strip` | true in fast and small modes | |
+
+`addAddon` returns an `*Addon` with `lib`, `module`, `napi_module`,
+`node_file`, `dts_file`; `install(b)` installs both files into the prefix,
+`installTo(b, step, dir)` somewhere else. Link a C library the usual way
+through `addon.lib` / `addon.module`.
+
+## The CLI
+
+`@hunghg255/napi-zig-cli` drives `zig build` for npm projects. It has no
+dependencies; projects made with `napi-zig new` list it as a dev
+dependency, so `npx napi-zig ...` uses that version.
+
+```
+napi-zig new <name> [--napi-path <dir>] [--napi-url <url>]
+napi-zig build [--target <id>]... [--all] [--debug] [--optimize <m>] [--glibc <ver>] [--dynamic-host] [-- <zig build args>]
+napi-zig artifacts [--target <id>]...
+napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
+napi-zig targets
+```
+
+| Command | What it does |
+| --- | --- |
+| `new` | scaffolds a project: `src/lib.zig`, `build.zig`, the `index.js` loader, `browser.mjs`, tests, a GitHub Actions workflow |
+| `build` | runs `zig build` and writes `<name>.<target>.node` (+ `index.d.ts`) next to `package.json`; defaults to the host platform, optimized (`fast`) |
+| `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies` |
+| `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing |
+| `targets` | lists the target ids |
+
+Configuration lives in `package.json`:
+
+```json
+{
+  "napi": {
+    "name": "my-addon",
+    "targets": ["linux-x64-gnu", "linux-arm64-gnu", "darwin-arm64", "win32-x64"]
+  }
+}
+```
+
+### Targets
+
+| Target id | Zig target | Notes |
+| --- | --- | --- |
+| `linux-x64-gnu`, `linux-arm64-gnu` | `x86_64` / `aarch64-linux-gnu` | glibc >= 2.28 (change with `--glibc`) |
+| `linux-x64-musl`, `linux-arm64-musl` | `x86_64` / `aarch64-linux-musl` | Alpine |
+| `darwin-x64`, `darwin-arm64` | `x86_64` / `aarch64-macos` | |
+| `darwin-universal` | both of the above | merged into one fat Mach-O file (no `lipo` needed, any host) |
+| `win32-x64`, `win32-arm64` | `x86_64` / `aarch64-windows-gnu` | |
+| `wasm32-wasi` | `wasm32-wasi` | any platform, through emnapi ([WebAssembly](/guide/webassembly)) |
+| `wasm32-wasi-threads` | `wasm32-wasi` + atomics | as above, with threads |
+
+### The package layout
+
+```
+my-addon/                      the main package
+├── index.js                   picks the binary: local build, then my-addon-<target>, then wasm
+├── index.d.ts
+├── browser.mjs
+└── npm/
+    ├── linux-x64-gnu/         package my-addon-linux-x64-gnu: my-addon.linux-x64-gnu.node
+    ├── darwin-arm64/          package my-addon-darwin-arm64
+    └── ...
+```
+
+Each platform package declares `os` / `cpu` (and `libc` on Linux), so npm
+installs only the matching one from `optionalDependencies`.
+
+### Environment variables
+
+- `NAPI_ZIG_ZIG`: the `zig` executable to use (default: `zig` on `PATH`).
+- `NAPI_ZIG_NPM`: the `npm` executable `publish` uses.
+
+## CI
+
+The workflow `napi-zig new` generates (`.github/workflows/ci.yml`) is a
+good default:
+
+1. **build**: one `ubuntu-latest` job runs `npx napi-zig build --all` and
+   uploads every binary and `index.d.ts`;
+2. **test**: the binaries are tested on Linux (x64 and arm64), macOS (arm64
+   and x64) and Windows, with Node.js 20 and 22;
+3. **publish** (on a `v*` tag): `napi-zig artifacts` and
+   `napi-zig publish --provenance`, with an npm token in the `NPM_TOKEN`
+   secret.

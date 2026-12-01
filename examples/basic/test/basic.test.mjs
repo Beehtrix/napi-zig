@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon } from '../load.mjs'
+import { addon, wasm } from '../load.mjs'
 
 describe('constants', () => {
   test('are exported with their Zig names', () => {
@@ -53,7 +53,22 @@ describe('numbers and booleans', () => {
     assert.equal(addon.factorial(30), 265252859812191058636308480000000n)
     assert.equal(addon.bigTimesTwo(-(2n ** 40n)), -(2n ** 41n))
     assert.throws(() => addon.bigTimesTwo(2n ** 70n), RangeError)
-    assert.throws(() => addon.bigTimesTwo(1), TypeError)
+    assert.equal(addon.negateI128(-(2n ** 127n) + 1n), 2n ** 127n - 1n)
+    assert.equal(addon.negateI128(-5n), 5n)
+    assert.equal(addon.halveU128(2n ** 128n - 1n), 2n ** 127n - 1n)
+    // Too wide for 128 bits: a RangeError on every runtime (Deno used to
+    // read only the low words, so 2n ** 130n became 0n).
+    for (const wide of [2n ** 128n, 2n ** 130n, 2n ** 200n + 7n, -(2n ** 130n)]) {
+      assert.throws(() => addon.halveU128(wide), { name: 'RangeError', message: /does not fit in u128/ })
+      assert.throws(() => addon.negateI128(wide), { name: 'RangeError', message: /does not fit in i128/ })
+    }
+    assert.throws(() => addon.negateI128(2n ** 127n), RangeError)
+    assert.throws(() => addon.halveU128(-1n), RangeError)
+    // Node-API's own message for the failed call (1.12.1: was "Node-API call
+    // failed"). emnapi answers napi_number_expected here, and WebAssembly
+    // reports the status with Node.js's text for it.
+    const notBigint = wasm ? /^A number was expected \(napi_number_expected\)$/ : /^A bigint was expected$/
+    assert.throws(() => addon.bigTimesTwo(1), { name: 'TypeError', message: notBigint })
   })
 })
 
@@ -135,6 +150,21 @@ describe('structs, enums, unions, tuples', () => {
     assert.equal(addon.nextColor('red'), 'green')
     assert.equal(addon.nextColor('blue'), 'red')
     assert.throws(() => addon.nextColor('pink'), { name: 'TypeError', message: /invalid value 'pink' for enum Color/ })
+    assert.throws(() => addon.nextColor(0), { name: 'TypeError', message: /expected string, got number/ })
+  })
+
+  test('unnamed values of a non-exhaustive enum are numbers', () => {
+    assert.equal(addon.levelOf(0), 'low')
+    assert.equal(addon.levelOf(1), 'high')
+    assert.equal(addon.levelOf(7), 7)
+    assert.equal(addon.levelOf(255), 255)
+    assert.equal(addon.levelNumber('high'), 1)
+    assert.equal(addon.levelNumber(9), 9)
+    assert.equal(addon.levelNumber(1), 1)
+    assert.throws(() => addon.levelNumber('mid'), { name: 'TypeError', message: /invalid value 'mid' for enum Level/ })
+    assert.throws(() => addon.levelNumber(256), RangeError)
+    assert.throws(() => addon.levelNumber(1.5), TypeError)
+    assert.throws(() => addon.levelNumber(true), { name: 'TypeError', message: /expected string or number, got boolean/ })
   })
 
   test('tagged unions are { type, value }', () => {
@@ -236,6 +266,18 @@ describe('raw values and callbacks', () => {
     assert.deepEqual(addon.mapInts([1, 2, 3], (v, i) => v * 10 + i), [10, 21, 32])
     assert.equal(addon.callWithGreeting((s) => s.toUpperCase()), 'HELLO FROM ZIG')
     assert.throws(() => addon.mapInts([1], 'nope'), { name: 'TypeError', message: /expected a function/ })
+    // Return types that allocate (callAlloc) and that do not (call).
+    const many = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, i]))
+    assert.equal(addon.sumScores(() => many), 780)
+    assert.equal(addon.sumScores(() => ({})), 0)
+    assert.equal(addon.bigFromCallback(() => 2n ** 60n), 2n ** 60n)
+  })
+
+  test('failed Node-API calls report the host\'s message', () => {
+    assert.equal(addon.arrayLength([1, 2, 3]), 3)
+    const notArray = wasm ? /^An array was expected \(napi_array_expected\)$/ : /^An array was expected$/
+    assert.throws(() => addon.arrayLength({}), { name: 'TypeError', message: notArray })
+    assert.throws(() => addon.arrayLength(5), { name: 'TypeError', message: notArray })
   })
 
   test('exceptions thrown by callbacks propagate unchanged', () => {

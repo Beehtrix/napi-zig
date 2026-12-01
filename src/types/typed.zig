@@ -36,6 +36,8 @@ pub fn Typed(comptime T: type, comptime ts: []const u8) type {
         /// Exported under a name (`pub const Json = napi.Typed(...)`), it is
         /// a TypeScript type alias, and signatures refer to it by name.
         pub const napi_typed = true;
+        /// Converts like `T`, so it allocates when `T` does.
+        pub const napi_no_arena = !@import("js_function.zig").needsArena(T);
 
         pub fn fromNapi(env: Env, raw: c.napi_value, arena: Allocator) Error!Self {
             return .{ .value = try convert.fromJs(T, env, raw, arena) };

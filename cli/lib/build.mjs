@@ -17,6 +17,28 @@ export function optimizeMode(name = 'fast') {
 }
 
 /**
+ * Whether `target` is built for zig's `native` target: the host's own CPU
+ * model and libc. Only a plain `napi-zig build` (no `--target`, no `--all`,
+ * no `--portable`) does that, for local development; anything else may end
+ * up in a published package, so it gets an explicit triple - a baseline
+ * CPU, and glibc 2.28 for *-gnu - even for the host platform.
+ */
+export function buildsNative(target, options = {}) {
+  if (options.portable || options.all || options.targets?.length) return false
+  return target.id === hostTargetId()
+}
+
+/** The `zig build` arguments (after `--prefix`) for one target. */
+export function zigBuildArgs(target, options = {}) {
+  const args = [`-Doptimize=${optimizeMode(options.optimize)}`]
+  if (!buildsNative(target, options)) args.push(`-Dtarget=${zigTriple(target, options.glibc ?? DEFAULT_GLIBC)}`)
+  args.push(...(target.zigArgs ?? []))
+  if (options.dynamicHost) args.push('-Ddynamic-host=true')
+  args.push(...(options.zigArgs ?? []))
+  return args
+}
+
+/**
  * Runs `zig build` once per target and collects the results next to
  * package.json as `<name>.<target>.node` (plus `index.d.ts`).
  */
@@ -41,7 +63,7 @@ export function build(options) {
     if (!order.some((t) => t.id === target.id)) order.push(target)
   }
 
-  const optimize = optimizeMode(options.optimize)
+  optimizeMode(options.optimize) // fails early on an unknown mode
   const built = []
   for (const target of order) {
     const dest = join(outDir, binaryName(project.addonName, target))
@@ -57,14 +79,7 @@ export function build(options) {
     // pick up another target's output.
     const prefix = mkdtempSync(join(project.dir, '.zig-cache-napi-'))
     try {
-      const args = ['build', '--prefix', prefix, `-Doptimize=${optimize}`]
-      // A native build lets zig use the host CPU/libc defaults.
-      if (target.id !== hostTargetId() || options.portable) {
-        args.push(`-Dtarget=${zigTriple(target, options.glibc ?? DEFAULT_GLIBC)}`)
-      }
-      args.push(...(target.zigArgs ?? []))
-      if (options.dynamicHost) args.push('-Ddynamic-host=true')
-      args.push(...(options.zigArgs ?? []))
+      const args = ['build', '--prefix', prefix, ...zigBuildArgs(target, options)]
       console.log(`napi-zig: building ${project.addonName} for ${target.id}`)
       run(zigExe(), args, { cwd: project.dir })
 

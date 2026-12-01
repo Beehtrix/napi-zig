@@ -291,7 +291,7 @@ fn Sync(comptime T: type) type {
             fn f(env: Env, info: c.napi_callback_info) anyerror!c.napi_value {
                 const a = try async_iterator.thisAndArgument(env, info);
                 if (!has_ret) {
-                    state(try class.Class(T).unwrapThis(env, a.this)).done = true;
+                    state(try class.Class(T).unwrapThis(.method, env, a.this)).done = true;
                     return result(env, try defined(env, a.argument), true);
                 } else {
                     var call_allocator: function.CallAllocator = .init();
@@ -316,7 +316,7 @@ fn Sync(comptime T: type) type {
             fn f(env: Env, info: c.napi_callback_info) anyerror!c.napi_value {
                 const a = try async_iterator.thisAndArgument(env, info);
                 if (!has_throw) {
-                    state(try class.Class(T).unwrapThis(env, a.this)).done = true;
+                    state(try class.Class(T).unwrapThis(.method, env, a.this)).done = true;
                     return env.throwValue(a.argument);
                 } else {
                     var call_allocator: function.CallAllocator = .init();
@@ -349,7 +349,7 @@ fn Async(comptime T: type) type {
 
                 fn run(env: Env, info: c.napi_callback_info) Error!c.napi_value {
                     const a = try async_iterator.thisAndArgument(env, info);
-                    const ptr = try class.Class(T).unwrapThis(env, a.this);
+                    const ptr = try class.Class(T).unwrapThis(.method, env, a.this);
                     const st = class.Class(T).generatorState(ptr);
                     const box = st.engine orelse blk: {
                         const created = try E.createBorrowed(env, ptr, a.this, .{ .context = ptr, .destroy = &destroy });
