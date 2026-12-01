@@ -1388,8 +1388,8 @@ Deno defines every class method as writable whatever `napi_members` says,
 and `Symbol.for` keys cannot be named in the `.d.ts`; waiting for a
 thread-safe function's result blocks the calling thread (never wait on the
 JS thread; use `timedWait` or `poll` when the promise may never settle),
-and a `napi.Captured` must be handed back to JS or released (from the
-next release it, a thread-safe function or a task's waker may also be used
+and a `napi.Captured` must be handed back to JS or released (from
+1.14 it, a thread-safe function or a task's waker may also be used
 after its worker has exited: `deinit` / `release` then only free
 napi-zig's memory and calls fail with `error.Closing`, #35); an addon
 must not call `napi_set_instance_data`, where napi-zig keeps its per-env
