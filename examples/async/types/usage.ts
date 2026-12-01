@@ -102,3 +102,18 @@ addon.countBytes(new ReadableStream<string>())
 const streamCounter = new addon.StreamCounter(new ReadableStream<Uint8Array>())
 export const closing: Promise<void> = streamCounter.close()
 export const streamEnded: boolean = streamCounter.ended()
+// throw() on an async iterator, and an async generator class (1.12).
+export const retried: Promise<IteratorResult<number>> = addon.retrying(3).throw!(new Error('again'))
+const inbox = new addon.Inbox(1)
+inbox.push('hello')
+export const message: Promise<IteratorResult<string, number | undefined>> = inbox.next('> ')
+export const dropped: Promise<IteratorResult<string, number | undefined>> = inbox.return('why')
+export const survived: Promise<IteratorResult<string, number | undefined>> = inbox.throw(new Error('x'))
+export const selfIterator: addon.Inbox = inbox[Symbol.asyncIterator]()
+export async function readInbox(): Promise<string[]> {
+  const seen: string[] = []
+  for await (const m of new addon.Inbox()) seen.push(m)
+  return seen
+}
+// @ts-expect-error next takes a prefix string
+inbox.next(1)

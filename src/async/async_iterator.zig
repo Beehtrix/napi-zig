@@ -696,13 +696,23 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
                 .ret => has_ret,
                 .throw => has_throw,
             };
+            var r: Request = .{ .deferred = null, .args = undefined, .moved = true };
+            if (needs_step) {
+                r.args = switch (kind) {
+                    inline else => |k| @unionInit(Args, @tagName(k), try decode(env, @FieldType(Args, @tagName(k)), argument, &r.arena)),
+                };
+                r.moved = false;
+            }
+            var queued = false;
+            defer if (!queued) abandon(env, r);
+
             var deferred: c.napi_deferred = null;
             var promise: c.napi_value = null;
-            if (!needs_step or (kind != .next and box.finished)) {
+            try env.check(c.napi_create_promise(env.raw, &deferred, &promise));
+            if (kind != .next and (!needs_step or box.finished)) {
                 // Without a hook (or once it is over) `return()` and
                 // `throw()` end the iteration at once.
                 stop(env, box);
-                try env.check(c.napi_create_promise(env.raw, &deferred, &promise));
                 if (kind == .throw) {
                     try settle(env, deferred, false, argument);
                 } else {
@@ -711,7 +721,6 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
                 return promise;
             }
             if (kind == .next and box.requests.items.len == 0 and (box.buffered.items.len > 0 or box.finished)) {
-                try env.check(c.napi_create_promise(env.raw, &deferred, &promise));
                 if (box.buffered.items.len > 0) {
                     const entry = box.buffered.orderedRemove(0);
                     const value = try entry.held.take(env);
@@ -723,21 +732,16 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
                 return promise;
             }
 
-            var r: Request = .{ .deferred = null, .args = undefined };
-            r.args = switch (kind) {
-                inline else => |k| @unionInit(Args, @tagName(k), try decode(env, @FieldType(Args, @tagName(k)), argument, &r.arena)),
-            };
-            errdefer abandon(env, r);
-            if (kind != .next) r.held = try step.Held.init(env, argument);
-            try box.requests.ensureUnusedCapacity(config.allocator, 1);
-            try env.check(c.napi_create_promise(env.raw, &deferred, &promise));
-            r.deferred = deferred;
             if (kind != .next) {
+                r.held = try step.Held.init(env, argument);
                 // Items read ahead are not for after `return()` / `throw()`.
                 for (box.buffered.items) |entry| entry.held.deinit(env);
                 box.buffered.clearRetainingCapacity();
             }
+            try box.requests.ensureUnusedCapacity(config.allocator, 1);
+            r.deferred = deferred;
             box.requests.appendAssumeCapacity(r);
+            queued = true;
             pump(env, box) catch |err| {
                 // Only reachable with a request queued: reject it rather
                 // than throw (the promise is already the caller's).

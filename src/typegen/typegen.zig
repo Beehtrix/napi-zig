@@ -302,7 +302,7 @@ fn describeClass(comptime Root: type, comptime T: type, comptime subst: ?Subst) 
 /// The iterator protocol of a generator class (1.12): `next`, `return`,
 /// `throw` and `[Symbol.iterator]` (`[Symbol.asyncIterator]`), and the
 /// `Iterator<Y, R, N>` (`AsyncIterator<Y, R, N>`) the class implements.
-fn generatorMembers(comptime Root: type, comptime T: type, comptime flavor: generator.Flavor, comptime subst: ?Subst) struct { implements: []const u8, methods: [4]Func } {
+fn generatorMembers(comptime Root: type, comptime T: type, comptime flavor: generator.Flavor, comptime subst: ?Subst) struct { implements: ?[]const u8, methods: [4]Func } {
     const Sig = generator.Signature(T);
     const item = tsTypeIn(Root, Sig.Item, subst);
     const final = if (Sig.Final) |F| tsTypeIn(Root, F, subst) ++ " | undefined" else "undefined";
@@ -314,11 +314,15 @@ fn generatorMembers(comptime Root: type, comptime T: type, comptime flavor: gene
         hookParam(Root, T, "throw", subst)
     else
         &.{.{ .index = std.math.maxInt(usize), .ts = "unknown", .optional = true, .name = "e" }};
+    // `return(value)` takes a `TReturn` in the protocol's types: a class
+    // whose `ret` hook takes something else only has the members.
+    const ret_param = if (@hasDecl(T, "ret")) hookParam(Root, T, "ret", subst) else &.{};
+    const conforms = ret_param.len == 0 or (Sig.Final != null and std.mem.eql(u8, ret_param[0].ts, tsTypeIn(Root, Sig.Final.?, subst)));
     return .{
-        .implements = (if (flavor == .async) "AsyncIterator<" else "Iterator<") ++ item ++ ", " ++ final ++ ", " ++ sent ++ ">",
+        .implements = if (!conforms) null else (if (flavor == .async) "AsyncIterator<" else "Iterator<") ++ item ++ ", " ++ final ++ ", " ++ sent ++ ">",
         .methods = .{
             .{ .zig_name = "next", .js_name = "next", .params = next_param, .ret = answer },
-            .{ .zig_name = "ret", .js_name = "return", .params = if (@hasDecl(T, "ret")) hookParam(Root, T, "ret", subst) else &.{}, .ret = answer },
+            .{ .zig_name = "ret", .js_name = "return", .params = ret_param, .ret = answer },
             .{ .zig_name = "throw", .js_name = "throw", .params = thrown, .ret = answer },
             .{ .zig_name = "", .js_name = if (flavor == .async) "[Symbol.asyncIterator]" else "[Symbol.iterator]", .params = &.{}, .ret = "this" },
         },
