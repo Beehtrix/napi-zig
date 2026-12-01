@@ -123,6 +123,15 @@ describe('async generator classes (napi_iterator = .async)', () => {
     assert.deepEqual(await inbox.next(), { value: undefined, done: true })
     assert.equal(inbox.steps(), steps)
     assert.throws(() => inbox.return(1), TypeError, 'the argument is still checked')
+    // The value is the instance's: the end of the iteration does not
+    // release it (from 1.15 an AsyncIterator's own value is released
+    // then, not a class instance's), and its methods still work.
+    const ended = new Inbox()
+    ended.push('x')
+    assert.deepEqual(await ended.return(), { value: 1, done: true })
+    ended.push('still usable')
+    ended.end()
+    assert.equal(ended.steps(), 1)
   })
 
   test('throw(): the hook survives it, or the iteration ends rejecting with the value', async () => {

@@ -357,6 +357,23 @@ pub const live = struct {
         retired: bool = false,
     };
 
+    /// Results that JS in an env will settle later - a promise that a
+    /// thread-safe function's callback returned, which a native thread
+    /// waits for (#44) - by key. The env's teardown settles those still
+    /// pending with `error.Closing`; a settle function called afterwards
+    /// finds its key gone and does nothing. (Its memory is kept while any
+    /// env is alive: a call that waits for its result tracks it.)
+    var settles: std.AutoHashMapUnmanaged(u32, Tracked) = .empty;
+    var next_key: u32 = 1;
+
+    const Tracked = struct { serial: u32, settle: *Settle };
+
+    /// A result an env will settle (embedded in it): `close` settles it
+    /// with `error.Closing` when the env goes first, on the env's thread.
+    pub const Settle = struct {
+        close: *const fn (settle: *Settle) void,
+    };
+
     fn lock() void {
         while (locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
     }
@@ -412,6 +429,51 @@ pub const live = struct {
         };
         if (entries.items.len == 0) entries.clearAndFree(config.allocator);
         unlock();
+        defer {
+            lock();
+            if (entries.items.len == 0 and settles.count() == 0) settles.clearAndFree(config.allocator);
+            unlock();
+        }
+        // No new result can be tracked for the env: settle the pending ones.
+        while (takeSettle(serial)) |settle| settle.close(settle);
+    }
+
+    /// Tracks a result that JS in the env `serial` will settle, until
+    /// `untrack(key)` or the env's teardown, whichever comes first (and
+    /// takes it). The key is what the settle functions carry, rather than
+    /// a pointer to `settle`, which the teardown may have freed by the time
+    /// one of them runs. `Closing`: the env is gone or going. Any thread.
+    pub fn track(serial: u32, settle: *Settle) error{ Closing, OutOfMemory }!u32 {
+        lock();
+        defer unlock();
+        const entry = find(serial) orelse return error.Closing;
+        if (entry.retired) return error.Closing;
+        try settles.ensureUnusedCapacity(config.allocator, 1);
+        var key = next_key;
+        while (key == 0 or settles.contains(key)) key +%= 1;
+        next_key = key +% 1;
+        settles.putAssumeCapacityNoClobber(key, .{ .serial = serial, .settle = settle });
+        return key;
+    }
+
+    /// Takes back the result `track` returned `key` for, or null if the
+    /// env's teardown has taken it (and settled it). Any thread.
+    pub fn untrack(key: u32) ?*Settle {
+        lock();
+        defer unlock();
+        const kv = settles.fetchRemove(key) orelse return null;
+        return kv.value.settle;
+    }
+
+    /// Takes one result tracked for the env `serial`.
+    fn takeSettle(serial: u32) ?*Settle {
+        lock();
+        defer unlock();
+        var it = settles.iterator();
+        const key = while (it.next()) |kv| {
+            if (kv.value_ptr.serial == serial) break kv.key_ptr.*;
+        } else return null;
+        return settles.fetchRemove(key).?.value.settle;
     }
 
     /// Whether the env `serial` is alive (a snapshot).
@@ -586,4 +648,40 @@ test "live: a retired env's calls fail, a teardown waits for the calls in flight
     try std.testing.expect(!live.isAlive(serial));
     live.retire(serial);
     try std.testing.expect(!live.isAlive(0));
+}
+
+test "live: a teardown settles the results its env still tracks, once" {
+    const Result = struct {
+        settle: live.Settle = .{ .close = close },
+        closed: u32 = 0,
+        fn close(s: *live.Settle) void {
+            const r: *@This() = @fieldParentPtr("settle", s);
+            r.closed += 1;
+        }
+    };
+    const serial = next_serial.fetchAdd(1, .monotonic);
+    const other = next_serial.fetchAdd(1, .monotonic);
+    try live.add(serial);
+    try live.add(other);
+    var settled: Result = .{};
+    var pending: [3]Result = .{ .{}, .{}, .{} };
+    var theirs: Result = .{};
+    const settled_key = try live.track(serial, &settled.settle);
+    for (&pending) |*r| _ = try live.track(serial, &r.settle);
+    const their_key = try live.track(other, &theirs.settle);
+    // Settled by JS: taken back before the teardown.
+    try std.testing.expectEqual(&settled.settle, live.untrack(settled_key).?);
+    live.retire(serial);
+    for (pending) |r| try std.testing.expectEqual(1, r.closed);
+    try std.testing.expectEqual(0, settled.closed);
+    // A gone env tracks nothing; another env's results stay.
+    try std.testing.expectError(error.Closing, live.track(serial, &settled.settle));
+    try std.testing.expectEqual(null, live.untrack(settled_key));
+    live.retire(serial);
+    try std.testing.expectEqual(0, theirs.closed);
+    try std.testing.expectEqual(&theirs.settle, live.untrack(their_key).?);
+    // A settle function that runs after the teardown finds nothing.
+    try std.testing.expectEqual(null, live.untrack(their_key));
+    live.retire(other);
+    try std.testing.expectEqual(0, theirs.closed);
 }

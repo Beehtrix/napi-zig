@@ -304,8 +304,17 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 " (a type with its own fromNapi that never allocates can declare `pub const napi_no_arena = true;`)",
         },
         .{
-            .file = "generator_extends.zig",
-            .expected = "napi: generator_extends.Gen is a generator class (napi_iterator), which cannot extend another class",
+            .file = "generator_extends_flavour.zig",
+            .expected = "napi: generator_extends_flavour.Gen is a generator class (napi_iterator = .sync) but extends generator_extends_flavour.Base, a generator class of another flavour (.async)",
+        },
+        .{
+            .file = "generator_extends_item.zig",
+            .expected = "napi: generator_extends_item.Gen.next must yield u32 as generator_extends_item.Base, the generator class it extends",
+        },
+        .{
+            .file = "generator_extends_method.zig",
+            .expected = "napi: generator_extends_method.Plain.next would replace the iterator's next() inherited from the generator class generator_extends_method.Base; " ++
+                "to iterate differently, make generator_extends_method.Plain a generator class (napi_iterator) with hooks of its own",
         },
         .{
             .file = "unexported_class.zig",
@@ -503,6 +512,18 @@ fn addWasm(b: *std.Build, runtime_steps: RuntimeSteps) *std.Build.Step {
     browser_run.has_side_effects = true;
     const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium, Firefox and WebKit (needs playwright)");
     browser_step.dependOn(&browser_run.step);
+
+    // Both modules as npm packages, in apps built with Vite (also its dev
+    // server), webpack, Rollup and esbuild, in the browsers Playwright has.
+    // Not part of `test`: it needs `npm ci` in tests/bundlers and Playwright
+    // (skipped without them unless NAPI_ZIG_REQUIRE_RUNTIME is set).
+    const bundlers_run = b.addSystemCommand(&.{"node"});
+    bundlers_run.addFileArg(b.path("tests/bundlers/run.mjs"));
+    bundlers_run.addFileArg(wasm.node_file);
+    bundlers_run.addFileArg(threads.node_file);
+    bundlers_run.has_side_effects = true;
+    const bundlers_step = b.step("test-bundlers", "Run the WebAssembly packages through Vite, webpack, Rollup and esbuild in headless browsers (needs npm ci in tests/bundlers, playwright)");
+    bundlers_step.dependOn(&bundlers_run.step);
     return wasm_test_step;
 }
 

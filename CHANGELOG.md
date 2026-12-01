@@ -5,6 +5,108 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [1.15.0]
+
+### Added
+
+- **The browser build through real bundlers.** `zig build test-bundlers`
+  lays out the two wasm examples as the npm packages `napi-zig artifacts`
+  makes, builds apps that use them with Vite (and serves them with its
+  dev server), webpack, Rollup and esbuild - the versions pinned in
+  `tests/bundlers/package.json` - and checks in Playwright's browsers
+  that calls work: the `wasm32-wasi` package on a page, the
+  `wasm32-wasi-threads` one in a worker of a cross-origin isolated page,
+  with Async tasks on its pool and a thread-safe function. A new CI job
+  runs it in Chromium. Vite (with `worker: { format: 'es' }`) and webpack
+  take the browser entries as they are.
+
+- **esbuild and Rollup, threads included** (experimental). They copy
+  neither `new URL('./x.wasm', import.meta.url)` nor `new Worker(new
+  URL(...))`, and the browser entry instantiates on import (the threaded
+  one starting its workers at once), so there was no way to tell it where
+  those files went. A wasm package now also exports `./load` (`load()`
+  without an instance on import, in the new
+  `<name>.<target>.browser-load.mjs`; the browser entry re-exports it),
+  `./wasm` (the module, for an asset loader such as esbuild's `file`
+  loader or `@rollup/plugin-url`) and, threaded, `./worker` (what each
+  thread runs, to bundle as an entry point of its own); the threaded
+  `load()` takes `worker`, the URL of that bundle. Run `napi-zig
+  artifacts` again to get them. See "Bundlers" in `docs/API.md` and the
+  webassembly page of the guide.
+
+- **`napi_extends` with generator classes** (experimental): a generator
+  class (`napi_iterator = .sync` / `.async`) can extend a class and be
+  extended, which was a compile error. A plain class that extends a
+  generator class inherits its protocol (the base's hooks run on the
+  embedded base; the prototype chain reaches `Iterator.prototype` through
+  the base's; a `next` or `throw` method of its own is a compile error, as
+  it would replace the inherited member). A generator class that extends a plain class has `next`,
+  `return`, `throw` and `[Symbol.iterator]()` / `[Symbol.asyncIterator]()`
+  on its own prototype, whose parent is the base's prototype - a
+  prototype has one parent and `instanceof Base` must hold - so
+  `for...of` / `for await` work while the iterator helpers need
+  `Iterator.from(...)`. A generator class that extends another of the same
+  flavour (directly or through plain classes) runs its own hooks, which
+  keep the base's item, final value and argument types; mixing flavours
+  or changing those types is a compile error (the `.d.ts` would not
+  type-check). Each generator class in a chain keeps its own iteration
+  state (async: its own engine) in the instance, found through the class
+  info rather than the instance box layout; an instance whose chain has an
+  async generator class is released, with its most derived `deinit`, once
+  it is collected and none of its engines is in a step. Examples:
+  `Countdown`, `ScaledFib`, `EvenFib`, `TaggedFib`, `Ticker`,
+  `NamedTicker`, `DoubleTicker` in `examples/class`.
+
+- **`napi.Latch(T)` and `napi.Channel(T)`** (experimental): waiting for an
+  event without registering wakers by hand. `Latch(T)` is a one-shot
+  event with a value, set from any thread and awaited by a step or task
+  that takes a `napi.Waker` (`poll`), a ready-made `Async(T)` (`task()`)
+  or a blocked thread (`wait`, `timedWait`). `Channel(T)` is a bounded
+  queue from any number of senders - `send` (`Full` when full),
+  `sendWait` (blocks), `pollSend` (a step that waits for room) - to one
+  receiver, which is the state of a `napi.AsyncIterator` or
+  `napi.ReadableStream` as it is (`for await` over it), or read by a
+  blocked thread (`nextWait`); values are deep-copied, and the iteration
+  ends when the last sender goes or on `close()`. Both are
+  reference-counted handles (`share`, `deinit`) that a task owns when
+  spawned with one. `Gate`, `ticks` and `Mailbox` in `examples/async`
+  show them, tested on Node.js, Bun, Deno and threaded WebAssembly.
+
+### Changed
+
+- **An `AsyncIterator` runs `deinit` once its iteration is over**, not
+  when its JS object is collected: after `return()` (a `break` out of
+  `for await`, a `ReadableStream`'s cancel), the end, an error or a
+  `throw()` that ends it, as soon as no step is in flight (a step in
+  flight at `return()`: when it finishes). Bun scans the stack
+  conservatively, so an iterator left by `break` could stay reachable
+  for good, and with it what its value held: a `napi.Channel` receiver
+  whose producer threads then blocked in `sendWait` forever (seen as a
+  flaky leak check on macOS). Items already read ahead are still handed
+  out, later calls answer `{ done: true }` without the value, and the
+  waker stays valid until `deinit` returns as before. An iterator dropped
+  before its end is still released on collection. Async generator
+  classes are unchanged: their value is the instance's.
+
+- **Generator classes are stable** (`napi_iterator`, 1.12): 1.13 changed
+  the async flavour's prototype, 1.14 left them alone, and their suites
+  passed on every system, runtime and browser. Only `napi_extends` with
+  them (above) is experimental.
+
+### Fixed
+
+- **A wait on a thread-safe call whose env goes away ends** (#44).
+  `callWait`, and `start` followed by `Pending.wait` / `timedWait` /
+  `poll`, waited forever when the callback's env (a worker that exits or
+  is terminated) was torn down while a promise the callback returned
+  was still pending, and the reply leaked. The env's teardown now
+  settles every result it has yet to settle with `error.Closing` and the
+  reply is freed once, also when the promise settles as the teardown
+  runs. The same goes for a call still queued at teardown under a host
+  that never runs it (Deno), and a call whose callback could not run
+  because its worker was being terminated ends with `error.Closing`
+  rather than `error.Unexpected`.
+
 ## [1.14.0]
 
 ### Added

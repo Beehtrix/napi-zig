@@ -173,6 +173,33 @@ jobs:
         env:
           NAPI_ZIG_BROWSERS: ${{ matrix.browser }}
 
+  # Both WebAssembly packages, laid out as `napi-zig artifacts` makes them,
+  # in apps built with the bundlers pinned in tests/bundlers/package.json
+  # (Vite, also its dev server; webpack; Rollup; esbuild), in Chromium:
+  # the single-threaded one on a page, the threaded one (Async on its pool,
+  # a ThreadsafeFunction) in a worker of a cross-origin isolated page.
+  bundlers:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/bundlers/package-lock.json
+      - run: npm ci
+        working-directory: tests/bundlers
+      - run: npm install --no-save playwright
+      - run: npx playwright install --with-deps chromium
+      - run: zig build test-bundlers --summary all
+        env:
+          NAPI_ZIG_BROWSERS: chromium
+          NAPI_ZIG_REQUIRE_RUNTIME: 1
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10

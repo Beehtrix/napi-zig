@@ -54,7 +54,7 @@ Rules of thumb:
 - `call(args)` queues without waiting; `callBlocking(args)` waits while the
   queue is full. Both fail once the function is closing.
 - A thread may outlive the env the function belongs to - a worker that
-  exits or is terminated. From the next release (#35) a call then fails
+  exits or is terminated. From 1.14 (#35) a call then fails
   with `error.Closing` and `release()` does nothing (before, both reached
   memory the host had freed); stop the thread from a cleanup hook or a
   `napi.InstanceData(T)` value's `deinit` all the same.

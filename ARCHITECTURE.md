@@ -44,7 +44,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `sys/sys.zig` | The Node-API C ABI, declared by hand: types, a table of function types (`sig`), and generated call wrappers (`tools/gen_c_wrappers.py`). No `@cImport`, so no C toolchain or header is needed. How a call reaches the host (`binding`: load-time import, delay loading on Windows, dynamic), `bindHost()`, the missing-function stubs. |
 | `sys/host.zig` | Finds the module of the running process that provides Node-API (executable, `node.dll`/`libnode.dll`, module scan; `dlsym` on POSIX), for dynamic binding and delay loading. |
 | **`src/core/`** | |
-| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data (class constructors, instance identity, the wake function of parked stream steps, the addon's own values), checked to be napi-zig's in safe builds; `live`, which envs are alive by serial, so that other threads' late calls into a dead env become no-ops (1.14, #35). |
+| `core/env.zig` | `Env`: thin wrapper around `napi_env` - status checking, throwing, primitives, cleanup hooks, per-env instance data (class constructors, instance identity, the wake function of parked stream steps, the addon's own values), checked to be napi-zig's in safe builds; `live`, which envs are alive by serial, so that other threads' late calls into a dead env become no-ops (1.14, #35), and the results its JS has yet to settle for other threads, settled with `Closing` at its teardown (1.15, #44). |
 | `core/instance_data.zig` | `InstanceData(T)` (1.14): a value of the addon's own per env, kept in a slot of napi-zig's instance data and released at teardown. |
 | `core/value.zig` | `Value`: an untyped JS value handle plus object/array/function helpers. `Ref`, `This`. |
 | `core/config.zig` | Build options (`typegen`, `napi_version`, `dynamic_host`) and the root-overridable `allocator`. |
@@ -65,18 +65,20 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | **`src/async/`** | |
 | `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. A task records the caller's stack as it starts and gives it to a frameless rejection (1.10). A result the signal kept from being converted is `discard`ed (1.13). |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
-| `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
+| `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`); a reply not settled when its env goes is settled with `Closing` (1.15, #44). |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
 | `async/async_iterator.zig` | `AsyncIterator(Iter)`: a Zig iterator stepped on the thread pool, an `AsyncIterableIterator` in JS; steps are scheduled from the JS thread (queued `next()` / `return()` / `throw()` requests, bounded `read_ahead`); a `next` that returns `napi.Poll` parks until woken (`waker.zig`). The state machine is `Engine(T, mode)`, which also steps a value it borrows from a class instance (async generator classes, 1.12). |
 | `async/readable_stream.zig` | `ReadableStream(Iter)` (1.11): an `AsyncIterator` handed to JS inside a `ReadableStream` the host constructs; the underlying source's `pull` / `cancel` are native functions that call the iterator's `next()` / `return()` and enqueue, close or error through the controller. |
 | `async/stream_reader.zig` | `ReadableStreamReader(T)` (1.9): a JS `ReadableStream` read from Zig. Two thread-safe functions whose JS callbacks are native functions bound to the JS reader (`read`, `cancel`), built on the reply machinery of `threadsafe_function.zig`; a refcounted state (spin lock) holds the read in flight and the `Waker` of the `next` waiting for it, which a cancel wakes. |
 | `async/stream.zig` | `Sink(S)` (a `WritableStream`) and `Duplex(D)` (a `{ readable, writable }` pair, a transform or - `napi_duplex = .concurrent` - socket-style): one engine that schedules write, read, close and abort steps on the pool, one at a time, or one per lane (read, write) for a concurrent duplex; a sink's or a concurrent duplex's steps may also park until woken (`waker.zig`). Teardown (error, abort, cancel, the writable's abort signal) records its reason, which a write or close cut short rejects with. |
 | `async/waker.zig` | `Poll(T)` and `Waker`: stream steps (a concurrent duplex's, a sink's, an async iterator's) and `Async` work functions that return `.pending` are parked and run again when woken from any thread (an epoch counter, and one thread-safe function per env that posts parked streams and tasks to the JS thread). |
+| `async/latch.zig` | `Latch(T)` (1.15): a one-shot event with a value; a reference-counted handle whose state keeps the wakers of the steps that poll it (deduplicated by hub) and an `std.Io.Event` for blocked threads; `task()` is an `Async` work function that polls it. |
+| `async/channel.zig` | `Channel(T)` (1.15): a bounded ring from any number of sender handles to one `Receiver` (an `AsyncIterator` state: `next(alloc, waker)`); values deep-copied with the thread-safe functions' `clone`, into an arena per value when `T` points to memory; one lock, a condition for blocked threads, the receiver's waker and those of senders waiting for room. Ends when the last sender handle goes or on `close`. |
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
 | `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `boundCallback(fn, Self, Bound)` (1.10): the same with a first parameter taken from the callback's data pointer. `validate` for named compile errors. |
-| `binding/generator.zig` | Generator classes (1.12, `napi_iterator`): the `next` / `return` / `throw` / `[Symbol.iterator]` members of a class whose instances are iterators - sync ones run the hooks on the JS thread with a done flag in the instance's box, async ones queue requests on an `async_iterator.Engine` that borrows the instance's value; linking the prototype to `%IteratorPrototype%`; checks and the signature typegen reads. |
+| `binding/generator.zig` | Generator classes (1.12, `napi_iterator`): the `next` / `return` / `throw` / `[Symbol.iterator]` members of a class whose instances are iterators - sync ones run the hooks on the JS thread with a done flag in the instance's box, async ones queue requests on an `async_iterator.Engine` that borrows the instance's value; with `napi_extends` (1.15) the state of each generator class of the chain, found through the class info; linking the prototype to `%IteratorPrototype%`; checks and the signature typegen reads. |
 | `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`); `napi_members` (1.8) re-keys members (well-known / `Symbol.for` symbols, other names) and sets their attributes. `Reference(T)`. |
 | `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl; a `napi_namespace` struct (1.9) is registered the same way into a nested object (or function); then the root's `napi_init(env, exports)`, if any (1.10). |
 | `binding/property.zig` | Run-time classes and properties (1.10): `Property` (method, accessor, value; string or symbol key; attributes), `defineClass`, `defineProperties`, and `bind` (data owned by the env, released by a cleanup hook) for functions bound to data - `function.zig`'s callbacks with a bound first parameter read from the Node-API data pointer. |
@@ -322,7 +324,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     import.meta.url)`, which bundlers turn into an asset, module workers
     for the threads, a minimal WASI) selected by the `browser` condition
     of its `exports`, while `node` - which Node.js, Bun and Deno all
-    match - keeps the CommonJS loader. The loaders read the shared
+    match - keeps the CommonJS loader. Bundlers that copy neither the
+    `.wasm` nor workers (esbuild, Rollup) get `./load` (the loader
+    without an instance made on import, which would fail before it could
+    be told where things are), `./wasm` and `./worker` (1.15). The loaders read the shared
     memory's bounds from the module's import section
     (`cli/lib/wasm-memory.mjs`) instead of trusting `package.json` to
     repeat `build.zig`: the JS API reports imports without their limits.
@@ -431,16 +436,24 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     holds the source, the controller and so the stream, for as long as the
     step can settle it. Once the stream closes, errors or is cancelled the
     source drops its iterator, so `deinit` does not wait for the stream
-    object to go.
-31. **A generator is a class with hooks, its state in the box (1.12).**
+    object to go - and from 1.15 not for the iterator either: an owned
+    iterator runs `deinit` as soon as its iteration is over and no step
+    uses the value. A collector that scans the stack conservatively
+    (Bun's) may keep an abandoned iterator for good, and whatever its
+    value holds with it - a channel receiver whose producer threads then
+    block forever. The box (and the waker's hub in it) stays until the
+    JS object goes, so a late wake still lands on live memory, and a
+    later `next()` / `return()` answers `done` from the box alone.
+31. **A generator is a class with hooks, its state in the box (1.12;
+    stable from 1.15).**
     `napi.Iterator` makes a fresh JS object around a Zig value; a generator
     class's instances must be the iterators themselves (so `instanceof`,
     other methods, JS subclasses and `Iterator.prototype`'s helpers all
     apply), so the protocol members go on the class prototype and the
     struct's `next` / `ret` / `throw` become hooks. The sync flavour keeps
-    a done flag in the instance's box (hence no `napi_extends`: a derived
-    box would have another layout) and converts a hook's argument before
-    anything changes, so a bad argument never advances or closes it. The
+    a done flag in the instance's box and converts a hook's argument
+    before anything changes, so a bad argument never advances or closes
+    it. The
     async flavour reuses the `AsyncIterator` engine rather than a second
     scheduler: requests (`next(value)`, `return(value)`, `throw(value)`)
     queue with their argument converted on the JS thread into an arena the
@@ -460,14 +473,27 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     standard makes it the prototype of the prototype of a
     `ReadableStream`'s async iterator, checked to look the part, and
     async generator classes still define `[Symbol.asyncIterator]`
-    themselves for hosts without it. Why not `napi_extends`: a generator
-    method finds its state from the value's address through the box of
-    the class that defined it, and an async generator's engine releases
-    the value through it too; a derived class's box has another layout
-    (the base's state would have to be found through the class info, at
-    the offset of the embedded base), and a generator that extends a class
-    could not also inherit `%IteratorPrototype%` - a prototype has one
-    parent. Not worth a second code path while JS subclasses work.
+    themselves for hosts without it. `napi_extends` (1.15; a compile
+    error before): an instance's box carries the state of every
+    generator class in its chain, nested the way the struct embeds its
+    bases, and a generator member finds its class's state from the box
+    header - in its own box layout when the instance is exactly of its
+    class, else through `ClassInfo.generators` of the instance's class,
+    which says where each generator base keeps it in that box (the
+    member already has the header: it unwraps `this`). An async
+    engine's owner is the box header, not the value: the box counts its
+    holds (the collected JS object, each engine still in a step), and
+    the last one runs the most derived `deinit`. A prototype has one
+    parent, and `instanceof Base` must hold, so only a generator class
+    with no base inherits `%IteratorPrototype%` directly: one that
+    extends a generator class reaches it through the base, one that
+    extends a plain class has the protocol members (on its own
+    prototype) but not the helpers. A generator class that extends
+    another replaces the base's protocol members, so the flavours must
+    match and the member types stay the base's (checked at compile
+    time: the `.d.ts` would not type-check otherwise); each class keeps
+    its own state, which only matters where a host lets a base's method
+    run on a derived instance (not V8, item 9).
 32. **A result nobody converts is released (1.13).** A task's result
     becomes JS only when it settles; when a signal aborts after the work
     function returned, the promise rejects with the reason and the result
@@ -506,6 +532,21 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     the remedy (`napi.InstanceData(T)`, a list of typed slots in the same
     state, released at teardown after the serial is retired and before
     napi-zig's own state goes).
+34. **A result that JS will never settle is settled by the teardown
+    (1.15, #44).** A thread that waits for a thread-safe call's result
+    waits for its env: for the call to run, then for a promise it
+    returned. If the env is torn down first, nothing would ever settle
+    it, so from the moment the call is queued until it is settled the
+    reply is tracked by key with its env's serial (`live.track`), and
+    `retire` settles what is still tracked with `error.Closing`. Whoever
+    takes it out of the table - the call, a settle function, the
+    teardown - settles it, so it is settled once and the reply's two
+    holds (caller, JS side) still free it once. The settle functions
+    carry the key, not the reply's address: one that runs after the
+    teardown (a promise resolved as its worker exits) may find the reply
+    freed, and finds the key gone instead. This also covers a host that
+    never runs a call still queued at teardown (Deno 2.9), though there
+    the call's arguments stay.
 
 ## Lifetimes
 
@@ -515,14 +556,14 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()`, or its env is torn down (then a call fails with `Closing` and `release()` does nothing; 1.14, #35) |
-| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle (an async iterator's parked step only while a `next()` waits for it) |
-| `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored - from the next release also one racing with the teardown) |
+| `AsyncIterator` / `ReadableStream` state | the iteration is over - `return()` (a `break`, a stream's cancel), the end, an error, a `throw()` that ends it - and no step is in flight, or else its JS object is collected and no step is in flight (`deinit` then runs on the JS thread; from 1.15 - before, only on collection); a step in flight - or parked on a `Waker` - holds the iterator (a parked step only while a `next()` waits for it). An async generator class's value is the instance's (class instance row) |
+| `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle |
+| `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored - from 1.14 also one racing with the teardown) |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |
 | `napi.Captured` | handed back to JS (returned, passed to a JS function, rethrown) or `deinit()` (any thread; once the env is gone its value went with it, and `deinit()` frees the rest - before #35 it had to be while the env lived). In another env it is not handed back: `value` throws |
 | `napi.InstanceData(T)` value (1.14) | its env is torn down (`T.deinit` then runs, newest value first), replaced with `set`, or `take`n |
-| `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
-| Generator class instance (1.12) | as any class instance; an async one's value is released when the instance is collected and no step is in flight (a step holds the instance) |
+| `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it - the JS side is done once the call ran and any promise it returned settled, or its env was torn down first (`error.Closing`; 1.15, #44) |
 | `napi.ReadableStream(Iter)` state (1.11) | as an `AsyncIterator`'s; the stream holds the iterator until it closes, errors or is cancelled, and a pull waiting for a step holds the stream |
 | `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
 | `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)`; the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
@@ -606,6 +647,7 @@ tests/
   electron.mjs               runs examples/electron/app in a real Electron
   browser/                   Playwright harness: both wasm examples in headless Chromium, Firefox, WebKit,
                              by hand and through the CLI's generated browser entries
+  bundlers/                  both wasm packages in apps built with Vite, webpack, Rollup, esbuild (own package.json)
   typegen_target/            a Windows-only root with target-dependent signatures (typegen fixture)
   pe_imports/                checker for the import directories of Windows builds, and its control
   compile_errors/            addons that must fail to compile, with the expected message in build/dev.zig
@@ -629,6 +671,7 @@ Where do tests live?
 | Generated `.d.ts` | `examples/<name>/types/usage.ts` | part of the suites above |
 | WebAssembly | `examples/wasm*/test/`, and the `basic`, `class`, `buffer` (single-threaded) and `async` (threaded) suites against wasm builds | `zig build test-wasm` |
 | WebAssembly in a browser | `tests/browser/` | `zig build test-browser` (needs playwright and its browsers) |
+| WebAssembly packages through bundlers | `tests/bundlers/` (Vite, also its dev server; webpack; Rollup; esbuild) | `zig build test-bundlers` (needs `npm ci` in `tests/bundlers`, playwright) |
 | Bun and Deno | the example suites above | `zig build test-bun`, `zig build test-deno` (skipped without the runtime) |
 | Electron | `examples/electron/app/`, `tests/electron.mjs` (every host binding) | `zig build test-electron` (needs electron) |
 | Typegen for another target | `tests/typegen_target/` | `zig build test-unit` |

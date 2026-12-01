@@ -493,12 +493,18 @@ process.exit(1)
     (!emnapi.every((dir) => existsSync(dir)) && 'emnapi is not installed (npm install at the repository root)')
   test('wasm packages: artifacts, npm pack, and index.js falls back to them', { skip: offline, timeout: 300_000 }, () => {
     // (Built by the wasm test above, each with its loader.)
-    const singleFiles = ['hello-zig.wasm32-wasi.wasm', 'hello-zig.wasm32-wasi.cjs', 'hello-zig.wasm32-wasi.browser.mjs']
+    const singleFiles = [
+      'hello-zig.wasm32-wasi.wasm',
+      'hello-zig.wasm32-wasi.cjs',
+      'hello-zig.wasm32-wasi.browser.mjs',
+      'hello-zig.wasm32-wasi.browser-load.mjs',
+    ]
     const threadedFiles = [
       'hello-zig.wasm32-wasi-threads.wasm',
       'hello-zig.wasm32-wasi-threads.cjs',
       'hello-zig.wasm32-wasi-threads.worker.cjs',
       'hello-zig.wasm32-wasi-threads.browser.mjs',
+      'hello-zig.wasm32-wasi-threads.browser-load.mjs',
       'hello-zig.wasm32-wasi-threads.browser-worker.mjs',
     ]
     for (const file of [...singleFiles, ...threadedFiles].filter((f) => !f.endsWith('.wasm'))) {
@@ -516,11 +522,16 @@ process.exit(1)
       import: './hello-zig.wasm32-wasi.browser.mjs',
       default: './hello-zig.wasm32-wasi.cjs',
     })
+    // For bundlers that copy neither assets nor workers by themselves (1.15).
+    assert.equal(single.exports['./load'], './hello-zig.wasm32-wasi.browser-load.mjs')
+    assert.equal(single.exports['./wasm'], './hello-zig.wasm32-wasi.wasm')
+    assert.equal(single.exports['./worker'], undefined)
     assert.deepEqual(single.files, singleFiles)
     assert.deepEqual(Object.keys(single.dependencies).sort(), ['@emnapi/core', '@emnapi/runtime'])
     assert.ok(!single.os && !single.cpu, 'a wasm package installs on every platform')
     const threaded = JSON.parse(readFileSync(join(project, 'npm', 'wasm32-wasi-threads', 'package.json'), 'utf8'))
     assert.deepEqual(threaded.files, threadedFiles)
+    assert.equal(threaded.exports['./worker'], './hello-zig.wasm32-wasi-threads.browser-worker.mjs')
     assert.ok(threaded.dependencies['@emnapi/wasi-threads'])
     const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'))
     assert.equal(pkg.optionalDependencies['@acme/hello-zig-wasm32-wasi'], '0.1.0')

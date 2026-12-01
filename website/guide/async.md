@@ -178,6 +178,94 @@ await Promise.all(waiting) // [7, 7, ...] - 100 tasks, never more than 4 threads
 [`examples/async`](https://github.com/hunghg255/napi-zig/blob/main/examples/async/src/lib.zig)
 is a complete version with failure and reset.
 
+### Ready-made: `napi.Latch` and `napi.Channel` (1.15, experimental)
+
+The bookkeeping above - a lock, a list of wakers, waking them all - is the
+same every time, so two types do it for you.
+
+`napi.Latch(T)` is a one-shot event that carries a value. `set` it from any
+thread; `task()` is an `Async(T)` that resolves with the value, `poll(waker)`
+serves your own work function or stream step, and `wait` / `timedWait`
+block a native thread. A latch is a reference-counted handle: `share()`
+makes another one, and each is `deinit`ed once (a task owns the handle it
+was spawned with), so it lives as long as anyone waits on it.
+
+```zig
+pub const Gate = struct {
+    _latch: napi.Latch(u32),
+
+    pub fn init() !Gate {
+        return .{ ._latch = try .init() };
+    }
+
+    pub fn deinit(self: *Gate) void {
+        // (Tasks that wait have handles of their own.)
+        self._latch.deinit();
+    }
+
+    /// Resolves with the value once the gate opens.
+    pub fn wait(self: *Gate) napi.Async(u32) {
+        return self._latch.task();
+    }
+
+    /// Opens the gate; false if it was open already (the first value stays).
+    pub fn open(self: *Gate, value: u32) bool {
+        return self._latch.set(value);
+    }
+};
+```
+
+`napi.Channel(T)` is a bounded queue from any number of senders to one
+receiver. Values are deep-copied like a thread-safe function's arguments.
+A sender blocks while it is full (`sendWait`), fails (`send`: `Full`) or
+waits as a step (`pollSend(waker, value)`); the receiver's `next` has the
+shape of a polling `AsyncIterator` step, so the receiver *is* an async
+iterator - no code of your own. The iteration ends when the last sender
+handle is `deinit`ed (or on `close()`), and sends fail with `Closed` once
+the receiver is gone - from 1.15 as soon as the iteration ends (a `break`
+out of the `for await` included), not when the iterator is collected.
+
+```zig
+pub const Tick = struct { n: u32, label: []const u8 };
+const Ticks = napi.Channel(Tick);
+
+fn tickThread(out: Ticks, from: u32, count: u32, producer: u32) void {
+    defer out.deinit();
+    var buf: [32]u8 = undefined;
+    for (from..from + count) |i| {
+        const label = std.fmt.bufPrint(&buf, "p{d} tick {d}", .{ producer, i }) catch unreachable;
+        // Blocks while the channel is full; the reader is gone: stop.
+        out.sendWait(.{ .n = @intCast(i), .label = label }) catch return;
+    }
+}
+
+pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ticks.Receiver) {
+    const out: Ticks = try .init(capacity orelse 2);
+    // The last producer to finish ends the iteration.
+    defer out.deinit();
+    var receiver = try out.receiver();
+    errdefer receiver.deinit();
+    for (0..producers orelse 1) |p| {
+        const sender = out.share();
+        errdefer sender.deinit();
+        try napi.spawnDetached(tickThread, .{ sender, @as(u32, @intCast(p)) * count, count, @as(u32, @intCast(p)) });
+    }
+    return .{ .state = receiver };
+}
+```
+
+```js
+for await (const { n, label } of addon.ticks(100, 4, 3)) console.log(n, label)
+```
+
+A waker registered with `poll` / `pollSend` by a *stream* step is only
+valid until that stream's `deinit`: a stream that may stop waiting first
+calls `forget(waker)` there. A task's waker stays valid, and the
+receiver withdraws its own. `Gate` and `Mailbox` (sends that wait for room,
+a `ReadableStream`, a pool thread that reads) in
+[`examples/async`](https://github.com/hunghg255/napi-zig/blob/main/examples/async/src/lib.zig)
+are tested on Node.js, Bun, Deno and threaded WebAssembly.
+
 ## Promises from Zig
 
 `napi.Promise(T)` as a parameter accepts a promise, a thenable or a plain

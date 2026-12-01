@@ -32,6 +32,10 @@ addon.holdStreamReader(new ReadableStream<string>())
 export const late: addon.LateUse = addon.useHeldLate()
 export const lateCall: string | null | undefined = late.call
 export const heldBack: unknown = addon.takeHeld()
+const waitMode: addon.WaitMode = 'poll'
+addon.waitOnCall(waitMode, () => new Promise<number>(() => {}))
+export const lateWait: string | null = addon.lateWaitResult()
+export const latePoll: Promise<string> = addon.pollLateCall()
 export const envHit: [string, number] = addon.envHit()
 addon.envReset('label')
 export const envTaken: number | null = addon.envTake()
@@ -59,6 +63,10 @@ export async function consume(): Promise<number[]> {
 // @ts-expect-error items are numbers
 export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)
 
+// deinit once the iteration is over (1.15)
+export const probed: AsyncIterableIterator<number> = addon.probe(3, null, null, 1)
+export const probedStream: ReadableStream<number> = addon.probeStream(3)
+export const probeDeinits: number = addon.probeDeinits()
 // Read-ahead
 export const counted: AsyncIterableIterator<number> = addon.countTo(10, 4)
 // A ReadableStream made in Zig (napi.ReadableStream, 1.11)
@@ -139,3 +147,23 @@ export async function readInbox(): Promise<string[]> {
 }
 // @ts-expect-error next takes a prefix string
 inbox.next(1)
+// napi.Latch and napi.Channel (1.15).
+const gate = new addon.Gate()
+export const gateValue: Promise<number> = gate.wait()
+export const gateBlocked: Promise<number> = gate.waitBlocking(10)
+export const gateOpened: boolean = gate.open(1)
+export const gateCurrent: number | null = gate.current()
+export async function readTicks(): Promise<addon.Tick[]> {
+  const seen: addon.Tick[] = []
+  for await (const tick of addon.ticks(3, 2, 1)) seen.push(tick)
+  return seen
+}
+export const tickProducers: number = addon.tickProducers()
+const mailbox = new addon.Mailbox(2)
+mailbox.send('a')
+export const sentLater: Promise<void> = mailbox.sendLater('b')
+export const letters: AsyncIterableIterator<string> = mailbox.messages()
+export const letterStream: ReadableStream<string> = mailbox.stream()
+export const collected: Promise<string[]> = mailbox.collect()
+// @ts-expect-error a mailbox carries strings
+mailbox.send(1)

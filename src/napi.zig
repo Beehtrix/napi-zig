@@ -61,6 +61,12 @@ pub const ReadError = @import("async/stream_reader.zig").ReadError;
 pub const ReadableStream = @import("async/readable_stream.zig").ReadableStream;
 pub const Poll = @import("async/waker.zig").Poll;
 pub const Waker = @import("async/waker.zig").Waker;
+/// A one-shot event with a value: set from any thread, awaited by a step
+/// that takes a `Waker`, a task (`task()`) or a blocked thread (1.15).
+pub const Latch = @import("async/latch.zig").Latch;
+/// A bounded queue from any number of senders to one receiver, which an
+/// `AsyncIterator` or a step reads without a thread (1.15).
+pub const Channel = @import("async/channel.zig").Channel;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
@@ -145,6 +151,7 @@ test {
     _ = @import("typegen/typegen.zig");
     _ = @import("async/threadsafe_function.zig");
     _ = @import("async/waker.zig");
+    _ = @import("async/channel.zig");
     _ = @import("binding/function.zig");
     _ = @import("convert/utf8.zig");
 }
