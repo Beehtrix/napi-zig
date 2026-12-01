@@ -71,6 +71,12 @@ pub const OwnedBuffer = struct {
         }
     };
 
+    /// Frees `data` when the buffer never reached JS (an aborted `Async`
+    /// result, 1.13).
+    pub fn napiAbandon(self: OwnedBuffer, _: Env) void {
+        self.allocator.free(self.data);
+    }
+
     pub fn toNapi(self: OwnedBuffer, env: Env) Error!c.napi_value {
         var result: c.napi_value = null;
         if (self.data.len == 0) {

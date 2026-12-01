@@ -1,12 +1,17 @@
 // Type-level test: this file must compile against the generated index.d.ts.
 import * as addon from 'async'
-import type { Range } from 'async'
+import type { Owned, Range } from 'async'
 
 export const fib: Promise<number> = addon.fibAsync(10)
 export const shout: Promise<string> = addon.shoutAsync('a', 2)
 export const stats: Promise<Range> = addon.statsAsync([1, 2])
 export const spun: Promise<number> = addon.spin(10, new AbortController().signal)
 addon.spin(10)
+// An aborted task's result is released, never converted (1.13).
+export const owned: Promise<Owned> = addon.ownedAsync(8, new AbortController().signal)
+export const ownedSize: Promise<number> = owned.then((o) => addon.blobSize(o.blob) + o.bytes.length + (o.spare ? addon.blobSize(o.spare) : 0))
+// @ts-expect-error a buffer is not a blob handle
+owned.then((o) => addon.blobSize(o.bytes))
 // Async work that returns napi.Poll: still a Promise of the ready value.
 export const latched: Promise<number> = addon.latchWait(0, AbortSignal.timeout(10))
 export const latchedText: Promise<string> = addon.latchText(0, 'v=')

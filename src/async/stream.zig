@@ -155,6 +155,15 @@ pub fn Sink(comptime S: type) type {
         pub const Chunk = E.In;
         pub const napi_ts = .{ .writable_stream = Chunk };
 
+        /// Runs `S.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(S, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             return E.create(env, self.state, self.high_water_mark, 0);
         }
@@ -193,6 +202,15 @@ pub fn Duplex(comptime D: type) type {
         pub const In = E.In;
         pub const Out = E.Out;
         pub const napi_ts = .{ .duplex = .{ In, Out } };
+
+        /// Runs `D.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(D, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             return E.create(env, self.state, self.writable_high_water_mark, self.readable_high_water_mark);

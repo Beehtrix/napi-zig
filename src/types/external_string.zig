@@ -56,6 +56,12 @@ pub fn ExternalString(comptime T: type) type {
             return config.napi_version >= 10 and c.isAvailable(name);
         }
 
+        /// Frees `data` when the string never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            self.allocator.free(self.data);
+        }
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             var result: c.napi_value = null;
             if (self.data.len != 0 and supported()) external: {

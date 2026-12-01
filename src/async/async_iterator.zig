@@ -82,6 +82,15 @@ pub fn AsyncIterator(comptime Iter: type) type {
             .upper = std.hash.Wyhash.hash(3, @typeName(Iter)),
         };
 
+        /// Runs `Iter.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(Iter, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const box = try E.createOwned(env, self.state, self.read_ahead);
             var owned = false;

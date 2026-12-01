@@ -65,6 +65,15 @@ pub fn Iterator(comptime Iter: type) type {
         /// identifiers as function names, so it stays anonymous there.
         const self_fn_name: [:0]const u8 = if (@import("builtin").cpu.arch.isWasm()) "" else "[Symbol.iterator]";
 
+        /// Runs `Iter.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(Iter, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
+
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const box = try config.allocator.create(Box);
             box.* = .{ .state = self.state };

@@ -624,6 +624,43 @@ fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocato
 }
 
 // ---------------------------------------------------------------------------
+// Values that never reach JS
+// ---------------------------------------------------------------------------
+
+/// Releases what a Zig value owns when it will never be converted to JS
+/// (1.13): an `Async` result whose task was aborted after the work ran.
+/// Values with a `napiAbandon` hook (`External`, `OwnedBuffer`,
+/// `ExternalString`, iterators and streams, references) give back their
+/// resource; a class instance returned by value runs its `deinit`;
+/// optionals, arrays, slices, plain structs, tuples and unions are
+/// walked. Everything else (numbers, strings in the arena) owns nothing.
+pub fn discard(env: Env, value: anytype) void {
+    const T = @TypeOf(value);
+    if (comptime hasHook(T, "napiAbandon")) return value.napiAbandon(env);
+    switch (@typeInfo(T)) {
+        .optional => if (value) |v| discard(env, v),
+        .error_union => if (value) |v| discard(env, v) else |_| {},
+        .array => |a| if (comptime !isPlainData(a.child)) {
+            for (value) |v| discard(env, v);
+        },
+        .pointer => |p| if (p.size == .slice and comptime !isPlainData(p.child)) {
+            for (value) |v| discard(env, v);
+        },
+        .@"struct" => |s| switch (comptime structKind(T)) {
+            .hooked => {},
+            .class => class.Class(T).discardValue(env, value),
+            .tuple, .object => inline for (s.field_names, s.field_attrs) |name, attrs| {
+                if (!attrs.@"comptime") discard(env, @field(value, name));
+            },
+        },
+        .@"union" => |u| if (u.tag_type != null) switch (value) {
+            inline else => |payload| discard(env, payload),
+        },
+        else => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Zig -> JS
 // ---------------------------------------------------------------------------
 

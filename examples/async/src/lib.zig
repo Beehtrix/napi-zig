@@ -110,6 +110,66 @@ pub fn spin(iterations: u64, signal: ?napi.AbortSignal) napi.Async(u64) {
     return napi.Async(u64).spawn(spinWork, .{iterations}).cancelOn(signal);
 }
 
+// --- results of aborted tasks (1.13) -----------------------------------------------
+
+var live_blobs = std.atomic.Value(i32).init(0);
+var finished_blob_work = std.atomic.Value(u32).init(0);
+
+/// Native memory behind a handle; counts its instances.
+const Blob = struct {
+    bytes: []u8,
+
+    pub fn deinit(self: *Blob) void {
+        napi.allocator.free(self.bytes);
+        _ = live_blobs.fetchSub(1, .monotonic);
+    }
+};
+
+/// A result that owns native resources in three ways: an external, a
+/// buffer handed over without a copy, and an optional one more.
+pub const Owned = struct {
+    blob: napi.External(Blob),
+    bytes: napi.OwnedBuffer,
+    spare: ?napi.External(Blob),
+};
+
+fn makeBlob(size: usize) !napi.External(Blob) {
+    const bytes = try napi.allocator.alloc(u8, size);
+    errdefer napi.allocator.free(bytes);
+    const blob = try napi.External(Blob).create(.{ .bytes = bytes });
+    _ = live_blobs.fetchAdd(1, .monotonic);
+    return blob;
+}
+
+fn ownedWork(size: u32) !Owned {
+    defer _ = finished_blob_work.fetchAdd(1, .release);
+    const blob = try makeBlob(size);
+    const bytes = try napi.allocator.alloc(u8, size);
+    @memset(bytes, 7);
+    return .{ .blob = blob, .bytes = .{ .data = bytes, .allocator = napi.allocator }, .spare = try makeBlob(size) };
+}
+
+/// Makes native resources on a worker thread. If `signal` aborts after the
+/// work has run, the result is never converted: napi-zig releases it.
+pub fn ownedAsync(size: u32, signal: ?napi.AbortSignal) napi.Async(Owned) {
+    return napi.Async(Owned).spawn(ownedWork, .{size}).cancelOn(signal);
+}
+
+/// How many `ownedAsync` work functions have finished.
+pub fn ownedWorkFinished() u32 {
+    return finished_blob_work.load(.acquire);
+}
+
+/// How many `Blob`s are alive (made and not yet released).
+pub fn liveBlobs() i32 {
+    return live_blobs.load(.monotonic);
+}
+
+/// The size of a blob, through its handle.
+pub fn blobSize(blob: napi.External(Blob)) u32 {
+    return @intCast(blob.ptr.bytes.len);
+}
+
 // --- promises ------------------------------------------------------------------
 
 /// A promise settled by hand.

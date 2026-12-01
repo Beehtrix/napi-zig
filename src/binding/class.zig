@@ -669,6 +669,14 @@ pub fn Class(comptime T: type) type {
             destroy(env, @alignCast(@fieldParentPtr("value", ptr)));
         }
 
+        /// Releases a value that was never wrapped (an `Async` result
+        /// whose task was aborted, 1.13): its `deinit`, as a collection
+        /// would.
+        pub fn discardValue(env: Env, value: T) void {
+            var copy = value;
+            deinitValue(T, env, &copy);
+        }
+
         /// Runs the most derived `deinit` there is: a class without one
         /// falls back to its base's.
         fn deinitValue(comptime O: type, env: Env, ptr: *O) void {
