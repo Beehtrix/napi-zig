@@ -1,0 +1,592 @@
+{
+  "meta": {
+    "runtime": "Bun 1.4.4",
+    "platform": "linux-x64",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "memoryGiB": 16,
+    "zig": "0.17.1",
+    "rustc": "1.97.0",
+    "napiRs": "3.16.3",
+    "batches": 11,
+    "batchMs": 100,
+    "date": "2026-12-01",
+    "implementations": [
+      "plain JS",
+      "napi-zig",
+      "C (Node-API)",
+      "napi-rs"
+    ]
+  },
+  "results": [
+    {
+      "group": "Calls and conversions",
+      "name": "add(1, 2)",
+      "note": "call overhead",
+      "results": {
+        "plain JS": {
+          "median": 1342624828.6315236,
+          "best": 1466963191.234898,
+          "worst": 1111557280.9177527,
+          "batch": 137071446
+        },
+        "napi-zig": {
+          "median": 6619225.64678189,
+          "best": 8675247.30183184,
+          "worst": 5108867.658535722,
+          "batch": 970904
+        },
+        "C (Node-API)": {
+          "median": 7803869.884976765,
+          "best": 10439608.82604749,
+          "worst": 6018520.630305146,
+          "batch": 750755
+        },
+        "napi-rs": {
+          "median": 6008940.360129616,
+          "best": 6803824.377363321,
+          "worst": 5518803.201748911,
+          "batch": 654358
+        }
+      }
+    },
+    {
+      "name": "greet('napi-zig')",
+      "note": "short string in, string out",
+      "results": {
+        "plain JS": {
+          "median": 1773286510.9207597,
+          "best": 1889423466.7803235,
+          "worst": 1299406637.8746438,
+          "batch": 192296865
+        },
+        "napi-zig": {
+          "median": 4039070.6766228653,
+          "best": 4594163.140603798,
+          "worst": 3011578.2216443187,
+          "batch": 414185
+        },
+        "C (Node-API)": {
+          "median": 4148820.92964079,
+          "best": 5028005.986685284,
+          "worst": 3386495.8237372213,
+          "batch": 445387
+        },
+        "napi-rs": {
+          "median": 3896235.102772815,
+          "best": 4426282.524439781,
+          "worst": 2901970.643152989,
+          "batch": 434787
+        }
+      }
+    },
+    {
+      "name": "midpoint(a, b)",
+      "note": "objects in, object out",
+      "results": {
+        "plain JS": {
+          "median": 1108415949.8984349,
+          "best": 1340203299.0774019,
+          "worst": 1069670155.4179851,
+          "batch": 100767924
+        },
+        "napi-zig": {
+          "median": 2533912.1377589717,
+          "best": 2933425.8139838935,
+          "worst": 1554892.5629972678,
+          "batch": 323402
+        },
+        "C (Node-API)": {
+          "median": 2747739.001652279,
+          "best": 2883514.880795873,
+          "worst": 2142504.495943247,
+          "batch": 312441
+        },
+        "napi-rs": {
+          "median": 1812473.8030924276,
+          "best": 2178471.6704721083,
+          "worst": 1484018.2865304835,
+          "batch": 187448
+        }
+      }
+    },
+    {
+      "name": "sumArray(1000 numbers)",
+      "note": "array conversion",
+      "results": {
+        "plain JS": {
+          "median": 1755827.0626156165,
+          "best": 1823534.8805896223,
+          "worst": 1501646.5778881146,
+          "batch": 154717
+        },
+        "napi-zig": {
+          "median": 75314.76073412712,
+          "best": 89086.25811268765,
+          "worst": 66580.83197122409,
+          "batch": 8694
+        },
+        "C (Node-API)": {
+          "median": 70764.76717065068,
+          "best": 85458.41930225841,
+          "worst": 57635.25240405761,
+          "batch": 8642
+        },
+        "napi-rs": {
+          "median": 87808.60133457991,
+          "best": 89253.19892176228,
+          "worst": 49196.901460344925,
+          "batch": 7131
+        }
+      }
+    },
+    {
+      "name": "fib(25)",
+      "note": "CPU-bound",
+      "results": {
+        "plain JS": {
+          "median": 2556.5381443002125,
+          "best": 3003.41874552022,
+          "worst": 2386.199282335761,
+          "batch": 274
+        },
+        "napi-zig": {
+          "median": 6255.75981810965,
+          "best": 6702.434576736299,
+          "worst": 4919.654426006889,
+          "batch": 507
+        },
+        "C (Node-API)": {
+          "median": 4235.572491464244,
+          "best": 4722.415373791233,
+          "worst": 3819.03706475802,
+          "batch": 472
+        },
+        "napi-rs": {
+          "median": 5596.638035652129,
+          "best": 5795.661312650544,
+          "worst": 4185.681002063156,
+          "batch": 587
+        }
+      }
+    },
+    {
+      "name": "counter.inc()",
+      "note": "method call on a class instance",
+      "results": {
+        "plain JS": {
+          "median": 1256384917.323269,
+          "best": 1267271800.952695,
+          "worst": 253454453.26444584,
+          "batch": 28988186
+        },
+        "napi-zig": {
+          "median": 6539151.955847605,
+          "best": 7818711.17883696,
+          "worst": 4899608.235908878,
+          "batch": 697933
+        },
+        "C (Node-API)": {
+          "median": 7565586.655329902,
+          "best": 8977338.683077617,
+          "worst": 5368211.740342398,
+          "batch": 774010
+        },
+        "napi-rs": {
+          "median": 3802770.354030097,
+          "best": 4005368.186180916,
+          "worst": 3609995.1052258722,
+          "batch": 414007
+        }
+      }
+    },
+    {
+      "group": "Binary data",
+      "name": "sumBuffer(64 B)",
+      "note": "zero-copy Buffer",
+      "results": {
+        "plain JS": {
+          "median": 21077958.718800817,
+          "best": 21328046.920474682,
+          "worst": 15382937.99806605,
+          "batch": 2114499
+        },
+        "napi-zig": {
+          "median": 7099856.643005306,
+          "best": 7825673.358481691,
+          "worst": 5252646.298078656,
+          "batch": 544134
+        },
+        "C (Node-API)": {
+          "median": 7070411.561559172,
+          "best": 8058973.675524146,
+          "worst": 4805194.010029107,
+          "batch": 510909
+        },
+        "napi-rs": {
+          "median": 3406347.501823486,
+          "best": 4164422.6409251695,
+          "worst": 2163762.768890561,
+          "batch": 354176
+        }
+      }
+    },
+    {
+      "name": "sumBuffer(64 KiB)",
+      "note": "a tight loop over bytes",
+      "results": {
+        "plain JS": {
+          "median": 42050.68565479483,
+          "best": 44145.730083763694,
+          "worst": 32451.331659608295,
+          "batch": 4442
+        },
+        "napi-zig": {
+          "median": 454722.75145028275,
+          "best": 519874.48406105995,
+          "worst": 318590.8920038685,
+          "batch": 49586
+        },
+        "C (Node-API)": {
+          "median": 319022.0025208974,
+          "best": 324445.1517065464,
+          "worst": 305550.7732598662,
+          "batch": 35453
+        },
+        "napi-rs": {
+          "median": 160578.83392890883,
+          "best": 180755.55954194113,
+          "worst": 124629.2315923557,
+          "batch": 16646
+        }
+      }
+    },
+    {
+      "name": "sumBufferScalar(64 KiB)",
+      "note": "the same loop without @Vector (napi-zig only)",
+      "results": {
+        "napi-zig": {
+          "median": 78280.29910520959,
+          "best": 118503.4667709962,
+          "worst": 67291.03063828504,
+          "batch": 8704
+        }
+      }
+    },
+    {
+      "name": "sumFloat64(8192 doubles)",
+      "note": "zero-copy Float64Array, ordered sum",
+      "results": {
+        "plain JS": {
+          "median": 180859.93565581727,
+          "best": 190806.51993195908,
+          "worst": 152778.42434942914,
+          "batch": 19192
+        },
+        "napi-zig": {
+          "median": 187708.5232266183,
+          "best": 203449.33381020062,
+          "worst": 164686.45943847363,
+          "batch": 24200
+        },
+        "C (Node-API)": {
+          "median": 190356.54063702078,
+          "best": 203525.84941391548,
+          "worst": 182553.45849236147,
+          "batch": 20402
+        },
+        "napi-rs": {
+          "median": 176619.52518602836,
+          "best": 194076.53773368715,
+          "worst": 164706.9833274647,
+          "batch": 22060
+        }
+      }
+    },
+    {
+      "group": "Strings",
+      "name": "utf8Length(64 KiB)",
+      "note": "large UTF-8 string in (multi-byte)",
+      "results": {
+        "plain JS": {
+          "median": 279033.8718828878,
+          "best": 296982.5750294434,
+          "worst": 214340.87278708807,
+          "batch": 28464
+        },
+        "napi-zig": {
+          "median": 47404.076111862225,
+          "best": 63276.74178739872,
+          "worst": 42908.26397499786,
+          "batch": 4958
+        },
+        "C (Node-API)": {
+          "median": 64883.373503966446,
+          "best": 70796.5205561739,
+          "worst": 52549.05506339828,
+          "batch": 7471
+        },
+        "napi-rs": {
+          "median": 57098.39704217629,
+          "best": 61428.67506361183,
+          "worst": 49257.04030235282,
+          "batch": 6217
+        }
+      }
+    },
+    {
+      "name": "upperAscii(64 KiB)",
+      "note": "large UTF-8 string in and out",
+      "results": {
+        "plain JS": {
+          "median": 6046.438824170103,
+          "best": 6653.523789180901,
+          "worst": 5230.589940431867,
+          "batch": 890
+        },
+        "napi-zig": {
+          "median": 8633.021627403043,
+          "best": 10496.992694737455,
+          "worst": 7240.164233304816,
+          "batch": 1010
+        },
+        "C (Node-API)": {
+          "median": 7119.41369299458,
+          "best": 8100.827440848865,
+          "worst": 5914.66999568616,
+          "batch": 856
+        },
+        "napi-rs": {
+          "median": 7350.943481659291,
+          "best": 7781.425056068642,
+          "worst": 6196.851152683495,
+          "batch": 739
+        }
+      }
+    },
+    {
+      "group": "Objects and classes",
+      "name": "new Particle(x, y, z)",
+      "note": "class construction + GC/finalization churn",
+      "results": {
+        "plain JS": {
+          "median": 32941170.747198015,
+          "best": 42540658.150517896,
+          "worst": 25420303.325058363,
+          "batch": 3927306
+        },
+        "napi-zig": {
+          "median": 498091.8406215439,
+          "best": 700710.9458138641,
+          "worst": 387257.9938354661,
+          "batch": 70161
+        },
+        "C (Node-API)": {
+          "median": 1191042.3676949535,
+          "best": 1445468.9083774323,
+          "worst": 804997.5023304144,
+          "batch": 136352
+        },
+        "napi-rs": {
+          "median": 542753.8194828186,
+          "best": 580782.8310697814,
+          "worst": 321345.2712352246,
+          "batch": 50888
+        }
+      }
+    },
+    {
+      "name": "summarizeOrders(100 orders)",
+      "note": "nested objects and arrays in",
+      "results": {
+        "plain JS": {
+          "median": 918257.4635327831,
+          "best": 989898.7690078293,
+          "worst": 688286.9627229229,
+          "batch": 91710
+        },
+        "napi-zig": {
+          "median": 7506.907467963703,
+          "best": 8045.619662251545,
+          "worst": 6648.285304057036,
+          "batch": 725
+        },
+        "napi-rs": {
+          "median": 5982.602358872989,
+          "best": 6132.538699908975,
+          "worst": 3852.565778112984,
+          "batch": 615
+        }
+      }
+    },
+    {
+      "name": "makeOrders(100)",
+      "note": "nested objects and arrays out",
+      "results": {
+        "plain JS": {
+          "median": 29734.08071538888,
+          "best": 33466.34978800284,
+          "worst": 26319.78554901546,
+          "batch": 2724
+        },
+        "napi-zig": {
+          "median": 4685.588114669053,
+          "best": 5563.682219841147,
+          "worst": 3431.5558133893683,
+          "batch": 533
+        },
+        "napi-rs": {
+          "median": 3582.284155446322,
+          "best": 4177.105111679499,
+          "worst": 3046.1607961707623,
+          "batch": 391
+        }
+      }
+    },
+    {
+      "group": "Async and threads",
+      "name": "await addAsync(1, 2)",
+      "note": "one task round trip at a time (napi-rs: AsyncTask)",
+      "results": {
+        "napi-zig": {
+          "median": 24033.416281925824,
+          "best": 27256.141175539502,
+          "worst": 21892.799638311302,
+          "batch": 2273
+        },
+        "C (Node-API)": {
+          "median": 24824.215201604125,
+          "best": 25900.639013890137,
+          "worst": 23088.345459493605,
+          "batch": 2778
+        },
+        "napi-rs": {
+          "median": 20721.729308503247,
+          "best": 23814.303121131426,
+          "worst": 18731.64091038426,
+          "batch": 2261
+        }
+      }
+    },
+    {
+      "name": "await addAsyncFn(1, 2)",
+      "note": "the same as a napi-rs `async fn` (tokio)",
+      "results": {
+        "napi-rs": {
+          "median": 26641.338169697498,
+          "best": 30582.542657031012,
+          "worst": 20917.17189431313,
+          "batch": 3104
+        }
+      }
+    },
+    {
+      "name": "100 x addAsync(1, 2)",
+      "note": "tasks in flight together, per task",
+      "results": {
+        "napi-zig": {
+          "median": 686427.7317383192,
+          "best": 718919.315931768,
+          "worst": 558414.5611650549,
+          "batch": 758
+        },
+        "C (Node-API)": {
+          "median": 712619.9799536073,
+          "best": 817546.4298811991,
+          "worst": 600233.696330089,
+          "batch": 599
+        },
+        "napi-rs": {
+          "median": 558678.1291991769,
+          "best": 712758.0141836314,
+          "worst": 480761.43850052386,
+          "batch": 676
+        }
+      }
+    },
+    {
+      "name": "100 x addAsyncFn(1, 2)",
+      "note": "the same as a napi-rs `async fn`, per task",
+      "results": {
+        "napi-rs": {
+          "median": 124158.02455397438,
+          "best": 133834.5203191951,
+          "worst": 93038.05765385651,
+          "batch": 113
+        }
+      }
+    },
+    {
+      "name": "8 x fibAsync(25)",
+      "note": "CPU-bound tasks on the pool, per task",
+      "results": {
+        "napi-zig": {
+          "median": 12870.134291671164,
+          "best": 14026.486364769396,
+          "worst": 11743.767513743402,
+          "batch": 177
+        },
+        "C (Node-API)": {
+          "median": 12653.998199451093,
+          "best": 15031.586487614963,
+          "worst": 11763.786377838382,
+          "batch": 165
+        },
+        "napi-rs": {
+          "median": 13993.735328133704,
+          "best": 17051.498340092938,
+          "worst": 11957.95130258295,
+          "batch": 212
+        }
+      }
+    },
+    {
+      "name": "callFromThread(10000, cb)",
+      "note": "thread-safe function calls from a native thread, per call",
+      "results": {
+        "napi-zig": {
+          "median": 2584355.1758325575,
+          "best": 2922475.5129429866,
+          "worst": 2375299.128629998,
+          "batch": 28
+        },
+        "C (Node-API)": {
+          "median": 2625941.4894418,
+          "best": 2790298.8429304217,
+          "worst": 2341631.656043572,
+          "batch": 29
+        },
+        "napi-rs": {
+          "median": 1385670.2591430636,
+          "best": 1708755.5758545592,
+          "worst": 1205160.7296351579,
+          "batch": 15
+        }
+      }
+    },
+    {
+      "name": "for await (range(1000))",
+      "note": "async iterator, each step off the JS thread, per item",
+      "results": {
+        "plain JS": {
+          "median": 15301707.873294258,
+          "best": 17423663.71962207,
+          "worst": 9735516.809593188,
+          "batch": 1691
+        },
+        "napi-zig": {
+          "median": 24032.340609145816,
+          "best": 26246.622026936857,
+          "worst": 21935.529402522538,
+          "batch": 3
+        },
+        "napi-rs": {
+          "median": 23059.569863694112,
+          "best": 26124.12342572005,
+          "worst": 21578.28170114455,
+          "batch": 3
+        }
+      }
+    }
+  ]
+}

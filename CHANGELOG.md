@@ -5,6 +5,36 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Changed
+
+- **Faster large strings.** A synchronous call's arena now keeps its heap
+  memory (up to 1 MiB per env) for the next call in the same env instead
+  of returning it: the default allocator maps blocks over 32 KiB straight
+  from the OS, so every call with a large string or array argument paid
+  for an `mmap` / `munmap` pair and fresh page faults: a 64 KiB string
+  argument was read about 1.3x slower than by hand-written C, and 3x
+  slower when ASCII; it is now on par. Strings returned to JS are created
+  the way the engine copies fastest: pure ASCII as Latin-1, and large
+  strings that are mostly not ASCII transcoded to Latin-1 or UTF-16 first
+  (V8 decodes non-ASCII UTF-8 slowly), into a buffer the env keeps (up to
+  1 MiB). Taking a 64 KiB string and returning one is 1.5x (Latin-1 text)
+  to 2x (ASCII) faster on Node.js 22. On WebAssembly strings are still
+  created from UTF-8. Invalid UTF-8 is still decoded by the engine (U+FFFD
+  replacements, as before).
+- **Cheaper thread-safe function calls with small arguments.** When a
+  `ThreadsafeFunction`'s arguments are a few bytes of plain values
+  (integers, floats, bools, enums; smaller than a pointer) and no result
+  is waited for, `call` / `callBlocking` pass them in the call's data
+  pointer instead of allocating a packet that the JS thread frees: about
+  1.35x more calls per second from a native thread, close to
+  hand-written C.
+- `bench/`: napi-rs 3, new workloads (async tasks, thread-safe functions,
+  large strings, class churn, nested objects, `Float64Array`, async
+  iterators), median and best of several batches, `--json`, a table
+  generator, and `zig build bench-bun`.
+
 ## [1.12.1]
 
 ### Added

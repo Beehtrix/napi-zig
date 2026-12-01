@@ -58,7 +58,7 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | `zig build test-node test-node-dynamic -Doptimize=safe` (also `fast`, `small`) | release-mode runs; do this for anything touching memory or threads |
 | `cd cli && npm test` | the CLI: scaffolding, building, cross-compiling, packaging, publish dry-run |
 | `zig build example example-dynamic -Dtarget=<triple> -Doptimize=small` | cross-compilation; CI does this for ten targets |
-| `zig build bench` | benchmarks (`cd bench/rs && cargo build --release` first to include napi-rs) |
+| `zig build bench` | benchmarks (`cd bench/rs && cargo build --release` first to include napi-rs); `zig build bench-bun` runs them under Bun |
 | `zig fmt --check build.zig build src examples tests bench cli/template` | formatting, as CI checks it |
 
 To work on one example in isolation: `cd examples/class && zig build && node --test`.

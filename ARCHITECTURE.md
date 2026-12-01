@@ -51,6 +51,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
 | **`src/convert/`** | |
 | `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. |
+| `convert/utf8.zig` | UTF-8 -> Latin-1 / UTF-16 transcoding (with validation) for `Env.createString`, which picks the form the engine copies fastest. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
 | `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
 | `types/typed.zig` | `Typed(T, ts)`: `T`'s conversion with a TypeScript spelling of your choice. |
@@ -185,7 +186,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 10. **Pay for diagnostics on the failure path.** A conversion makes the one
     Node-API call that does the work; only if that fails does it ask for the
     value's type to build the error message. Synchronous calls allocate from
-    a 1 KiB buffer on the native stack before touching the arena.
+    a 1 KiB buffer on the native stack before touching the arena, and the
+    arena's heap memory is kept by the env for the next call (up to 1 MiB),
+    so that large arguments do not map and unmap memory on every call.
+    Strings are handed to the engine in the form it copies fastest: ASCII
+    as Latin-1, large mostly-non-ASCII text transcoded to Latin-1 or UTF-16
+    (`convert/utf8.zig`), the rest as UTF-8.
 11. **Identity of instances.** A per-env map from native address to a weak
     reference makes `return self;` (a `*T`) resolve to the JS object that
     already wraps it.

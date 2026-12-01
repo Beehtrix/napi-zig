@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("napi-sys");
 const config = @import("config.zig");
+const utf8 = @import("../convert/utf8.zig");
 
 /// The error set used by everything that talks to the JS engine.
 ///
@@ -185,7 +186,68 @@ pub const Env = struct {
 
     pub fn createString(env: Env, str: []const u8) Error!c.napi_value {
         var result: c.napi_value = null;
+        // (emnapi's Latin-1 constructor stops at a NUL byte and copies byte
+        // by byte, while its UTF-8 one is a single `TextDecoder` call.)
+        if (comptime !config.is_wasm) {
+            const ascii = utf8.asciiPrefix(str);
+            if (ascii == str.len) {
+                try env.check(c.napi_create_string_latin1(env.raw, str.ptr, str.len, &result));
+                return result;
+            }
+            // Short strings, and strings that are mostly ASCII, are decoded
+            // fastest by the engine (napi-rs measured the break-even at
+            // 80-90% ASCII).
+            if (str.len > 64) {
+                const latin1 = utf8.fitsLatin1(str[ascii..]);
+                if (latin1 or ascii <= str.len / 5 * 4) {
+                    if (try env.createTranscoded(str, latin1)) |transcoded| return transcoded;
+                }
+            }
+        }
         try env.check(c.napi_create_string_utf8(env.raw, str.ptr, str.len, &result));
+        return result;
+    }
+
+    /// Transcoding buffers up to this size live on the stack; larger ones
+    /// are kept by the env for the next string (up to `retained_transcode`).
+    const stack_transcode = 4096;
+    const retained_transcode = 1024 * 1024;
+
+    /// `str` as a Latin-1 or UTF-16 string, or null if it is not valid
+    /// UTF-8 (the engine's decoder then replaces what is invalid).
+    fn createTranscoded(env: Env, str: []const u8, latin1: bool) Error!?c.napi_value {
+        const size = if (latin1) str.len else 2 * str.len;
+        var stack: [stack_transcode]u8 align(2) = undefined;
+        var heap: []align(2) u8 = &.{};
+        var slot: ?*?[]align(2) u8 = null;
+        if (size > stack.len) {
+            if (env.instanceDataOrNull()) |data| {
+                slot = &data.transcode_buffer;
+                if (data.transcode_buffer) |buffer| if (buffer.len >= size) {
+                    heap = buffer;
+                    data.transcode_buffer = null;
+                };
+            }
+            if (heap.len == 0) heap = try config.allocator.alignedAlloc(u8, .@"2", size);
+        }
+        defer if (heap.len != 0) {
+            const keep = if (slot) |s| heap.len <= retained_transcode and (s.* == null or s.*.?.len < heap.len) else false;
+            if (keep) {
+                if (slot.?.*) |old| config.allocator.free(old);
+                slot.?.* = heap;
+            } else config.allocator.free(heap);
+        };
+        const buffer = if (heap.len != 0) heap[0..size] else stack[0..size];
+
+        var result: c.napi_value = null;
+        if (latin1) {
+            const len = utf8.toLatin1(str, buffer) orelse return null;
+            try env.check(c.napi_create_string_latin1(env.raw, buffer.ptr, len, &result));
+        } else {
+            const units: []u16 = @ptrCast(buffer);
+            const len = utf8.toUtf16(str, units) orelse return null;
+            try env.check(c.napi_create_string_utf16(env.raw, units.ptr, len, &result));
+        }
         return result;
     }
 
@@ -240,6 +302,25 @@ pub const Env = struct {
         try env.check(c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null));
         return data;
     }
+
+    /// `instanceData` for callers that can do without it: null instead of
+    /// an error, and no exception is thrown.
+    pub fn instanceDataOrNull(env: Env) ?*InstanceData {
+        var raw: ?*anyopaque = null;
+        if (c.napi_get_instance_data(env.raw, &raw) != .ok) {
+            _ = c.takeMissingCall();
+            return null;
+        }
+        if (raw) |p| return @ptrCast(@alignCast(p));
+        const data = config.allocator.create(InstanceData) catch return null;
+        data.* = .{ .serial = next_serial.fetchAdd(1, .monotonic) };
+        if (c.napi_set_instance_data(env.raw, data, &InstanceData.finalize, null) != .ok) {
+            _ = c.takeMissingCall();
+            config.allocator.destroy(data);
+            return null;
+        }
+        return data;
+    }
 };
 
 /// The serial of the next env's `InstanceData` (32 bits: some targets have
@@ -270,6 +351,13 @@ pub const InstanceData = struct {
     /// The wakers of `Async` tasks that poll, reused from task to task
     /// (see `async/work.zig`).
     task_hubs: @import("../async/work.zig").TaskHub.Pool = .{},
+    /// The heap memory of a synchronous call's arena, kept for the next
+    /// call that outgrows its stack buffer (see `CallAllocator` in
+    /// `binding/function.zig`): null while a call has borrowed it.
+    spare_call_arena: ?std.heap.ArenaAllocator.State = null,
+    /// A buffer `Env.createString` transcodes large strings into, kept
+    /// for the next one: null while it is in use.
+    transcode_buffer: ?[]align(2) u8 = null,
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };
@@ -294,6 +382,8 @@ pub const InstanceData = struct {
         data.constructors.deinit(config.allocator);
         data.instances.deinit(config.allocator);
         data.task_hubs.deinit(.{ .raw = raw_env });
+        if (data.spare_call_arena) |state| state.promote(config.allocator).deinit();
+        if (data.transcode_buffer) |buffer| config.allocator.free(buffer);
         config.allocator.destroy(data);
     }
 };

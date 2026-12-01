@@ -15,6 +15,18 @@ describe('ThreadsafeFunction', () => {
     assert.deepEqual(calls, [[3, 'tick 3'], [2, 'tick 2'], [1, 'tick 1'], [0, 'done']])
   })
 
+  test('small plain arguments travel inline, in order', async () => {
+    const seen = await new Promise((resolve, reject) => {
+      const calls = []
+      addon.pulses(600, (n, signed, direction) => {
+        calls.push([n, signed, direction])
+        if (calls.length === 600) resolve(calls)
+      })
+      setTimeout(() => reject(new Error('timed out')), 5000).unref()
+    })
+    assert.deepEqual(seen, Array.from({ length: 600 }, (_, i) => [i, (i % 256) - 128, i % 2 === 0 ? 'up' : 'down']))
+  })
+
   test('several functions at once', async () => {
     const totals = await Promise.all([5, 10, 20].map((from) => new Promise((resolve) => {
       let count = 0
