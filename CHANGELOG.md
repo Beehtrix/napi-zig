@@ -7,6 +7,59 @@ what the version number covers.
 
 ## [Unreleased]
 
+## [1.10.0]
+
+### Added
+
+- **`napi_union`** (experimental): `pub const napi_union = .{ .tag =
+  "kind", .flatten = true };` in a `union(enum)` names the tag property
+  (default `type`) and, with `.flatten`, puts the payload's fields next to
+  it (`{ kind: 'click', x: 1, y: 2 }`) instead of under `value`. Both
+  directions and the `.d.ts` (a discriminated union on the tag) follow it.
+  Flattened payloads are plain structs (their defaults, optionals and
+  `napi_members` apply) or `void`; anything else, or a payload field named
+  like the tag, is a compile error.
+- **`napi_members` for plain structs** (experimental): `.name` renames a
+  field's key in both directions, `.writable` / `.enumerable` /
+  `.configurable` set the attributes of the property made on output; the
+  `.d.ts` marks non-writable fields `readonly`. Other options are compile
+  errors.
+- **Async rejections carry the caller's stack** (experimental): a
+  `napi.Async` task records the JS frames of the call that starts it, and
+  an error made as it settles (a Zig error; natively also an exception
+  thrown while converting the result) gets them, so the rejection says
+  where the call came from. Errors thrown by JS keep their own stack. On
+  by default (about 4.5 us per task on V8 in a loop of trivial tasks);
+  `pub const napi_async_stack_traces = false;` in the root turns it off.
+- **Classes and properties defined at run time** (experimental):
+  `napi.defineClass(env, name, constructor, properties)` and
+  `napi.defineProperties(object, properties)` take `napi.Property` lists
+  (`.method`, `.accessor`, `.value`, string or symbol keys, `.with()` for
+  attributes and `static`), converted like exports. A property's functions
+  can be bound to data (`napi.bind(env, value)`: memory the env owns,
+  released with `D.deinit` at env teardown) that they take as their first
+  parameter - closures, the Zig way.
+- **`napi_init`** (experimental): `pub fn napi_init(env, exports) !void`
+  in the root runs once per env after the declarations are exported, to
+  add exports a declaration cannot name.
+
+### Changed
+
+- Stable now (unchanged since 1.9, after a release of green CI):
+  `napi.ReadableStreamReader`, namespaces, `napi_constructor = false`, and
+  the results of thread-safe function calls (`callWait`, `start` /
+  `Pending`).
+- An object that is not a `union(enum)`'s shape now fails with
+  `expected an object (Union)` and a missing tag with `missing property
+  'type' (Union)` (before: `expected object, got ...` and `expected
+  string, got undefined`); a payload field of a flattened union names
+  `Union.variant`.
+- The napi-rs compatibility suite passes 209 tests (from 193) with no gap
+  left (from 10): flattened unions, the caller's stack, run-time classes
+  and closure accessors (all of `define-class-closure`), the module
+  exports hook, and newly ported `type-tag` and `typed-array-input-gc`
+  tests.
+
 ## [1.9.0]
 
 ### Added

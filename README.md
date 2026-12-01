@@ -96,7 +96,7 @@ Yêu cầu: **Zig 0.17**, **Node.js >= 18.17**.
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon
 cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.9.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
 npm install
 npm run build        # -> my-addon.<platform>.node + index.d.ts
 npm test
@@ -108,7 +108,7 @@ workflow GitHub Actions (build mọi nền tảng, test, publish).
 ### Tự cấu hình
 
 ```sh
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.9.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
 ```
 
 `build.zig`:
@@ -154,7 +154,7 @@ tuỳ biến thêm (thêm import, link thư viện C, cài vào thư mục khác
 | `struct` thường | object / `interface` (field có giá trị mặc định là tuỳ chọn) |
 | `struct` có `pub fn` | `class` |
 | `enum` | union chuỗi: `'red' \| 'green'` |
-| `union(enum)` | `{ type: 'circle', value: number } \| { type: 'empty' }` |
+| `union(enum)` | `{ type: 'circle', value: number } \| { type: 'empty' }`; tên tag và field phẳng tuỳ chọn với `napi_union` (1.10) |
 | `napi.Buffer`, `napi.ArrayBuffer`, `napi.TypedArray(T)` | `Buffer`, `ArrayBuffer`, `Float64Array`... (đầu vào zero-copy) |
 | `napi.OwnedBuffer` | `Buffer` trả về zero-copy (JS giữ vùng nhớ, tự giải phóng khi GC) |
 | `napi.Bytes` | `Uint8Array` — byte do Zig sở hữu (đầu vào: chuỗi, typed array hoặc `ArrayBuffer`, được copy) |
@@ -206,6 +206,38 @@ pub const geometry = struct {
 **Class chỉ tạo bằng factory (1.9).** `pub const napi_constructor = false;`
 trong class: `new` ném `TypeError`, instance chỉ đến từ Zig (hàm factory,
 kết quả); `.d.ts` ghi `private constructor()`.
+
+**Union có tag tuỳ chọn và field phẳng (1.10).** `pub const napi_union =
+.{ .tag = "kind", .flatten = true };` trong một `union(enum)`: tag nằm ở
+thuộc tính `kind` (mặc định `type`) và field của payload (struct thường hoặc
+`void`) nằm ngay cạnh nó thay vì trong `value`. Cả hai chiều và `.d.ts`
+(discriminated union) đều theo bố cục này.
+
+```zig
+pub const Event = union(enum) {
+    pub const napi_union = .{ .tag = "kind", .flatten = true };
+    click: struct { x: i32, y: i32 },   // { kind: 'click', x: 1, y: 2 }
+    close,                              // { kind: 'close' }
+};
+```
+
+**`napi_members` cho object thường (1.10).** Struct thường (không phải class)
+nhận `.name` (đổi khoá JS, cả hai chiều) và `.writable` / `.enumerable` /
+`.configurable` (thuộc tính khi trả về); `.d.ts` ghi `readonly` cho field
+không writable.
+
+```zig
+pub const Account = struct {
+    pub const napi_members = .{ .id = .{ .writable = false }, .display_name = .{ .name = "name" } };
+    id: u32,
+    display_name: []const u8,
+};
+```
+
+**Hook `napi_init` (1.10).** `pub fn napi_init(env: napi.Env, exports:
+napi.Value) !void` trong file gốc chạy một lần cho mỗi env sau khi các khai
+báo đã được export, để thêm thứ một khai báo không diễn tả được (export khoá
+bằng symbol, giá trị tính lúc nạp).
 
 ## Tính năng
 
@@ -315,6 +347,27 @@ pub const Dog = struct {
 Phía JS là `class Dog extends Animal` thật: `dog instanceof Animal`, gọi được
 method/field của `Animal`, override được, class JS kế thừa tiếp được, và hàm
 nhận `*Animal` chấp nhận cả `Dog`.
+
+**Class và thuộc tính định nghĩa lúc chạy (1.10).** Khi member chỉ biết lúc
+chạy, `napi.defineClass(env, name, constructor, properties)` và
+`napi.defineProperties(object, properties)` nhận danh sách `napi.Property`
+(`.method`, `.accessor`, `.value`, khoá chuỗi hoặc symbol, `.with(.{ .static
+= true, ... })`). Hàm được chuyển đổi như hàm export. Zig không có closure,
+nên một thuộc tính có thể gắn với dữ liệu: `napi.bind(env, value)` chuyển giá
+trị vào vùng nhớ của env, hàm gắn với nó nhận `*D` làm tham số đầu; dữ liệu
+được giải phóng (`D.deinit`) khi env tắt, không phải khi GC.
+
+```zig
+fn scaled(scale: *const Scale, this: napi.This) !f64 { ... }
+
+pub fn defineUnitClass(env: napi.Env, name: []const u8) !napi.Value {
+    const scale = try napi.bind(env, Scale{ .factor = 2 });
+    return napi.defineClass(env, name, constructUnit, &[_]napi.Property{
+        .method("toBase", toBase, null),
+        .accessor("scaled", scaled, setFactor, scale),
+    });
+}
+```
 
 ### Iterator và AsyncIterator
 
@@ -460,7 +513,7 @@ reject đúng với lý do đó - kể cả khi nó trả lỗi riêng vì `abor
 thay vì một lỗi `Aborted` chung chung. Ở duplex đồng thời, `writer.abort()`
 huỷ stream ngay cả khi một `write` đang chặn (trước đây phải đợi write xong).
 
-**Đọc `ReadableStream` của JS (1.9, thử nghiệm).** Tham số
+**Đọc `ReadableStream` của JS (1.9; ổn định từ 1.10).** Tham số
 `napi.ReadableStreamReader(T)` khoá stream (`getReader()`), rồi
 `reader.next(alloc, waker)` - trong hàm work của một `napi.Async` dùng
 `napi.Poll` - đọc từng chunk (chuyển đổi như `T` trên thread JS): `.pending`
@@ -499,6 +552,10 @@ pub fn shout(text: []const u8, times: u32) napi.Async([]const u8) {
 Hàm `work` chạy trên thread pool của libuv. Arena của lần gọi được chuyển cho
 task và sống tới khi Promise hoàn tất, nên chuỗi/slice đối số dùng được trực
 tiếp trong worker, và kết quả có thể cấp phát từ `alloc`. Lỗi trả về sẽ reject Promise.
+Từ 1.10 lỗi đó mang stack của nơi gọi `shout` (napi-zig ghi lại stack khi
+task bắt đầu, chỉ định dạng khi reject; tốn vài micro giây mỗi task trên V8,
+tắt bằng `pub const napi_async_stack_traces = false;` trong file gốc). Lỗi do
+JS ném (giá trị của `napi.Outcome`, `signal.reason`) giữ nguyên stack của nó.
 
 ```zig
 const Progress = napi.ThreadsafeFunction(fn (u32, []const u8) void);
@@ -818,11 +875,13 @@ phần API **ổn định** (quy ước export, bảng ánh xạ kiểu, các ki
 1.4 gồm cả stream, `Typed`, generic class, getter/setter tĩnh; từ 1.5 duplex
 đồng thời, `interface X<T>` chung, delay-load trên Windows -, `addAddon`,
 dynamic host binding, Bun và Deno, WebAssembly (từ 1.5), lệnh CLI) và phần
-**thử nghiệm** (của 1.9: `napi.ReadableStreamReader`, namespace,
-`napi_constructor = false`; kết quả của `ThreadsafeFunction` - `callWait`,
-`start`/`Pending` - vẫn thử nghiệm thêm một bản vì 1.9 đổi cách theo dõi
-thenable; `napi-sys`, API typegen). Từ 1.9 `napi.Outcome`, `napi.Captured`,
-`napi_members`, `napi.External` và `napi.Waker` cho `spawnOnPool` là ổn định.
+**thử nghiệm** (của 1.10: `napi_union`, `napi_members` cho object thường,
+stack của nơi gọi trong lỗi `napi.Async`, `napi.defineClass` /
+`napi.defineProperties` / `napi.Property` / `napi.bind`, `napi_init`;
+`napi-sys`, API typegen). Từ 1.10 `napi.ReadableStreamReader`, namespace,
+`napi_constructor = false` và kết quả của `ThreadsafeFunction` là ổn định; từ
+1.9 `napi.Outcome`, `napi.Captured`, `napi_members` (cho class),
+`napi.External` và `napi.Waker` cho `spawnOnPool`.
 Từ 1.6 `napi.Poll`/`napi.Waker` của duplex đồng thời và target wasm trong
 CLI (đóng gói `.wasm`) là ổn định; từ 1.7 cả `napi.Poll` cho
 `AsyncIterator`/`Sink` và `close` chờ; từ 1.8 `napi.Poll` cho `napi.Async`
@@ -877,6 +936,16 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Đã xong trong 1.10: union có tag tuỳ chọn và field phẳng (`napi_union`);
+`napi_members` cho object thường (đổi tên, writable/enumerable/configurable);
+lỗi của `napi.Async` mang stack của nơi gọi (tắt được bằng
+`napi_async_stack_traces = false`); class và thuộc tính định nghĩa lúc chạy
+từ hàm gắn dữ liệu (`napi.defineClass`, `napi.defineProperties`,
+`napi.bind`); hook `napi_init` để thêm export; `napi.ReadableStreamReader`,
+namespace, `napi_constructor = false` và kết quả `ThreadsafeFunction` lên
+mức ổn định. Bộ test của napi-rs qua từ 193 lên 209 test và không còn khoảng
+trống nào (10 trước đó).
 
 Đã xong trong 1.9: đọc một `ReadableStream` của JS từ Zig
 (`napi.ReadableStreamReader(T)`: `next` với `napi.Waker` trong task `Async`,
@@ -940,15 +1009,11 @@ WebAssembly, test trên trình duyệt, `AsyncIterator` / `Symbol` / `WeakRef` /
 
 Tiếp theo:
 
-- Đưa phần mới của 1.9 (`napi.ReadableStreamReader`, namespace,
-  `napi_constructor`) và kết quả `ThreadsafeFunction` lên mức ổn định sau một
-  chu kỳ release CI xanh.
-- Các khoảng trống còn lại mà bộ test napi-rs tìm ra (xem
-  [examples/napi-rs-compat](examples/napi-rs-compat/README.md)): class/accessor
-  định nghĩa lúc chạy từ closure; union có tag phẳng với tên tag tuỳ chọn; stack
-  của nơi gọi trong lỗi async; hook thêm giá trị vào exports; thuộc tính từng
-  member cho object thường (không phải class); tạo `ReadableStream` từ Zig mà
-  không qua `AsyncIterator`; generator class, type tag, strict mode, nhiều env.
+- Đưa phần mới của 1.10 lên mức ổn định sau một chu kỳ release CI xanh.
+- Phần còn lại của bộ test napi-rs chưa được port (xem
+  [examples/napi-rs-compat](examples/napi-rs-compat/README.md)): tạo
+  `ReadableStream` của JS từ Zig (hôm nay: `AsyncIterator` + `ReadableStream.from`),
+  generator class, strict mode, nhiều env, settle của `AsyncTask`.
 - Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
   một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
 - Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
@@ -969,7 +1034,10 @@ reflects over the root file's `pub` declarations at comptime:
 - **structs with pub fns** become classes (`init` -> constructor, fields ->
   accessors, `deinit` -> finalizer),
 - **plain structs / enums / tagged unions** become objects, string unions and
-  discriminated unions,
+  discriminated unions (1.10: `napi_union = .{ .tag = "kind", .flatten =
+  true }` picks the tag property and puts the payload's fields next to it;
+  `napi_members` renames a plain struct's fields and sets their
+  attributes),
 - **`napi.Async(T)`** runs work on the libuv pool and returns a `Promise<T>`
   (cancellable with an `AbortSignal`); **`napi.ThreadsafeFunction`** calls JS
   from any thread; **`napi.Promise` / `napi.Deferred`** work with JS promises
@@ -1009,7 +1077,14 @@ reflects over the root file's `pub` declarations at comptime:
   strong references (`napi.Reference`), and generic classes: each exported
   instantiation of a type function (`pub const IntStack = Stack(i32);`) is
   a concrete class of that name, and the `.d.ts` adds the
-  `interface Stack<T>` they all implement,
+  `interface Stack<T>` they all implement; classes whose members are only
+  known at run time come from `napi.defineClass` / `napi.defineProperties`
+  with `napi.Property` lists whose functions can be bound to data
+  (`napi.bind`, released with the env) - closures, the Zig way (1.10),
+- a rejected `napi.Async` promise carries the stack of the call that
+  started the task (1.10; `napi_async_stack_traces = false` saves the
+  capture), and `pub fn napi_init(env, exports)` adds exports a
+  declaration cannot name (1.10),
 - `napi.Typed(T, "ts type")` gives any value - above all a raw
   `napi.Value` - a TypeScript type of your choosing.
 
@@ -1017,7 +1092,7 @@ Quick start:
 
 ```sh
 npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
-zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.9.0
+zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.10.0
 npm install && npm run build && npm test
 ```
 
@@ -1083,7 +1158,14 @@ are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.9: reading a JS `ReadableStream` from Zig
+**Roadmap.** Done in 1.10: tagged unions with a custom tag and flattened
+payload fields (`napi_union`); `napi_members` for plain objects (renames,
+writable / enumerable / configurable); async rejections with the caller's
+stack; classes and properties defined at run time from bound functions
+(`napi.defineClass`, `napi.defineProperties`, `napi.bind`); a `napi_init`
+hook; `napi.ReadableStreamReader`, namespaces, factory-only classes and
+thread-safe function results are stable. napi-rs's tests now pass 209
+(from 193), with no gap left (from 10). Done in 1.9: reading a JS `ReadableStream` from Zig
 (`napi.ReadableStreamReader(T)`: `next` with a waker in an `Async` task,
 `cancel` / `cancelNow`, the stream's error as itself); namespaces
 (`napi_namespace`, callable ones too, `export declare namespace` in the
@@ -1129,15 +1211,12 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `interface Stack<T>` for the instantiations of a generic class. Done in
 1.3: Bun and Deno, writable and duplex streams, read-ahead for
 `AsyncIterator`, Firefox and WebKit browser tests, `napi.spawnOnPool`,
-`napi.Typed`, generic classes, static accessors. Next: promote the 1.9
-additions (and thread-safe function results) after a release of green CI;
-the remaining gaps the napi-rs suite found (see
-[its README](examples/napi-rs-compat/README.md)): classes and accessors
-defined at run time from closures, flattened tagged unions with a custom
-tag, the caller's stack in async errors, a module-exports hook,
-per-member attributes for plain objects, creating a `ReadableStream`
-directly from Zig; porting more of its suites (generator classes, type
-tags, strict mode, multiple envs); bundler tests
+`napi.Typed`, generic classes, static accessors. Next: promote the 1.10
+additions after a release of green CI; port the rest of the napi-rs suite
+(see [its README](examples/napi-rs-compat/README.md)): creating a JS
+`ReadableStream` from Zig (today: an `AsyncIterator` and
+`ReadableStream.from`), generator classes, strict mode, multiple envs,
+`AsyncTask` settle modes; bundler tests
 (Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
 esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
 need not write the waker bookkeeping.

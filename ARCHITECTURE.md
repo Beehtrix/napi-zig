@@ -50,7 +50,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `core/naming.zig` | Comptime `snake_case` -> `camelCase`, shared by the runtime binding and typegen. |
 | `core/wasm_heap.zig` | Thread-safe allocator for threaded WebAssembly (the standard library has none). |
 | **`src/convert/`** | |
-| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. |
+| `convert/convert.zig` | The conversion engine: `fromJs(T, env, value, arena)`, `toJs(env, value)`, `problem(T, dir, Root)`. Pure comptime dispatch on `@typeInfo`. `unionLayout` (`napi_union`: tag name, flattening) and `objectField` (a plain struct's keys and attributes from `napi_members`) (1.10), shared with typegen. |
 | **`src/types/`** | **Wrapper types with custom conversions (`fromNapi` / `toNapi` hooks).** |
 | `types/buffer.zig` | `Buffer`, `OwnedBuffer`, `ArrayBuffer`, `TypedArray(T)`, `Bytes` (owned, copied into the arena). |
 | `types/typed.zig` | `Typed(T, ts)`: `T`'s conversion with a TypeScript spelling of your choice. |
@@ -61,7 +61,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `types/external.zig` | `External(T)`: a heap value behind a Node-API external, type-tagged with `T` (1.8). |
 | `types/captured.zig` | `Captured` (any JS value held by a reference, sendable to other threads, released from any thread through a per-env queue) and `Outcome(T)` (returned or threw; rethrows as a result) (1.8). |
 | **`src/async/`** | |
-| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. |
+| `async/work.zig` | `Async(T)`: a task off the JS thread, surfaced as a `Promise<T>`; `AbortSignal` / `CancelToken`; a work function that returns `napi.Poll` is parked and run again when woken (per-env pool of wakers). libuv pool natively, napi-zig's own pool on threaded wasm. A task records the caller's stack as it starts and gives it to a frameless rejection (1.10). |
 | `async/promise.zig` | `Promise(T)` (adopt and react to JS promises) and `Deferred(T)` (settle one by hand). |
 | `async/threadsafe_function.zig` | `ThreadsafeFunction(Signature)`: call a JS callback from any thread; arguments are deep-copied per call (`napi_sendable` handles and error values pass as they are). A call may carry a reply (1.8): the JS thread converts the result (awaiting a returned thenable) or captures the exception, and the caller waits on an event or polls with a `Waker` (`callWait`, `start` -> `Pending`). |
 | `async/thread.zig` | `spawnDetached`: fire-and-forget threads that are also safe on wasi-threads; `spawnOnPool`: a fire-and-forget job on the `Async` pool (one that takes a `Waker` is an `Async(void)` task that polls, 1.8). |
@@ -72,9 +72,10 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `async/step.zig` | Internal: a pool step whose outcome native code handles on the JS thread (`Async.startNative`), and `Held`, a reference to any JS value. |
 | `async/wasm_pool.zig` | The bounded thread pool `Async` uses on threaded WebAssembly (queue + futex on wasm atomics). |
 | **`src/binding/`** | |
-| `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `validate` for named compile errors. |
+| `binding/function.zig` | `callback(fn, Self)` turns a Zig function or method into a `napi_callback`: argument decoding, injected parameters, the per-call allocator, error union -> JS exception. `boundCallback(fn, Self, Bound)` (1.10): the same with a first parameter taken from the callback's data pointer. `validate` for named compile errors. |
 | `binding/class.zig` | `Class(T)`: struct -> JS class (`init`, methods, field, `napi_accessors` and `napi_static_accessors` properties, `napi_extends`, `deinit`), named after its export (`defineIn`); `napi_members` (1.8) re-keys members (well-known / `Symbol.for` symbols, other names) and sets their attributes. `Reference(T)`. |
-| `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl; a `napi_namespace` struct (1.9) is registered the same way into a nested object (or function). |
+| `binding/module.zig` | `module(Root)`: exports `napi_register_module_v1` and registers every pub decl; a `napi_namespace` struct (1.9) is registered the same way into a nested object (or function); then the root's `napi_init(env, exports)`, if any (1.10). |
+| `binding/property.zig` | Run-time classes and properties (1.10): `Property` (method, accessor, value; string or symbol key; attributes), `defineClass`, `defineProperties`, and `bind` (data owned by the env, released by a cleanup hook) for functions bound to data - `function.zig`'s callbacks with a bound first parameter read from the Node-API data pointer. |
 | **`src/typegen/`** | |
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
@@ -345,6 +346,35 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     recurse with the namespace as the scope; types are named from the
     root, qualified with their namespace path, so a signature in one
     namespace can name a class of another.
+26. **A union's layout is declared, its payloads reuse struct conversion
+    (1.10).** `napi_union` only names the tag property and whether the
+    payload is flattened; a flattened payload is converted by the same
+    code as any plain struct (defaults, optionals, `napi_members`), so the
+    layouts cannot drift apart, and typegen reads the same `unionLayout`.
+    A payload field that would overwrite the tag is a compile error rather
+    than a silent loss.
+27. **Plain objects pay for attributes only when they have them (1.10).**
+    `napi_members` on a plain struct turns its conversion into one
+    `napi_define_properties` (descriptors with values); without attributes
+    it stays a sequence of assignments, the cheaper path for the common
+    case.
+28. **Async stacks are captured eagerly, formatted lazily (1.10).** A task
+    settles from the event loop with no JS on the stack, so the call site
+    must be recorded when the task starts: an `Error` whose frames the
+    engine captures then (structured, unformatted). Its `stack` is read
+    only for a rejection that has no frames of its own. Capturing the
+    frames is the cost (about 4.5 us per task on V8; creating the `Error`
+    natively or through `Error.captureStackTrace` measured the same), so a
+    root can turn it off. Under emnapi every error has frames (it makes
+    them in JS), so there only napi-zig's own Zig-error rejections get the
+    caller's.
+29. **Run-time closures are data owned by the env (1.10).** A Node-API
+    property has one data pointer and no finalizer of its own, and a
+    method or accessor taken off a prototype can outlive its class, so data
+    bound to run-time properties (`napi.bind`) lives until env teardown (a
+    cleanup hook releases it), not until GC; one value may back any
+    number of properties and classes and is released once. A bound
+    function's first parameter is that data, the way a method's is `self`.
 
 ## Lifetimes
 
@@ -362,6 +392,7 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `ThreadsafeFunction` call result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit`; the reply itself until both the caller and the JS side are done with it |
 | `napi.ReadableStreamReader(T)` | every handle (the parameter and each `share()`) has been `deinit`ed - a handle handed to `napi.Async(...).spawn` when the task ends - and its thread-safe functions finalized (at the latest at env teardown); the JS stream stays locked |
 | `napi.External(T)` value | the external is garbage collected (`T.deinit` then runs); one made by `init` and never returned: `deinit(env)` |
+| Data bound with `napi.bind` (1.10) | its env is torn down (`D.deinit` then runs once) |
 
 ## Type mapping
 
@@ -376,10 +407,10 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `[N]T` | `[T, T, ...]` (length checked) |
 | tuple `struct { A, B }` | `[A, B]` |
 | `?T` | `T \| null` (also accepts `undefined`) |
-| plain `struct` | object / `interface` (fields with defaults are optional) |
+| plain `struct` | object / `interface` (fields with defaults are optional; `napi_members` renames fields and sets their attributes, 1.10) |
 | `struct` with pub fns | class |
 | `enum` | string union `'a' \| 'b'` |
-| `union(enum)` | `{ type: 'a', value: A } \| ...` |
+| `union(enum)` | `{ type: 'a', value: A } \| ...`; with `napi_union = .{ .tag = "kind", .flatten = true }` (1.10) `{ kind: 'a', ...fields of A } \| ...` (payloads: plain structs or `void`) |
 | `napi.Buffer` / `napi.ArrayBuffer` / `napi.TypedArray(T)` | `Buffer` / `ArrayBuffer` / `Float64Array`... |
 | `napi.OwnedBuffer` | `Buffer` (zero-copy result) |
 | `napi.Date` | `Date` |
