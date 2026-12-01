@@ -1141,6 +1141,15 @@ fn renderDoc(
 pub const marker_begin = "\x00napi-zig:typegen:begin\x01";
 pub const marker_end = "\x01napi-zig:typegen:end\x00";
 
+/// Present in the object file when the root calls `napi.module(@This())`
+/// (#24).
+pub const module_marker = module.module_marker;
+
+/// Whether the object file's root registers itself with `napi.module`.
+pub fn registersModule(bytes: []const u8) bool {
+    return std.mem.indexOf(u8, bytes, module_marker) != null;
+}
+
 /// The model of `Root` as JSON, at comptime.
 pub fn encode(comptime Root: type) []const u8 {
     comptime {

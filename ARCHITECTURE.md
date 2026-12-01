@@ -83,7 +83,7 @@ function wrapping asks `async/work.zig` whether a return type is a task.)
 | `typegen/typegen.zig` | `describe(Root)`: comptime model of the exports, built from the same predicates the runtime uses. `render`: prints it as `.d.ts`. |
 | `typegen/source.zig` | `SourceInfo`: parameter names and doc comments recovered from the addon source with `std.zig.Ast`. |
 | `typegen/embed.zig` | Root of an object file compiled **for the target** that contains nothing but the model, as JSON between two markers. |
-| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations. |
+| `typegen/main.zig` | Host executable run by the build: `typegen <out.d.ts> <model.o> [root.zig]` reads the model out of the object file and prints the declarations; it fails the build when the root does not call `napi.module` (#24). |
 | **Roots** | |
 | `src/napi.zig` | The public API: re-exports of everything above. |
 | `src/wasm_threads_root.zig` | Root file placed in front of an addon in threaded wasm builds (installs the page allocator). |
@@ -168,7 +168,12 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
    (`typegen/embed.zig`: `napi` in typegen mode, nothing exported but one
    constant), and a host tool reads it straight out of the object's bytes.
    Nothing is linked or executed, and since only signatures are inspected,
-   no function body of the addon is analyzed.
+   no function body of the addon is analyzed. The same object tells
+   whether the root calls `napi.module(@This())`, which reflection cannot
+   see: in typegen mode `module` exports a second constant, a marker, and
+   the host tool stops the build with the fix when it is missing (#24) -
+   such an addon would export no entry point, and Node.js would say only
+   "Module did not self-register".
 7. **Multi-env safety.** No mutable globals for JS state: class constructors
    live in per-env instance data, so the addon works in worker threads,
    and an image loaded twice in one thread has two sets of classes. Type

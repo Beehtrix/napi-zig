@@ -39,6 +39,14 @@ what the version number covers.
   is converted, with `RangeError: invalid date` (also for `?napi.Date`;
   nested values name their path), so a `Date` from JS always has a time.
   `Date.isValid()` and `Date.max_ms` are new, for dates made in Zig.
+- **A root file without `napi.module(@This())` built an addon Node.js
+  could not load** (#24), with nothing but `Module did not
+  self-register` to go on. The `.d.ts` step now stops the build: `error:
+  napi-zig: src/lib.zig does not register the addon: add comptime {
+  napi.module(@This()); }`. (`napi.module` leaves a marker in the object
+  file the declarations are read from; an addon built with `.dts = null`
+  is not checked.) `Addon.dts_step` is the step that writes the
+  declarations.
 
 ### Changed
 

@@ -161,12 +161,23 @@ const WasmHeap = struct {
     }
 };
 
+/// What `module` leaves in the typegen object file (see `module`).
+pub const module_marker = "\x00napi-zig:typegen:module\x01";
+const typegen_module_marker: [module_marker.len]u8 = module_marker.*;
+
 /// Registers every pub decl of `Root` as a Node.js addon. Call it once from
 /// the addon's root file:
 ///
 ///     comptime { napi.module(@This()); }
 pub fn module(comptime Root: type) void {
-    if (config.typegen) return;
+    if (config.typegen) {
+        // The object file that carries the type model records that the
+        // root registers itself: the `.d.ts` writer stops the build when
+        // it does not (#24), which Node.js would only report as "Module
+        // did not self-register".
+        @export(&typegen_module_marker, .{ .name = "napi_zig_typegen_module" });
+        return;
+    }
 
     const Registration = struct {
         fn register(raw_env: c.napi_env, exports: c.napi_value) callconv(.c) c.napi_value {

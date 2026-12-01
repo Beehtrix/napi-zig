@@ -95,7 +95,10 @@ comptime {
 ```
 
 Every `pub` declaration is exported; the `comptime` block at the end is what
-registers them.
+registers them. Without it the build stops with `error: napi-zig: src/lib.zig
+does not register the addon: add comptime { napi.module(@This()); }` - the
+addon would export nothing, and Node.js would only say "Module did not
+self-register".
 
 ## 3. Build
 

@@ -47,7 +47,7 @@ above it in this tree (see "Layers" in ARCHITECTURE.md).
 | Command | What it runs |
 | --- | --- |
 | `zig build test` | all of the rows below except the CLI |
-| `zig build test-unit` | Zig unit tests (`test` blocks in `src/`), `tests/compile_errors/` (addons that must fail to compile with a specific message), and `tests/pe_imports/` (addons cross-compiled for Windows must import nothing from `node.exe`) |
+| `zig build test-unit` | Zig unit tests (`test` blocks in `src/`), `tests/compile_errors/` (addons that must fail to compile with a specific message), `tests/build_errors/` (addons whose build must stop at a later step, such as the `.d.ts` writer, with a specific message), and `tests/pe_imports/` (addons cross-compiled for Windows must import nothing from `node.exe`) |
 | `zig build test-node` | builds `examples/{basic,class,async,buffer}` and runs their `test/*.test.mjs`; off Windows also against a delay-loaded build (the code path Windows import binding takes) |
 | `zig build test-node-dynamic` | the same examples built with dynamic host binding, plus `examples/electron` |
 | `zig build test-wasm` | `examples/wasm` and `examples/wasm-threads` under emnapi, plus the suites of `basic`, `class`, `buffer` (built for `wasm32-wasi`) and `async` (built for threaded wasm) through the wasm loaders |
@@ -96,6 +96,19 @@ suites also run against WebAssembly builds: a test that cannot hold there
 checks `wasm` from `load.mjs` and says why (load through `wasmLoaderPath`
 in workers and child processes). Features with a compile-time failure mode get
 a fixture in `tests/compile_errors/` and an entry in `build/dev.zig`.
+
+**"Module did not self-register".** Node.js says only this when an addon
+exports no `napi_register_module_v1` - a root file without
+`comptime { napi.module(@This()); }`. Comptime reflection cannot see that
+a `comptime` block is missing, so the build checks it instead: in the
+object file that carries the type model (`src/typegen/embed.zig`),
+`napi.module` leaves a marker (`module_marker` in
+`src/binding/module.zig`), and the `.d.ts` writer
+(`src/typegen/main.zig`) stops the build with the fix when it is absent.
+The check runs with the declarations, so an addon built with `.dts = null`
+is not checked. `tests/build_errors/missing_module.zig` is its fixture
+(the last entry of the compile errors in `build/dev.zig`, with
+`Addon.dts_step`).
 
 **Work on the documentation site.** <https://hunghg255.github.io/napi-zig/>
 is built with [VitePress](https://vitepress.dev) from `website/`, which has

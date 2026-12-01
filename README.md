@@ -54,6 +54,11 @@ comptime {
 }
 ```
 
+Khối `comptime` cuối file là thứ đăng ký các export; thiếu nó, build dừng
+với lỗi chỉ rõ cách sửa (`... does not register the addon: add comptime {
+napi.module(@This()); }`) thay vì để Node.js chỉ báo "Module did not
+self-register".
+
 ```js
 const addon = require('./zig-out/my-addon.node')
 
@@ -1267,6 +1272,10 @@ npx @hunghg255/napi-zig-cli new my-addon && cd my-addon
 zig fetch --save=napi git+https://github.com/hunghg255/napi-zig#v1.13.0
 npm install && npm run build && npm test
 ```
+
+The root file registers its exports with `comptime { napi.module(@This()); }`;
+without it the build stops with that fix (an addon that would only load as
+"Module did not self-register").
 
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
