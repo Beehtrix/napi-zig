@@ -70,6 +70,152 @@ pub const Counter = struct {
     }
 };
 
+// --- strings -------------------------------------------------------------------
+
+/// Byte length of the UTF-8 form of `text`: a string in, a number out.
+pub fn utf8Length(text: []const u8) u32 {
+    return @intCast(text.len);
+}
+
+/// ASCII upper-casing (multi-byte characters pass through unchanged): a
+/// string in, a string of the same length out. Upper-cases the arena copy
+/// the binding made, like the Rust version does with its owned `String`.
+///
+/// The loop is written with `@Vector` for the same reason as `sumBuffer`:
+/// rustc and clang vectorize the scalar loop, Zig 0.17 does not.
+pub fn upperAscii(text: []u8) []u8 {
+    const lanes = comptime std.simd.suggestVectorLength(u8) orelse 16;
+    const Bytes = @Vector(lanes, u8);
+    var i: usize = 0;
+    while (i + lanes <= text.len) : (i += lanes) {
+        const block: Bytes = text[i..][0..lanes].*;
+        const lower = (block >= @as(Bytes, @splat('a'))) & (block <= @as(Bytes, @splat('z')));
+        text[i..][0..lanes].* = @select(u8, lower, block - @as(Bytes, @splat(32)), block);
+    }
+    for (text[i..]) |*byte| byte.* = std.ascii.toUpper(byte.*);
+    return text;
+}
+
+// --- typed arrays --------------------------------------------------------------
+
+/// A plain, ordered sum (no reassociation, so no SIMD on any side).
+pub fn sumFloat64(values: napi.TypedArray(f64)) f64 {
+    var total: f64 = 0;
+    for (values.data) |v| total += v;
+    return total;
+}
+
+// --- class churn ---------------------------------------------------------------
+
+pub const Particle = struct {
+    x: f64,
+    y: f64,
+    z: f64,
+
+    pub fn init(x: f64, y: f64, z: f64) Particle {
+        return .{ .x = x, .y = y, .z = z };
+    }
+};
+
+// --- nested objects ------------------------------------------------------------
+
+pub const Customer = struct { name: []const u8, email: []const u8 };
+pub const LineItem = struct { sku: []const u8, qty: u32, price: f64 };
+pub const Order = struct {
+    id: u32,
+    customer: Customer,
+    items: []const LineItem,
+    tags: []const []const u8,
+};
+pub const Summary = struct { orders: u32, items: u32, total: f64 };
+
+/// Converts an array of nested objects, then reads every field.
+pub fn summarizeOrders(orders: []const Order) Summary {
+    var summary: Summary = .{ .orders = @intCast(orders.len), .items = 0, .total = 0 };
+    for (orders) |order| {
+        for (order.items) |item| {
+            summary.items += item.qty;
+            summary.total += @as(f64, @floatFromInt(item.qty)) * item.price;
+        }
+    }
+    return summary;
+}
+
+/// Builds `count` orders (three items and two tags each) and returns them.
+pub fn makeOrders(alloc: std.mem.Allocator, count: u32) ![]Order {
+    const orders = try alloc.alloc(Order, count);
+    for (orders, 0..) |*order, i| {
+        const items = try alloc.alloc(LineItem, 3);
+        for (items, 0..) |*item, j| item.* = .{
+            .sku = try std.fmt.allocPrint(alloc, "sku-{d}-{d}", .{ i, j }),
+            .qty = @intCast(j + 1),
+            .price = @as(f64, @floatFromInt(i)) + 0.5,
+        };
+        const tags = try alloc.alloc([]const u8, 2);
+        tags[0] = "new";
+        tags[1] = "priority";
+        order.* = .{
+            .id = @intCast(i),
+            .customer = .{
+                .name = try std.fmt.allocPrint(alloc, "customer {d}", .{i}),
+                .email = try std.fmt.allocPrint(alloc, "c{d}@example.com", .{i}),
+            },
+            .items = items,
+            .tags = tags,
+        };
+    }
+    return orders;
+}
+
+// --- async tasks ---------------------------------------------------------------
+
+fn addWork(a: i32, b: i32) i32 {
+    return a +% b;
+}
+
+/// `add` on the thread pool: the cost of a task round trip.
+pub fn addAsync(a: i32, b: i32) napi.Async(i32) {
+    return .spawn(addWork, .{ a, b });
+}
+
+/// `fib` on the thread pool: CPU-bound tasks in parallel.
+pub fn fibAsync(n: u32) napi.Async(u32) {
+    return .spawn(fib, .{n});
+}
+
+// --- thread-safe functions -----------------------------------------------------
+
+const Callback = napi.ThreadsafeFunction(fn (u32) void);
+
+fn callLoop(count: u32, callback: Callback) void {
+    defer callback.release();
+    for (0..count) |i| callback.callBlocking(.{@as(u32, @intCast(i))}) catch return;
+}
+
+/// Calls `callback(0)` ... `callback(count - 1)` from a new native thread.
+pub fn callFromThread(count: u32, callback: Callback) !void {
+    errdefer callback.release();
+    try napi.spawnDetached(callLoop, .{ count, callback });
+}
+
+// --- async iterators -----------------------------------------------------------
+
+const Range = struct {
+    next_value: u32 = 0,
+    limit: u32,
+
+    pub fn next(self: *Range) ?u32 {
+        if (self.next_value == self.limit) return null;
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+};
+
+/// `for await (const n of range(limit))`: each step runs off the JS thread.
+pub fn range(limit: u32) napi.AsyncIterator(Range) {
+    return .{ .state = .{ .limit = limit } };
+}
+
 comptime {
     napi.module(@This());
 }

@@ -5,6 +5,27 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Changed
+
+- **Faster large strings.** A synchronous call's arena now keeps its heap
+  memory (up to 1 MiB per env) for the next call in the same env instead
+  of returning it: the default allocator maps blocks over 32 KiB straight
+  from the OS, so every call with a large string or array argument paid
+  for an `mmap` / `munmap` pair and fresh page faults (a 64 KiB string
+  argument was read about 1.5x slower than by hand-written C, and up to
+  4x slower when ASCII). Strings returned to JS are created the way the
+  engine copies fastest: pure ASCII as Latin-1, and large strings that are
+  mostly not ASCII transcoded to Latin-1 or UTF-16 first (V8 decodes
+  non-ASCII UTF-8 slowly), into a buffer the env keeps (up to 1 MiB). On
+  WebAssembly strings are still created from UTF-8. Invalid UTF-8 is
+  still decoded by the engine (U+FFFD replacements, as before).
+- `bench/`: napi-rs 3, new workloads (async tasks, thread-safe functions,
+  large strings, class churn, nested objects, `Float64Array`, async
+  iterators), median and best of several batches, `--json`, a table
+  generator, and `zig build bench-bun`.
+
 ## [1.12.0]
 
 ### Added

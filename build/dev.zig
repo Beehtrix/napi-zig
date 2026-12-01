@@ -488,15 +488,27 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
     bench_c.linker_allow_shlib_undefined = true;
     if (target.result.os.tag == .windows) bench_c_module.addObjectFile(addon_api.nodeImportLibrary(b, b, target));
 
-    const bench_run = b.addSystemCommand(&.{"node"});
-    bench_run.addFileArg(b.path("bench/run.mjs"));
-    bench_run.addArg("--zig");
-    bench_run.addFileArg(bench_zig.node_file);
-    bench_run.addArg("--c");
-    bench_run.addFileArg(b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node"));
-    bench_run.addArg("--rs-dir");
-    bench_run.addDirectoryArg(b.path("bench/rs"));
-    bench_run.has_side_effects = true;
-    const bench_step = b.step("bench", "Run the benchmarks (build bench/rs with cargo first to include napi-rs)");
-    bench_step.dependOn(&bench_run.step);
+    const bench_c_node = b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node");
+
+    // `zig build bench -- --json results.json --filter Async` passes the
+    // arguments after `--` to the runner.
+    const runners = [_]struct { step: []const u8, description: []const u8, runtime: ?[]const u8 }{
+        .{ .step = "bench", .description = "Run the benchmarks under Node.js (build bench/rs with cargo first to include napi-rs)", .runtime = null },
+        .{ .step = "bench-bun", .description = "Run the benchmarks under Bun (skips if bun is not installed)", .runtime = "bun" },
+    };
+    for (runners) |runner| {
+        const run = b.addSystemCommand(&.{"node"});
+        run.addFileArg(b.path("bench/run.mjs"));
+        run.addArg("--zig");
+        run.addFileArg(bench_zig.node_file);
+        run.addArg("--c");
+        run.addFileArg(bench_c_node);
+        run.addArg("--rs-dir");
+        run.addDirectoryArg(b.path("bench/rs"));
+        run.addArgs(&.{ "--zig-version", @import("builtin").zig_version_string });
+        if (runner.runtime) |runtime| run.addArgs(&.{ "--runtime", runtime });
+        run.addPassthruArgs();
+        run.has_side_effects = true;
+        b.step(runner.step, runner.description).dependOn(&run.step);
+    }
 }
