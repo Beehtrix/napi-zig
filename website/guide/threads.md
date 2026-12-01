@@ -53,6 +53,11 @@ Rules of thumb:
   (`unref()` lets the process exit anyway).
 - `call(args)` queues without waiting; `callBlocking(args)` waits while the
   queue is full. Both fail once the function is closing.
+- A thread may outlive the env the function belongs to - a worker that
+  exits or is terminated. From the next release (#35) a call then fails
+  with `error.Closing` and `release()` does nothing (before, both reached
+  memory the host had freed); stop the thread from a cleanup hook or a
+  `napi.InstanceData(T)` value's `deinit` all the same.
 - Use `napi.spawnDetached(func, args)` rather than
   `std.Thread.spawn(...).detach()`: same thing natively, and safe on
   threaded WebAssembly. For a short job,
@@ -217,6 +222,6 @@ args)` passes the spawn options that also work on threaded WebAssembly.
 
 | Thing | Lives until |
 | --- | --- |
-| `ThreadsafeFunction` | every holder has called `release()` |
+| `ThreadsafeFunction` | every holder has called `release()`, or its env shut down (calls fail with `Closing`) |
 | a call's result (`Pending`) | consumed by `wait` / `poll` (`.ready`) / `deinit` |
-| `napi.Captured` | handed back to JS or `deinit()` |
+| `napi.Captured` | handed back to JS or `deinit()` (any thread, also after its env shut down) |

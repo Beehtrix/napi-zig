@@ -5,6 +5,51 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Added
+
+- **`napi.InstanceData(T)`** (experimental; #35): a value of the addon's
+  own per env - the main thread, each worker; on WebAssembly each
+  instance - so that an addon never needs `napi_set_instance_data`.
+  `get(env)`, `set(env, value)` (replaces, running the old value's
+  `deinit`), `getOrInit(env)` (`T.init(env)` / `T.init()`, else the
+  field defaults) and `take(env)`; each `T` has a slot of its own.
+  `T.deinit(self)` or `deinit(self, env)` runs once at env teardown,
+  newest value first, after other threads' late calls into the env have
+  been stopped and before napi-zig frees its own state.
+
+### Fixed
+
+- **Handles used after their worker was gone reached freed memory**
+  (#35). A `napi.Captured` released - or a `ThreadsafeFunction` called,
+  acquired or released, a `ReadableStreamReader` cancelled, a task's
+  `napi.Waker` woken while its env tore down - from a native thread after
+  the worker that owned it had exited or been terminated called
+  `napi_call_threadsafe_function` on a thread-safe function the host had
+  freed: Node.js aborted in `uv_mutex_lock` (reproduced with a worker
+  that hands a `Captured`, a callback or a stream reader to a global and
+  exits, then a thread that releases it). napi-zig now tracks which envs
+  are alive by their serial: a teardown retires its env (in a cleanup
+  hook, and in the instance data finalizer) before the host frees its
+  thread-safe functions and waits for that env's calls in flight; a late
+  `Captured.deinit` then only frees napi-zig's memory, a call (or
+  `acquire`, or a reader's `cancel`) fails with `error.Closing`,
+  `release` / `abort` do nothing and a wake does not post. A
+  `Captured` handed back to JS in another env than its own now throws an
+  `Error` instead of reading a reference of another env.
+
+### Changed
+
+- **A foreign `napi_set_instance_data` is caught** (#35). napi-zig keeps
+  its per-env state with `napi_set_instance_data`; an addon (or a C
+  library it links) that called it replaced that state, and classes,
+  `Captured` values and wakers misbehaved. Debug and ReleaseSafe builds
+  now panic with an explanation when the env's instance data is not
+  napi-zig's (a magic number checked on lookup); the declaration in
+  `napi-sys` says not to call it, and `napi.InstanceData(T)` is the
+  replacement.
+
 ## [1.13.0]
 
 ### Fixed

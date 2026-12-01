@@ -97,6 +97,13 @@ released; otherwise the value is held until the env shuts down. It is what
 `napi.Outcome(T).threw` carries, so exceptions cross threads unchanged
 ([details](/guide/threads#waiting-for-the-result)).
 
+A `Captured` belongs to the env (thread) it was captured in. Released
+after that env is gone - a worker that exited while a native thread still
+held its value - `deinit()` only frees napi-zig's memory, since the value
+went with the env (from the next release; before, it reached memory the
+host had freed, #35). Handed back to JS in another env, it throws an
+`Error` rather than use a reference that means nothing there.
+
 ## `napi.WeakRef`
 
 A `napi.WeakRef` parameter accepts an object or function *without* keeping

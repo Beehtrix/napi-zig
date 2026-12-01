@@ -815,6 +815,27 @@ tham số được báo kèm đường dẫn tới nó: `lines[1].at.x: expected
 string` (phần tử mảng/tuple `[i]`, field, `napi.Record` `.key`, `napi.Map`
 `["key"]`, tag và `value` của union). Không tốn gì khi chuyển đổi thành công.
 
+**Dữ liệu riêng theo từng env (chưa phát hành, thử nghiệm):**
+`napi.InstanceData(T)` giữ một giá trị `T` của addon cho mỗi env (thread
+chính, mỗi worker) - tạo khi dùng lần đầu, `T.deinit` chạy khi env tắt.
+napi-zig giữ trạng thái của chính nó bằng `napi_set_instance_data`, nên addon
+**không được** gọi hàm đó (kể cả `napi.c.napi_set_instance_data`): nó sẽ ghi
+đè trạng thái của napi-zig (class, `Captured`, waker... hỏng); bản build an
+toàn (Debug, ReleaseSafe) panic kèm giải thích khi phát hiện.
+
+```zig
+const Stats = struct {
+    calls: u32 = 0,
+    pub fn deinit(self: *Stats) void { ... }   // khi env (worker) tắt
+};
+
+pub fn hit(env: napi.Env) !u32 {
+    const stats = try napi.InstanceData(Stats).getOrInit(env);   // get, set, take
+    stats.calls += 1;
+    return stats.calls;
+}
+```
+
 Kiểu riêng có thể tự định nghĩa cách chuyển đổi bằng `fromNapi` / `toNapi` /
 `napi_ts` (xem [ARCHITECTURE.md](ARCHITECTURE.md)). Toàn bộ C ABI có ở `napi.c`.
 
@@ -1043,6 +1064,9 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 - `ThreadsafeFunction.callWait`/`Pending.wait` chặn thread gọi: đừng gọi trên thread JS, và
   một Promise không bao giờ settle sẽ giữ thread đó mãi (dùng `timedWait` hoặc `poll`).
   `napi.Captured` phải được trả về JS hoặc `deinit` (nếu không, giá trị bị giữ tới khi env tắt).
+  Dùng `napi.Captured`, `ThreadsafeFunction` hay waker của task sau khi env của nó đã tắt
+  (worker đã thoát) là an toàn (chưa phát hành, #35): `deinit`/`release` chỉ giải phóng bộ
+  nhớ của napi-zig, lời gọi trả `error.Closing`.
 - Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
   thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
   `new Worker(new URL(...))`, nên bản threads cần bundler có hỗ trợ). WASI trên trình duyệt chỉ
@@ -1057,6 +1081,11 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   lớn nên viết bằng `@Vector` (xem `examples/buffer`, nhanh hơn ~6 lần).
 
 ## Lộ trình
+
+Chưa phát hành: `napi.InstanceData(T)` - dữ liệu riêng của addon theo từng env,
+thay cho `napi_set_instance_data` (thử nghiệm); `napi.Captured`,
+`ThreadsafeFunction`, `ReadableStreamReader` và waker dùng sau khi worker đã
+thoát không còn chạm vào bộ nhớ đã giải phóng (#35).
 
 Đã xong trong 1.13: kết quả của task `napi.Async` bị abort sau khi hàm work
 chạy xong được giải phóng thay vì rò rỉ (#29); type tag của `napi.External`,
@@ -1332,13 +1361,23 @@ Deno defines every class method as writable whatever `napi_members` says,
 and `Symbol.for` keys cannot be named in the `.d.ts`; waiting for a
 thread-safe function's result blocks the calling thread (never wait on the
 JS thread; use `timedWait` or `poll` when the promise may never settle),
-and a `napi.Captured` must be handed back to JS or released;
+and a `napi.Captured` must be handed back to JS or released (from the
+next release it, a thread-safe function or a task's waker may also be used
+after its worker has exited: `deinit` / `release` then only free
+napi-zig's memory and calls fail with `error.Closing`, #35); an addon
+must not call `napi_set_instance_data`, where napi-zig keeps its per-env
+state - `napi.InstanceData(T)` (unreleased, experimental) is a typed
+per-env slot of its own, released with the env;
 on WebAssembly single-threaded builds have no threads, buffer arguments
 are copies (written back when the call returns), Node-API errors name only
 the status, and each load is a separate instance (see
 [docs/API.md](docs/API.md#webassembly)).
 
-**Roadmap.** Done in 1.13: the result of a `napi.Async` task whose signal
+**Roadmap.** Unreleased: `napi.InstanceData(T)`, a per-env value of the
+addon's own instead of `napi_set_instance_data` (experimental); a
+`napi.Captured`, thread-safe function, `ReadableStreamReader` or waker
+used after its worker has exited no longer touches freed memory (#35).
+Done in 1.13: the result of a `napi.Async` task whose signal
 aborts after the work ran is released instead of leaked (#29); the type
 tags of `napi.External`, iterators, streams and classes include the
 addon's name, so two napi-zig addons refuse each other's handles even for
