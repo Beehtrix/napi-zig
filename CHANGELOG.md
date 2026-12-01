@@ -74,6 +74,20 @@ what the version number covers.
 
 ### Changed
 
+- **An `AsyncIterator` runs `deinit` once its iteration is over**, not
+  when its JS object is collected: after `return()` (a `break` out of
+  `for await`, a `ReadableStream`'s cancel), the end, an error or a
+  `throw()` that ends it, as soon as no step is in flight (a step in
+  flight at `return()`: when it finishes). Bun scans the stack
+  conservatively, so an iterator left by `break` could stay reachable
+  for good, and with it what its value held: a `napi.Channel` receiver
+  whose producer threads then blocked in `sendWait` forever (seen as a
+  flaky leak check on macOS). Items already read ahead are still handed
+  out, later calls answer `{ done: true }` without the value, and the
+  waker stays valid until `deinit` returns as before. An iterator dropped
+  before its end is still released on collection. Async generator
+  classes are unchanged: their value is the instance's.
+
 - **Generator classes are stable** (`napi_iterator`, 1.12): 1.13 changed
   the async flavour's prototype, 1.14 left them alone, and their suites
   passed on every system, runtime and browser. Only `napi_extends` with

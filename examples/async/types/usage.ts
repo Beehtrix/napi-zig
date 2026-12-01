@@ -63,6 +63,10 @@ export async function consume(): Promise<number[]> {
 // @ts-expect-error items are numbers
 export const wrongItems: AsyncIterableIterator<string> = addon.squares(3)
 
+// deinit once the iteration is over (1.15)
+export const probed: AsyncIterableIterator<number> = addon.probe(3, null, null, 1)
+export const probedStream: ReadableStream<number> = addon.probeStream(3)
+export const probeDeinits: number = addon.probeDeinits()
 // Read-ahead
 export const counted: AsyncIterableIterator<number> = addon.countTo(10, 4)
 // A ReadableStream made in Zig (napi.ReadableStream, 1.11)
@@ -154,6 +158,7 @@ export async function readTicks(): Promise<addon.Tick[]> {
   for await (const tick of addon.ticks(3, 2, 1)) seen.push(tick)
   return seen
 }
+export const tickProducers: number = addon.tickProducers()
 const mailbox = new addon.Mailbox(2)
 mailbox.send('a')
 export const sentLater: Promise<void> = mailbox.sendLater('b')

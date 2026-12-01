@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, collectUntil, eventually, gc, runtime } from '../load.mjs'
+import { addon, collectUntil, eventually, gc, runtime, wasm } from '../load.mjs'
 
 const turns = (n) => new Promise((resolve) => setTimeout(resolve, n))
 
@@ -116,16 +116,40 @@ describe('napi.Channel', () => {
   })
 
   test('a reader that goes away stops the producers and frees the channel', async () => {
-    // (Threaded wasm frees a finished detached thread's stack when it
-    // starts the next thread: as many producers first.)
+    // (A first run, so that what stays for good is in the baseline.)
     for await (const _ of addon.ticks(1, 2, 2));
-    const before = await quiet()
-    await (async () => {
-      // The producers block, the channel full; leaving the loop drops
-      // the reader once it is collected, and their sends fail.
-      for await (const tick of addon.ticks(1000, 2, 2)) if (tick.n === 1) break
-    })()
-    await assertReleased(before)
+    await eventually(() => addon.tickProducers() === 0, 'the warm-up producers to finish')
+    // No collection of the iterators is needed, nor relied on (Bun's
+    // conservative stack scan may keep one for long): both stay
+    // referenced. `quiet` only lets other garbage settle.
+    const measure = async () => {
+      const before = await quiet()
+      // What an iterator that has ended costs while it is still
+      // referenced: its own box, nothing of its channel.
+      const ended = addon.ticks(1, 2, 2)
+      for await (const _ of ended);
+      await eventually(() => addon.tickProducers() === 0, 'the producers to finish')
+      const middle = await quiet()
+      // The producers block, the channel full; leaving the loop ends the
+      // iteration, which releases the reader at once, and their sends fail.
+      const it = addon.ticks(1000, 2, 2)
+      for await (const tick of it) if (tick.n === 1) break
+      await within(eventually(() => addon.tickProducers() === 0, 'the producers to stop'), 10_000, 'stopping the producers')
+      const after = await quiet()
+      assert.ok(ended && it)
+      return { one: middle - before, other: after - middle }
+    }
+    // (Threaded wasm allocates its pool's workers and the stacks of
+    // detached threads, reaped lazily, from the same allocator: there
+    // the count also moves with them.)
+    if (wasm) return void await measure()
+    let costs = await measure()
+    // Bun runs every file in one process, where other files' garbage may
+    // still be finalized meanwhile and lower either count: there a
+    // measurement may be repeated, and the count may only fall.
+    for (let attempt = 0; runtime === 'bun' && costs.other > costs.one && attempt < 5; attempt++) costs = await measure()
+    const ok = runtime === 'bun' ? costs.other <= costs.one : costs.other === costs.one
+    assert.ok(ok, `live allocations of an iterator left with break: ${costs.other}, of one that ended: ${costs.one}`)
   })
 
   test('send, Full, sendLater waiting for room, close', async () => {

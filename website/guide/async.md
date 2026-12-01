@@ -222,7 +222,8 @@ waits as a step (`pollSend(waker, value)`); the receiver's `next` has the
 shape of a polling `AsyncIterator` step, so the receiver *is* an async
 iterator - no code of your own. The iteration ends when the last sender
 handle is `deinit`ed (or on `close()`), and sends fail with `Closed` once
-the receiver is gone.
+the receiver is gone - from 1.15 as soon as the iteration ends (a `break`
+out of the `for await` included), not when the iterator is collected.
 
 ```zig
 pub const Tick = struct { n: u32, label: []const u8 };

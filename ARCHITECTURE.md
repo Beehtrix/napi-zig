@@ -436,7 +436,14 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     holds the source, the controller and so the stream, for as long as the
     step can settle it. Once the stream closes, errors or is cancelled the
     source drops its iterator, so `deinit` does not wait for the stream
-    object to go.
+    object to go - and from 1.15 not for the iterator either: an owned
+    iterator runs `deinit` as soon as its iteration is over and no step
+    uses the value. A collector that scans the stack conservatively
+    (Bun's) may keep an abandoned iterator for good, and whatever its
+    value holds with it - a channel receiver whose producer threads then
+    block forever. The box (and the waker's hub in it) stays until the
+    JS object goes, so a late wake still lands on live memory, and a
+    later `next()` / `return()` answers `done` from the box alone.
 31. **A generator is a class with hooks, its state in the box (1.12;
     stable from 1.15).**
     `napi.Iterator` makes a fresh JS object around a Zig value; a generator
@@ -549,7 +556,8 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | Class instance (`*T`) | the JS object is garbage collected (`deinit` is then called) |
 | `ThreadsafeFunction` | every holder has called `release()`, or its env is torn down (then a call fails with `Closing` and `release()` does nothing; 1.14, #35) |
-| `AsyncIterator` / `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle (an async iterator's parked step only while a `next()` waits for it) |
+| `AsyncIterator` / `ReadableStream` state | the iteration is over - `return()` (a `break`, a stream's cancel), the end, an error, a `throw()` that ends it - and no step is in flight, or else its JS object is collected and no step is in flight (`deinit` then runs on the JS thread; from 1.15 - before, only on collection); a step in flight - or parked on a `Waker` - holds the iterator (a parked step only while a `next()` waits for it). An async generator class's value is the instance's (class instance row) |
+| `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` then runs on the JS thread); a step in flight - or parked on a `Waker` - holds the side it will settle |
 | `napi.Waker` | the stream's `deinit` returns; an `Async` task's: the process (a wake after the task settled, or after its env's teardown, is ignored - from 1.14 also one racing with the teardown) |
 | Stream chunk (`write`'s argument, e.g. `napi.Bytes`) | the write step is over |
 | `napi.Ref` | `deinit(env)` |

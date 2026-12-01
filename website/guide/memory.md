@@ -123,7 +123,8 @@ they find a pointer napi-zig did not store; use `napi.InstanceData(T)`.
 | `napi.Value`, `napi.Function`, `Buffer.data` (borrowed JS memory) | the current native call returns |
 | class instance (`*T`) | its JS object is collected (`deinit` runs) |
 | `napi.External(T)` value | the external is collected (`T.deinit` runs); in the result of an `Async` task aborted after its work ran: when the task settles (1.13) |
-| `AsyncIterator` / `Sink` / `Duplex` / `ReadableStream` state | its JS objects are collected and no step is in flight (`deinit` runs on the JS thread) |
+| `AsyncIterator` / `ReadableStream` state | the iteration is over (`return()` or `break`, a cancel, the end, an error) and no step is in flight, or else its JS object is collected (`deinit` runs on the JS thread; from 1.15 - before, only on collection) |
+| `Sink` / `Duplex` state | its JS objects are collected and no step is in flight (`deinit` runs on the JS thread) |
 | `ThreadsafeFunction` | every holder called `release()`, or its env shut down (calls then fail with `error.Closing`, `release()` does nothing) |
 | `napi.Captured` | handed back to JS, or `deinit()` (any thread, also after its env shut down) |
 | `napi.Ref` | `deinit(env)` |

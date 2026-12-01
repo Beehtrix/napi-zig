@@ -757,6 +757,71 @@ pub fn liveAsyncIterators() i32 {
     return live_async_iterators.load(.monotonic);
 }
 
+// --- when deinit runs (1.15) ------------------------------------------------------
+
+var probe_deinits = std.atomic.Value(u32).init(0);
+/// A `Probe` step is running and waits for `releaseProbe`.
+var probe_held = std.atomic.Value(bool).init(false);
+var probe_release = std.atomic.Value(bool).init(false);
+
+const Probe = struct {
+    next_value: u32 = 0,
+    limit: u32,
+    /// `next` fails here (null: never).
+    fail_at: ?u32,
+    /// `next` waits for `releaseProbe` before producing this value.
+    hold_at: ?u32,
+    /// Cleared by `deinit`: a step after it would see it.
+    alive: bool = true,
+
+    pub fn next(self: *Probe) !?u32 {
+        if (!self.alive) @panic("Probe.next after deinit");
+        if (self.hold_at == self.next_value) {
+            probe_held.store(true, .release);
+            while (!probe_release.load(.acquire)) std.atomic.spinLoopHint();
+            probe_release.store(false, .monotonic);
+            probe_held.store(false, .release);
+        }
+        if (self.fail_at == self.next_value) return error.ProbeFailed;
+        if (self.next_value == self.limit) return null;
+        defer self.next_value += 1;
+        return self.next_value;
+    }
+
+    pub fn deinit(self: *Probe) void {
+        if (!self.alive) @panic("Probe.deinit twice");
+        self.alive = false;
+        _ = probe_deinits.fetchAdd(1, .monotonic);
+    }
+};
+
+/// Counts to `limit`, failing at `fail_at` and pausing before `hold_at`
+/// until `releaseProbe()`; reads `read_ahead` ahead. Counts its `deinit`s
+/// in `probeDeinits`.
+pub fn probe(limit: u32, fail_at: ?u32, hold_at: ?u32, read_ahead: ?u32) napi.AsyncIterator(Probe) {
+    return .{ .state = .{ .limit = limit, .fail_at = fail_at, .hold_at = hold_at }, .read_ahead = read_ahead orelse 0 };
+}
+
+/// `probe` as a `ReadableStream`.
+pub fn probeStream(limit: u32, high_water_mark: ?u32) napi.ReadableStream(Probe) {
+    return .{ .state = .{ .limit = limit, .fail_at = null, .hold_at = null }, .high_water_mark = high_water_mark orelse 1 };
+}
+
+/// How many `Probe`s have run `deinit`.
+pub fn probeDeinits() u32 {
+    return probe_deinits.load(.monotonic);
+}
+
+/// Whether a `Probe` step waits for `releaseProbe`.
+pub fn probeHeld() bool {
+    return probe_held.load(.acquire);
+}
+
+/// Lets the waiting `Probe` step go on.
+pub fn releaseProbe() void {
+    probe_release.store(true, .release);
+}
+
 // --- read-ahead -----------------------------------------------------------------
 
 var counted = std.atomic.Value(u32).init(0);
@@ -1839,7 +1904,12 @@ const Ticks = napi.Channel(Tick);
 /// Ticks sent so far (what the tests watch the backpressure with).
 var ticks_sent = std.atomic.Value(u32).init(0);
 
+/// Producer threads still running (each counts itself out once its
+/// handle is released).
+var tick_producers = std.atomic.Value(u32).init(0);
+
 fn tickThread(out: Ticks, from: u32, count: u32, producer: u32) void {
+    defer _ = tick_producers.fetchSub(1, .monotonic);
     defer out.deinit();
     var buf: [32]u8 = undefined;
     for (from..from + count) |i| {
@@ -1862,6 +1932,8 @@ pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ti
     for (0..producers orelse 1) |p| {
         const sender = out.share();
         errdefer sender.deinit();
+        _ = tick_producers.fetchAdd(1, .monotonic);
+        errdefer _ = tick_producers.fetchSub(1, .monotonic);
         try napi.spawnDetached(tickThread, .{ sender, @as(u32, @intCast(p)) * count, count, @as(u32, @intCast(p)) });
     }
     return .{ .state = receiver };
@@ -1870,6 +1942,11 @@ pub fn ticks(count: u32, capacity: ?u32, producers: ?u32) !napi.AsyncIterator(Ti
 /// How many ticks the producers have sent (and resets the count).
 pub fn ticksSent() u32 {
     return ticks_sent.swap(0, .monotonic);
+}
+
+/// How many `ticks` producer threads are still running.
+pub fn tickProducers() u32 {
+    return tick_producers.load(.monotonic);
 }
 
 const Letters = napi.Channel([]const u8);

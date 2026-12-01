@@ -776,6 +776,7 @@ describe('AsyncIterator whose steps wait without a thread (napi.Poll)', () => {
   test('a step waits for a push, from JS or from another thread', async () => {
     const feed = new addon.Feed()
     const it = feed.reader()
+    assert.throws(() => feed.reader(), { code: 'AlreadyReading' })
     const base = addon.feedWaitingReads()
     const first = it.next()
     await eventually(() => addon.feedWaitingReads() === base + 1, 'the read is parked')
@@ -795,7 +796,8 @@ describe('AsyncIterator whose steps wait without a thread (napi.Poll)', () => {
     for await (const message of it) rest.push(message)
     assert.deepEqual(rest, ['d'])
     assert.equal(addon.feedWaitingReads(), base)
-    assert.throws(() => feed.reader(), { code: 'AlreadyReading' })
+    // The reader ran its deinit at the end (1.15), giving the feed back.
+    assert.deepEqual(await feed.reader().next(), { value: undefined, done: true })
   })
 
   test('read-ahead parks, an error comes in order', async () => {
