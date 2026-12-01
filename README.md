@@ -93,7 +93,7 @@ napi-zig lấy *ý tưởng* từ napi-rs nhưng thiết kế lại theo thế m
 
 ## Bắt đầu
 
-Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20 và 22,
+Yêu cầu: **Zig 0.17**, **Node.js >= 18.17** (addon và CLI; CI chạy Node.js 20, 22 và 24,
 xem [docs/API.md](docs/API.md#supported-versions)).
 
 ### Dùng CLI (khuyến nghị)
@@ -846,7 +846,7 @@ Node-API. CI chạy toàn bộ bộ test ví dụ trên từng runtime:
 
 | Runtime | Trạng thái | Ghi chú |
 | --- | --- | --- |
-| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 (và 20 trên Linux) |
+| Node.js >= 18.17 | ổn định | Linux, macOS, Windows; cả hai kiểu binding; CI chạy Node.js 22 và 24 (và 20 trên Linux); cả trên arm64 (Linux, Windows), Windows 32-bit (Node.js 32-bit) và ARM 32-bit (`arm-linux-gnueabihf`, qua QEMU) |
 | Electron | ổn định | main, renderer, utility process; cả dynamic lẫn import binding (từ 1.5; trên Windows delay-load từ `electron.exe`) |
 | Bun | ổn định (từ 1.4) | mọi ví dụ (native + wasm), cả hai kiểu binding, trên Linux, macOS, Windows |
 | Deno 2 | ổn định (từ 1.4) | như Bun; `hostInfo().release` là `"Deno"` |
@@ -870,13 +870,15 @@ hoặc `node.dll`/`libnode.dll` - như delay-load hook của node-gyp - nên ch�
 ```sh
 napi-zig build --all        # build mọi target trong package.json "napi.targets"
 napi-zig artifacts          # tạo npm/<target>/package.json (os/cpu/libc) + optionalDependencies
+                            # (--out-dir: nơi build --out-dir ghi binary; --clean: xoá gói của target đã bỏ)
 napi-zig publish --dry-run  # kiểm tra; bỏ --dry-run để publish thật
 ```
 
 Bố cục giống các addon prebuilt phổ biến: gói chính chứa `index.js` (loader
 chọn binary theo nền tảng) và `index.d.ts`; mỗi nền tảng là một gói
 `<name>-<target>` trong `optionalDependencies`. `publish` đẩy các gói nền tảng
-trước, gói chính sau cùng.
+trước, gói chính sau cùng; gói nào đã có trên registry (`npm view`) thì bỏ
+qua, nên nếu publish dừng giữa chừng (lỗi mạng, rate limit) chỉ cần chạy lại.
 
 | Target | Ghi chú |
 | --- | --- |
@@ -885,6 +887,11 @@ trước, gói chính sau cùng.
 | `darwin-x64`, `darwin-arm64` | |
 | `darwin-universal` | gộp hai bản trên thành một file fat Mach-O (không cần `lipo`, chạy được trên mọi host) |
 | `win32-x64`, `win32-arm64` | |
+| `linux-arm-gnueabihf` | ARM 32-bit (Raspberry Pi OS 32-bit, Node.js `linux-armv7l`) |
+| `linux-riscv64-gnu` | RISC-V 64-bit (Node.js từ bản phân phối hoặc bản build không chính thức) |
+| `win32-ia32` | Windows 32-bit: Node.js 22 trở xuống |
+| `freebsd-x64` | FreeBSD |
+| `android-arm64` | Node.js trên Termux; cần Android NDK (`ANDROID_NDK_HOME`) vì Zig không kèm libc của Android |
 | `wasm32-wasi` | chạy qua emnapi trên mọi nền tảng — xem [examples/wasm](examples/wasm/README.md). Ổn định (trong CLI từ 1.6) |
 | `wasm32-wasi-threads` | như trên, có thread: `Async` (thread pool), `ThreadsafeFunction`, stream; chạy được trên Node.js, Bun, Deno và trình duyệt — xem [examples/wasm-threads](examples/wasm-threads/README.md) |
 
@@ -912,7 +919,7 @@ gói `<name>-wasm32-wasi` (file `.wasm`, loader là `main`, phụ thuộc
 `@emnapi/core` và `@emnapi/runtime`; bản threads thêm worker và
 `@emnapi/wasi-threads`). Gói wasm không giới hạn `os`/`cpu` nên cài được ở
 mọi nơi, và `index.js` thử binary native của nền tảng trước, rồi
-`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên FreeBSD hay một CPU
+`wasm32-wasi-threads`, rồi `wasm32-wasi` - ví dụ trên một nền tảng hay CPU
 không có bản build. Từ 1.7 loader đọc giới hạn bộ nhớ của bản threads
 (`wasm_initial_memory` / `wasm_max_memory` trong `build.zig`) từ chính file
 `.wasm`, nên không cần khai báo lại; `"napi": { "wasm": { "initialMemory",
@@ -1300,8 +1307,9 @@ npm install && npm run build && npm test
 The build helper `napi.addAddon` produces `<name>.node` and an `index.d.ts`
 generated from the same reflection - evaluated for the target being built, so
 platform-specific addons get correct types from any host - and cross-compiles
-to Linux (glibc/musl),
-macOS (including universal binaries) and Windows from any host, and to
+to Linux (glibc/musl; x64, arm64, 32-bit ARM, riscv64),
+macOS (including universal binaries), Windows (x64, arm64, 32-bit x86),
+FreeBSD and Android (with the NDK's libc) from any host, and to
 WebAssembly through emnapi (stable from 1.5; single-threaded, or threaded
 with a pool for `Async` and streams; the native examples' suites run on it
 under Node.js, Bun and Deno, and the wasm examples in Chromium, Firefox and
@@ -1314,7 +1322,8 @@ fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
 a minimal browser WASI; stable from 1.8, and `napi-zig artifacts` points
 `browser.mjs` at the flavour in `napi.targets`) selected by the package's `exports`
 for browsers while Node.js keeps the native-then-wasm loader - and
-publishes them (`napi-zig publish --dry-run` to rehearse). The loaders read
+publishes them (`napi-zig publish --dry-run` to rehearse; a publish that
+stopped halfway resumes when run again, skipping what is on the registry). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
 `"napi": { "wasm": ... }` in package.json is only an override now. Call overhead is within about
 25% of hand-written C, and napi-zig is ahead of or on par with napi-rs 3 on
@@ -1322,7 +1331,9 @@ almost every workload measured ([benchmarks](bench/README.md)).
 
 **Runtimes.** Addons are plain Node-API addons. CI runs the example suites
 on Node.js, Electron (with dynamic and, from 1.5, import host binding), Bun and Deno (`zig build
-test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows. On
+test-bun` / `test-deno`; stable from 1.4) on Linux, macOS and Windows; the
+Node.js suites also run on arm64 Linux and Windows, as 32-bit Windows
+binaries and as 32-bit ARM binaries (under QEMU). On
 Windows, import binding is delay-loaded from 1.4: the addon imports nothing
 from `node.exe`, and each Node-API function is resolved on first use from
 the process's executable (`node.exe`, `bun.exe`, `deno.exe`, ...) or

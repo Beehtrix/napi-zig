@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon, wasm } from '../load.mjs'
+import { addon, eventually, wasm } from '../load.mjs'
 
 describe('AbortSignal cancellation', () => {
   const FOREVER = 2 ** 40
@@ -20,8 +20,10 @@ describe('AbortSignal cancellation', () => {
   test('aborting stops a running task through its CancelToken', async () => {
     const controller = new AbortController()
     const started = Date.now()
+    const before = addon.spinning()
     const promise = addon.spin(FOREVER, controller.signal)
-    setTimeout(() => controller.abort(), 20)
+    await eventually(() => addon.spinning() > before, 'the task to start')
+    controller.abort()
     await assert.rejects(promise, { name: 'AbortError' })
     assert.ok(Date.now() - started < 5000, 'the worker should stop promptly')
   })
@@ -29,8 +31,10 @@ describe('AbortSignal cancellation', () => {
   test('queued tasks are cancelled before they start', async () => {
     const controller = new AbortController()
     // More tasks than the libuv pool has threads: some never get to run.
+    const before = addon.spinning()
     const promises = Array.from({ length: 16 }, () => addon.spin(FOREVER, controller.signal))
-    setTimeout(() => controller.abort(new RangeError('too slow')), 20)
+    await eventually(() => addon.spinning() > before, 'a task to start')
+    controller.abort(new RangeError('too slow'))
     const results = await Promise.allSettled(promises)
     assert.ok(results.every((r) => r.status === 'rejected' && r.reason instanceof RangeError && r.reason.message === 'too slow'))
   })

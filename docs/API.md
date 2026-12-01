@@ -215,7 +215,7 @@ the failure path pays for it.
 | `HostBinding` | `.import` (default): the functions are imported by name and bound by the loader. On Windows they are delay-loaded (1.4; stable from 1.5): the addon imports nothing from its host, and each function is resolved on first use from the executable (`node.exe`, `bun.exe`, `deno.exe`, `electron.exe`, ...) or `node.dll` / `libnode.dll`, so import-bound addons load in Bun, Deno, Electron and renamed hosts; a function the host lacks fails when called, naming it. `.dynamic`: Node-API is located in the running process at load time (executable, `node.dll` / `libnode.dll`, module scan), so the addon works under any host executable name. The full test suite runs in both modes on Linux, macOS and Windows in CI, including loading from a renamed copy of the host. From 1.2 CI also loads the dynamically bound addon inside a real Electron (main, renderer and utility process) on all three systems, and from 1.5 the import-bound one too (delay-loaded from `electron.exe` on Windows). |
 | Modules | `napi`, and `napi-sys` importable from an addon as `@import("napi-sys")` (the module exists from 1.1; its contents are experimental, see below) |
 | Outputs | `<name>.node` and `index.d.ts` in the install prefix. The declarations describe the addon **as built for `target`** (from 1.2 the type model is computed for the target, not the build machine), so target-specific root files and target-dependent signatures are supported. |
-| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
+| Targets | `x86_64`/`aarch64` on `linux-gnu`, `linux-musl`, `macos`, `windows-gnu`; `arm-linux-gnueabihf`; `x86-windows-gnu`; experimental: `riscv64-linux-gnu`, `x86_64-freebsd`, `aarch64-linux-android` (with the NDK's libc through `zig build --libc`); `wasm32-wasi`, and `wasm32-wasi` with the `atomics` and `bulk_memory` features (threaded), with `wasm_initial_memory` / `wasm_max_memory` (from 1.5; see [WebAssembly](#webassembly)) |
 
 ### CLI (`@hunghg255/napi-zig-cli`)
 
@@ -243,7 +243,7 @@ import (`export default`, top-level await) and exports `load(options)`
 (1.8); `napi.wasm` (`initialMemory`, `maxMemory`) in
 `package.json` - from 1.7 an override that is no longer needed: the
 loaders read the bounds from the module; the `NAPI_ZIG_ZIG` and `NAPI_ZIG_NPM`
-environment variables.
+environment variables (and, for `android-arm64`, `ANDROID_NDK_HOME`).
 
 ### WebAssembly
 
@@ -293,6 +293,7 @@ browser entries the CLI generates for them.
 | `napiAbandon(self, env)` hook | Resource release for arguments of aborted calls and (1.13) for results of `napi.Async` tasks that a signal aborted before they were converted. |
 | Programmatic CLI API (`import { build } from '@hunghg255/napi-zig-cli'`) | Provided for build scripts; option names may be refined. |
 | `darwin-universal` target id | The file format is standard; the loader lookup order may change. |
+| Target ids `linux-arm-gnueabihf`, `linux-riscv64-gnu`, `win32-ia32`, `freebsd-x64`, `android-arm64` (Unreleased) | New. `android-arm64` needs the Android NDK (`ANDROID_NDK_HOME`). CI runs the example suites as `arm-linux-gnueabihf` (under QEMU) and `x86-windows-gnu` binaries; the riscv64, FreeBSD and Android builds are only cross-compiled, not run. |
 
 ## Runtimes
 
@@ -300,7 +301,7 @@ napi-zig addons are Node-API addons; where Node-API is, they load.
 
 | Runtime | Status | What is tested | Known gaps |
 | --- | --- | --- | --- |
-| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22, and 20 on Linux | 18 is supported (Node-API 8) but not run in CI |
+| Node.js >= 18.17 | stable | every example, both host bindings, release modes; Linux, macOS, Windows - CI runs Node.js 22 and 24, and 20 on Linux; also on arm64 Linux and Windows, as 32-bit Windows binaries (32-bit Node.js 22) and as `arm-linux-gnueabihf` binaries (Node.js `linux-armv7l` under QEMU) | 18 is supported (Node-API 8) but not run in CI |
 | Electron | stable | the Electron example in the main process, a renderer and a utility process, with dynamic and (from 1.5) import host binding - delay-loaded from `electron.exe` on Windows; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
 | Bun | stable (from 1.4; experimental in 1.3) | `zig build test-bun`: every native example with both host bindings (plus the delay-loaded variant off Windows), both wasm examples and the native examples' suites built for wasm, through `bun test` (the same `node:test` suites); Linux, macOS, Windows | Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). Windows import binding works from 1.4 (delay-loaded); 1.3 needed dynamic host binding there. |
 | Deno 2 | stable (from 1.4; experimental in 1.3) | `zig build test-deno`, as for Bun, through `deno test`; Linux, macOS, Windows | Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). Windows import binding as for Bun. |
@@ -321,6 +322,6 @@ only for methods.
   targets.
 - Node.js 18.17 and later (Node-API version 8), for addons and the CLI
   (whose `engines` says the same; before 1.12.1 the CLI needed 20.15).
-  CI tests Node.js 22 on Linux, macOS and Windows and 20 on Linux; 18 is
-  not run in CI. Bun 1.4 and Deno 2 (stable
+  CI tests Node.js 22 and 24 on Linux, macOS and Windows and 20 on Linux;
+  18 is not run in CI. Bun 1.4 and Deno 2 (stable
   from napi-zig 1.4). emnapi 1.x for WebAssembly (stable from napi-zig 1.5).

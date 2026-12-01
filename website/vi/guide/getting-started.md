@@ -180,12 +180,12 @@ khớp với máy người dùng.
 ```sh
 npx napi-zig artifacts          # npm/<target>/package.json (os, cpu, libc) + optionalDependencies
 npx napi-zig publish --dry-run  # kiểm tra; không upload gì
-npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng
+npx napi-zig publish            # gói nền tảng trước, gói chính sau cùng; chạy lại để làm tiếp
 ```
 
 `npm run release` làm cả ba bước. Thực tế bạn để CI làm: workflow
 `.github/workflows/ci.yml` được sinh sẵn build mọi target trên một runner
-Linux, test binary trên Linux, macOS, Windows với Node.js 20 và 22, và
+Linux, test binary trên Linux, macOS, Windows với Node.js 20, 22 và 24, và
 publish khi bạn push tag `v*` (cần npm automation token trong secret
 `NPM_TOKEN` của repo; publish kèm `--provenance`).
 

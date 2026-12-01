@@ -31,7 +31,7 @@ npx napi-zig artifacts
 `os`/`cpu` restriction that depends on `@emnapi/core` and `@emnapi/runtime`
 (plus `@emnapi/wasi-threads` when threaded). The generated `index.js` tries
 the native binary for the platform first, then `wasm32-wasi-threads`, then
-`wasm32-wasi` - so wasm is a fallback (FreeBSD, an unusual CPU), never a
+`wasm32-wasi` - so wasm is a fallback (a platform or CPU without a native package), never a
 replacement.
 
 ### Browsers and bundlers

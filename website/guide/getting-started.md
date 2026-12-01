@@ -9,7 +9,7 @@ waiting for the first build.
 | Tool | Version | Why |
 | --- | --- | --- |
 | [Zig](https://ziglang.org/download/) | **0.17** (0.17.1 recommended) | compiles the addon, for every target |
-| [Node.js](https://nodejs.org) | **18.17** or later (20 or 22 recommended) | runs the CLI and the tests |
+| [Node.js](https://nodejs.org) | **18.17** or later (20, 22 or 24 recommended) | runs the CLI and the tests |
 
 Zig is a single archive: download it for your system from
 [ziglang.org/download](https://ziglang.org/download/), unpack it and put the
@@ -181,13 +181,13 @@ only the one that matches the user's machine.
 ```sh
 npx napi-zig artifacts          # npm/<target>/package.json (os, cpu, libc) + optionalDependencies
 npx napi-zig publish --dry-run  # check everything; uploads nothing
-npx napi-zig publish            # platform packages first, the main package last
+npx napi-zig publish            # platform packages first, the main package last; rerun to resume
 ```
 
 `npm run release` does all three steps. In practice you let CI do it: the
 generated `.github/workflows/ci.yml` builds every target on one Linux
-runner, tests the binaries on Linux, macOS and Windows with Node.js 20 and
-22, and publishes when you push a `v*` tag (it needs an npm automation token
+runner, tests the binaries on Linux, macOS and Windows with Node.js 20, 22
+and 24, and publishes when you push a `v*` tag (it needs an npm automation token
 in the `NPM_TOKEN` repository secret, and publishes with `--provenance`).
 
 ```sh
