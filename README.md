@@ -902,7 +902,7 @@ qua, nên nếu publish dừng giữa chừng (lỗi mạng, rate limit) chỉ c
 
 **Trình duyệt và bundler (1.7; ổn định từ 1.8).** Gói wasm còn có
 `<name>.<target>.browser.mjs`: một ES module tải `.wasm` qua
-`new URL('./<file>.wasm', import.meta.url)` (mẫu mà webpack, Vite, Rollup
+`new URL('./<file>.wasm', import.meta.url)` (mẫu mà webpack và Vite
 hiểu), khởi tạo khi import (`import addon from '<gói>'`, top-level await)
 và export `load(options)` để tạo instance khác; kèm một WASI tối giản cho
 trình duyệt (console, đồng hồ, số ngẫu nhiên; không có file). `exports` của
@@ -917,6 +917,26 @@ trang phải cross-origin isolated (header `Cross-Origin-Opener-Policy:
 same-origin` và `Cross-Origin-Embedder-Policy: require-corp`, để có
 `SharedArrayBuffer`), và nên import addon trong một worker vì main thread
 của trang không được chặn.
+
+**Bundler (1.15).** CI build một app dùng hai gói wasm bằng Vite (cả dev
+server), webpack, Rollup và esbuild rồi chạy trên Chromium
+(`zig build test-bundlers`). Vite (cần `worker: { format: 'es' }`) và
+webpack dùng thẳng `import addon from '<gói>'`: chúng tự chép `.wasm` và
+đóng gói worker. esbuild và Rollup không chép file trong
+`new URL(..., import.meta.url)`, nên gói wasm có thêm `'<gói-wasm>/load'`
+(chỉ có `load()`, không khởi tạo khi import), `'<gói-wasm>/wasm'` (file
+`.wasm`, cho loader asset: esbuild `loader: { '.wasm': 'file' }`, Rollup
+`@rollup/plugin-url`) và với bản threads `'<gói-wasm>/worker'` (build thành
+một entry point riêng); `load({ wasm, worker })` nhận URL của chúng:
+
+```js
+import { load } from 'my-addon-wasm32-wasi-threads/load'
+import wasm from 'my-addon-wasm32-wasi-threads/wasm'
+const addon = await load({
+  wasm: new URL(wasm, import.meta.url),
+  worker: new URL('./addon-thread.js', import.meta.url), // entry 'my-addon-wasm32-wasi-threads/worker'
+})
+```
 
 **Gói WebAssembly (1.6).** `napi-zig build --target wasm32-wasi` ghi
 `<name>.wasm32-wasi.wasm` kèm loader `<name>.wasm32-wasi.cjs`; `artifacts` tạo
@@ -1009,6 +1029,7 @@ zig build test-node       # các ví dụ, import binding (và biến thể dela
 zig build test-node-dynamic   # các ví dụ + electron, dynamic host binding
 zig build test-wasm       # wasm, wasm-threads và bộ test basic/class/buffer/async build ra wasm, qua emnapi
 zig build test-browser    # hai bản wasm trên Chromium, Firefox, WebKit headless (cần playwright)
+zig build test-bundlers   # hai gói wasm qua Vite, webpack, Rollup, esbuild trên trình duyệt (cần npm ci trong tests/bundlers, playwright)
 zig build test-bun        # các bộ test ví dụ trên Bun (bỏ qua nếu chưa cài bun)
 zig build test-deno       # các bộ test ví dụ trên Deno (bỏ qua nếu chưa cài deno)
 zig build test-napi-rs-compat  # bộ test của napi-rs chạy với examples/napi-rs-compat (Node.js >= 22.6)
@@ -1083,10 +1104,10 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
   Dùng `napi.Captured`, `ThreadsafeFunction` hay waker của task sau khi env của nó đã tắt
   (worker đã thoát) là an toàn (1.14, #35): `deinit`/`release` chỉ giải phóng bộ
   nhớ của napi-zig, lời gọi trả `error.Closing`.
-- Bản trình duyệt của gói wasm (1.7) mới được test trên Chromium (không qua bundler; CI chạy
-  thêm Firefox, WebKit); chưa có test với webpack/Vite/Rollup/esbuild (esbuild không hiểu
-  `new Worker(new URL(...))`, nên bản threads cần bundler có hỗ trợ). WASI trên trình duyệt chỉ
-  tối giản: addon đọc/ghi file cần truyền một WASI đầy đủ (`load({ wasi })`).
+- Bản trình duyệt của gói wasm (1.7) được test trên Chromium, Firefox, WebKit, và từ 1.15
+  qua Vite, webpack, Rollup, esbuild (chỉ trên Chromium). Với esbuild và Rollup (không tự chép
+  `.wasm` hay worker) hãy dùng `'<gói-wasm>/load'` với `load({ wasm, worker })`. WASI trên
+  trình duyệt chỉ tối giản: addon đọc/ghi file cần truyền một WASI đầy đủ (`load({ wasi })`).
 - WebAssembly (emnapi): bản đơn luồng không có `Async`/`ThreadsafeFunction`/stream; buffer
   truyền vào là bản copy trong bộ nhớ wasm (napi-zig chép lại phần đã ghi khi hàm trả về, nhưng
   không đồng bộ về sau); lỗi Node-API chỉ báo mã trạng thái; mỗi lần `load()` là một instance
@@ -1209,8 +1230,6 @@ Tiếp theo:
 - Đưa generator class lên mức ổn định sau một chu kỳ release CI xanh.
 - Generator class kế thừa nhau bằng `napi_extends` (cần tìm trạng thái generator
   qua thông tin class thay vì bố cục box).
-- Test bản trình duyệt qua bundler thật (Vite, webpack, Rollup) trong CI, và
-  một cách dùng bản threads với esbuild (không hiểu `new Worker(new URL(...))`).
 - Một tiện ích "chờ một sự kiện" sẵn có (kiểu latch/channel) để không phải tự
   viết phần đăng ký waker.
 
@@ -1334,7 +1353,10 @@ fits, and from 1.7 a browser/bundler entry (an ES module that fetches the
 `.wasm` through `new URL(..., import.meta.url)`, Web Workers for threads,
 a minimal browser WASI; stable from 1.8, and `napi-zig artifacts` points
 `browser.mjs` at the flavour in `napi.targets`) selected by the package's `exports`
-for browsers while Node.js keeps the native-then-wasm loader - and
+for browsers while Node.js keeps the native-then-wasm loader; from 1.15
+tested in apps built with Vite, webpack, Rollup and esbuild, with
+`<wasm package>/load`, `/wasm` and `/worker` for the bundlers that copy
+neither the `.wasm` nor workers (esbuild, Rollup) - and
 publishes them (`napi-zig publish --dry-run` to rehearse; a publish that
 stopped halfway resumes when run again, skipping what is on the registry). The loaders read
 the threaded module's memory bounds from the `.wasm` itself (1.7), so
@@ -1380,10 +1402,12 @@ its stream and the process alive (except a read-ahead step nobody waits for, whi
 when its iterator is collected); a blocking sink's `writer.abort()` waits
 for the write in flight, as for any `WritableStream`; wasm packages install
 on every platform, so list wasm targets only when you want the fallback;
-the browser entry of the wasm packages (1.7) is tested in Chromium (and
-Firefox/WebKit in CI) without a bundler - no bundler is tested yet, esbuild
-does not understand `new Worker(new URL(...))` for the threaded flavour,
-and its WASI has no files (pass a full one to `load({ wasi })`);
+the browser entry of the wasm packages (1.7) is tested in Chromium, Firefox
+and WebKit, and through Vite, webpack, Rollup and esbuild in Chromium (1.15);
+esbuild and Rollup leave `new URL(..., import.meta.url)` and
+`new Worker(new URL(...))` alone, so with them load the addon from
+`<wasm package>/load` with `load({ wasm, worker })` (see docs/API.md);
+its WASI has no files (pass a full one to `load({ wasi })`);
 Deno defines every class method as writable whatever `napi_members` says,
 and `Symbol.for` keys cannot be named in the `.d.ts`; waiting for a
 thread-safe function's result blocks the calling thread (never wait on the
@@ -1489,9 +1513,7 @@ socket-style duplex (`napi_duplex = .concurrent`); a shared
 `napi.Typed`, generic classes, static accessors. Next: promote
 generator classes after a release of green CI; generator classes with
 `napi_extends` (finding the generator state through the class info
-rather than the box layout); bundler tests
-(Vite, webpack, Rollup) in CI and a way to use the threaded flavour with
-esbuild; a ready-made "wait for an event" helper (latch/channel) so addons
+rather than the box layout); a ready-made "wait for an event" helper (latch/channel) so addons
 need not write the waker bookkeeping.
 
 The public API and its stability guarantees are in [docs/API.md](docs/API.md);

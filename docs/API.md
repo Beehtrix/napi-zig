@@ -235,8 +235,11 @@ from 1.8): `<name>.<target>.browser.mjs` (plus
 `<name>.<target>.browser-worker.mjs` when threaded), an ES module that
 fetches the `.wasm` via `new URL(..., import.meta.url)`, instantiates on
 import (`export default`, top-level await) and exports `load(options)`
-(`wasm`, `wasi`, `context`; threaded also `memory`, `reuseWorker`,
-`onCreateWorker`), with a minimal browser WASI; the wasm packages'
+(`wasm`, `wasi`, `context`; threaded also `memory`, `worker` (1.15), `reuseWorker`,
+`onCreateWorker`), with a minimal browser WASI - from 1.15 a re-export of
+`load` from `<name>.<target>.browser-load.mjs`, which holds the loader
+and makes no instance on import (see [Bundlers](#bundlers) for its
+`exports` entries, which are experimental); the wasm packages'
 `browser` field and `exports` map (`node` -> the CommonJS loader,
 `browser` / `import` -> the ES module); new projects' `browser.mjs` and
 `exports` map - `artifacts` points a generated `browser.mjs` at
@@ -264,7 +267,11 @@ What is tested: the full suites of the native `basic`, `class` and
 threaded build, plus both wasm examples, under Node.js, Bun and Deno
 (`test-wasm`, `test-bun`, `test-deno`); both wasm examples in headless
 Chromium, Firefox and WebKit (`test-browser`), from 1.7 also through the
-browser entries the CLI generates for them.
+browser entries the CLI generates for them; from 1.15 both as the npm
+packages `napi-zig artifacts` makes, in apps built with Vite (also its dev
+server), webpack, Rollup and esbuild, in Chromium (`test-bundlers`,
+`tests/bundlers/`): calls on a page with `wasm32-wasi`, and in a worker
+with `wasm32-wasi-threads`, Async tasks on its pool included.
 
 | Limitation | Details |
 | --- | --- |
@@ -279,12 +286,56 @@ browser entries the CLI generates for them.
 | Browsers | the threaded module must run in a Web Worker of a cross-origin isolated page; `napi.Buffer` results need a `Buffer` polyfill; the CLI's browser loaders bring a minimal WASI (console, clocks, random bytes; no files) |
 | Deno | Deno ignores emnapi's referenced `MessagePort`, so the reference loaders keep its event loop alive with a timer while work is pending; your own loader needs the same |
 
+#### Bundlers
+
+The browser entry finds the `.wasm` with `new URL('./x.wasm',
+import.meta.url)` and, threaded, starts each thread with `new Worker(new
+URL('./x.browser-worker.mjs', import.meta.url), { type: 'module' })`, then
+instantiates on import. Vite and webpack copy the module and bundle the
+worker, so `import addon from '<package>'` is all it takes; esbuild and
+Rollup (without plugins for these patterns) leave both as they are. For
+them a wasm package also exports (1.15, experimental):
+
+| Export | What |
+| --- | --- |
+| `<wasm package>/load` | `load(options)` alone: no instance on import |
+| `<wasm package>/wasm` | the `.wasm`, for an asset loader that gives its URL |
+| `<wasm package>/worker` | threaded: what each thread runs, to bundle as an entry point of its own (a module worker) |
+
+and the threaded `load()` takes `worker`, the URL of that bundle
+(`onCreateWorker`, a function returning a `Worker`, still overrides it).
+With the main package `<package>`, the wasm package is
+`<package>-wasm32-wasi` or `<package>-wasm32-wasi-threads` (with pnpm, add
+it as a dependency of your own to import it).
+
+| Bundler | Setup (tested in `tests/bundlers/`) |
+| --- | --- |
+| Vite | `import addon from '<package>'`; threaded: `worker: { format: 'es' }` in `vite.config.js` (the thread worker imports emnapi, and the entry uses top-level await), and the COOP/COEP headers in `server.headers` / `preview.headers` |
+| webpack 5 | `import addon from '<package>'`; nothing to configure |
+| Rollup | `@rollup/plugin-node-resolve`, and `@rollup/plugin-url` (`include: ['**/*.wasm'], limit: 0`) for `import wasm from '<wasm package>/wasm'`; `load({ wasm: new URL(wasm, import.meta.url) })` from `<wasm package>/load`; threaded: `<wasm package>/worker` as another `input` and `worker: new URL('./<its name>.js', import.meta.url)` |
+| esbuild | `loader: { '.wasm': 'file' }`, `format: 'esm'`, then as with Rollup; threaded: `{ in: '<wasm package>/worker', out: 'addon-thread' }` among `entryPoints` |
+
+For example, the worker of a threaded app built with esbuild:
+
+```js
+// esbuild app-worker.js addon-thread=my-addon-wasm32-wasi-threads/worker \
+//   --bundle --format=esm --loader:.wasm=file --outdir=dist
+import { load } from 'my-addon-wasm32-wasi-threads/load'
+import wasm from 'my-addon-wasm32-wasi-threads/wasm'
+
+const addon = await load({
+  wasm: new URL(wasm, import.meta.url),
+  worker: new URL('./addon-thread.js', import.meta.url),
+})
+```
+
 ## Experimental
 
 | API | Why |
 | --- | --- |
 | Generator classes: `pub const napi_iterator = .sync` / `.async` (1.12) | In a class struct. Its `next`, `ret` and `throw` are hooks, not methods; the class gets `next(value?)`, `return(value?)`, `throw(e?)` and `[Symbol.iterator]()` (`.async`: `[Symbol.asyncIterator]()`) returning `this`; a sync class's prototype inherits `%IteratorPrototype%` (`Iterator.prototype`, so the iterator helpers work where the runtime has them); an async class's inherits `%AsyncIteratorPrototype%` (1.13), found without running a script as the prototype of the prototype of a `ReadableStream`'s async iterator, where the host has one (Node.js, Bun, Deno, Chromium, Firefox; otherwise it inherits nothing, as in 1.12). `.sync`: each hook is called like a method (`self: *T` first; `napi.Env`, `Allocator`, `napi.This` injected) with at most one JS argument, converted before the hook runs (a value that does not convert throws and changes nothing); `next` returns `?Item` / `!?Item` (null: done), `throw` `?Item` or `napi.Outcome(?Item)` (`.threw` rethrows), `ret` `void` or an optional final value. Results: `{ value, done: false }`, `{ value, done: true }` when `ret` gives a value, else `{ done: true }` (no `value` key, as napi-rs). Once done (null, `return()`, a failing hook, a `throw` that ends it) `next()` answers `{ done: true }` without calling the hook, `return(v)` `{ value: v, done: true }`, `throw(e)` throws `e`; without a `ret` / `throw` hook those calls just close the generator. A yielded value that does not convert throws and leaves it open. `.async`: the same calls return promises; the hooks run on the thread pool one step at a time, in request order, like `napi.AsyncIterator`'s `next` (`self: *T`, then optional `Allocator`, `napi.Waker` for `next` with a `napi.Poll(?Item)` result, and one value converted on the JS thread - not `napi.Value`; `napi.Captured` holds any JS value); results always have `value` (`undefined` when there is none). The instance is held while a step runs; its other methods may run on the JS thread meanwhile (share state through atomics or a lock). `napi_extends` with a generator class (either side) is a compile error (a derived class's instance box has another layout, which the generator's state - a done flag, or an async step's engine - would have to be found through, and a class that extends another cannot also inherit `%IteratorPrototype%`); JS subclasses work. `.d.ts`: the protocol members, and `implements Iterator<Y, R, N>` / `AsyncIterator<Y, R, N>` unless `ret` takes something other than its final value. |
 | `napi.InstanceData(T)` (1.14) | A value of the addon's own per env (the main thread, each worker; on WebAssembly each instance), so that an addon never calls `napi_set_instance_data`, where napi-zig keeps its own per-env state (a call would replace it: classes, `Captured`, wakers and more break; a safe build panics with an explanation when the env's instance data is not napi-zig's). `get(env) ?*T`, `set(env, value) !*T` (replaces and `deinit`s the old value; the pointer stays the same), `getOrInit(env) !*T` (`T.init(env)` or `T.init()` if `T` has an `init`, which may fail, else `T{}`), `take(env) ?T` (removed, not `deinit`ed); JS thread. Each `T` has a slot of its own. At env teardown `T.deinit(self: *T)` or `deinit(self: *T, env)`, if declared, runs once, newest value first, after late calls from other threads have been stopped and before napi-zig frees its own state (so it may still delete references or release handles; JS cannot run). New API: its shape may still change. |
+| A wasm package's `./load`, `./wasm` and `./worker` exports, the threaded browser `load({ worker })` (1.15) | New, for bundlers that copy neither the `.wasm` nor workers (esbuild, Rollup): see [Bundlers](#bundlers). The names may still change. |
 | `AddonOptions.delay_load` | A testing aid: the Windows delay-load path on other platforms. |
 | `HostLookup` / `host_lookup = .scan` | A testing aid for the module-scan fallback. |
 | `napi.sys` / the `napi-sys` module (raw Node-API declarations, `sig`, `bindHost`, `hostSource`, `isAvailable`); `napi.c` is the 1.0 alias | Mirrors the C API; grows with it, and signatures may gain precision (e.g. optional pointers). An addon built with napi-zig must not call `napi_set_instance_data` (napi-zig's per-env state lives there; use `napi.InstanceData(T)`). |
@@ -306,7 +357,7 @@ napi-zig addons are Node-API addons; where Node-API is, they load.
 | Electron | stable | the Electron example in the main process, a renderer and a utility process, with dynamic and (from 1.5) import host binding - delay-loaded from `electron.exe` on Windows; Linux, macOS, Windows | the renderer needs Node integration without context isolation or sandbox |
 | Bun | stable (from 1.4; experimental in 1.3) | `zig build test-bun`: every native example with both host bindings (plus the delay-loaded variant off Windows), both wasm examples and the native examples' suites built for wasm, through `bun test` (the same `node:test` suites); Linux, macOS, Windows | Native methods are called with any `this` (napi-zig checks the type tag itself, so borrowing a base class method for a derived instance works). Conservative stack scanning can keep an object - and so its `deinit` - alive while a stack slot still points to it. `node:wasi` lacks `initialize` (the example loaders supply it). Windows import binding works from 1.4 (delay-loaded); 1.3 needed dynamic host binding there. |
 | Deno 2 | stable (from 1.4; experimental in 1.3) | `zig build test-deno`, as for Bun, through `deno test`; Linux, macOS, Windows | Native methods are called with any `this` (as for Bun). `napi_get_node_version` reports the release `"Deno"`. Calling a class constructor without `new` reports `undefined` as `new.target` (napi-zig throws the usual `TypeError`). Windows import binding as for Bun. |
-| WebAssembly through emnapi | stable (from 1.5) | Node.js, Bun and Deno (`test-wasm`, `test-bun`, `test-deno`: both wasm examples and the native examples' suites); Chromium, Firefox and WebKit (`test-browser`, the wasm examples - also through the CLI's browser entries from 1.7 - all three required in CI) | see [WebAssembly](#webassembly); method receivers are checked by napi-zig |
+| WebAssembly through emnapi | stable (from 1.5) | Node.js, Bun and Deno (`test-wasm`, `test-bun`, `test-deno`: both wasm examples and the native examples' suites); Chromium, Firefox and WebKit (`test-browser`, the wasm examples - also through the CLI's browser entries from 1.7 - all three required in CI); Vite, webpack, Rollup and esbuild in Chromium (`test-bundlers`, 1.15) | see [WebAssembly](#webassembly); method receivers are checked by napi-zig |
 
 Every Node-API function napi-zig declares is exported by Bun 1.4 and Deno
 2.9 on Linux; with dynamic host binding a function a host lacks fails with

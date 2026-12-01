@@ -39,6 +39,15 @@ export function browserLoaderName(addonName, target) {
   return `${addonName}.${target.id}.browser.mjs`
 }
 
+/**
+ * `<name>.<target>.browser-load.mjs`: `load()` alone, for browsers and bundlers
+ * (the package's "./load" export), without the instance the browser entry
+ * creates on import. (1.15)
+ */
+export function browserLoadName(addonName, target) {
+  return `${addonName}.${target.id}.browser-load.mjs`
+}
+
 /** `<name>.<target>.browser-worker.mjs`: what each wasm thread runs in a browser (a module worker). */
 export function browserWorkerName(addonName, target) {
   return `${addonName}.${target.id}.browser-worker.mjs`
@@ -54,7 +63,8 @@ export function wasmLoaderFiles(project, target) {
     [loaderName(addonName, target)]: threaded ? threadedLoader(binary, workerName(addonName, target), memory) : loader(binary),
   }
   if (threaded) files[workerName(addonName, target)] = worker()
-  files[browserLoaderName(addonName, target)] = threaded
+  files[browserLoaderName(addonName, target)] = browserEntry(browserLoadName(addonName, target), threaded)
+  files[browserLoadName(addonName, target)] = threaded
     ? threadedBrowserLoader(binary, browserWorkerName(addonName, target), memory)
     : browserLoader(binary)
   if (threaded) files[browserWorkerName(addonName, target)] = browserWorker()
@@ -71,8 +81,18 @@ export function wasmPackageEntries(addonName, target) {
     // Node.js, Bun and Deno match "node": the CommonJS loader (node:wasi,
     // worker_threads). Browsers and bundlers for the web match "browser"
     // (or "import"): the ES module that fetches the .wasm.
+    //
+    // For bundlers that leave `new URL('./x', import.meta.url)` and
+    // `new Worker(new URL(...))` as they are (esbuild; Rollup without
+    // plugins): "./load" is load() without an instance on import, "./wasm"
+    // the module (for an asset loader), "./worker" what each thread runs (a
+    // second entry point to bundle); load({ wasm, worker }) takes the URLs
+    // the bundler gives them. (1.15)
     exports: {
       '.': { node, browser, import: browser, default: node },
+      './load': `./${browserLoadName(addonName, target)}`,
+      './wasm': `./${binaryName(addonName, target)}`,
+      ...(target.threads ? { './worker': `./${browserWorkerName(addonName, target)}` } : {}),
       './package.json': './package.json',
       './*': './*',
     },
@@ -236,10 +256,32 @@ async function bytesOf(source) {
 }
 `
 
+/** The browser entry ("browser" / "import"): `load` and an instance made on import. */
+function browserEntry(loadFile, threaded) {
+  const what = threaded ? 'the threaded wasm32-wasi build' : 'the wasm32-wasi build'
+  return `${esmHeader(`loads ${what} of this addon in browsers and bundlers`)}//
+//   import addon from '<package>'          // instantiated once, on import
+//   import { load } from '<package>'       // load(options): another instance
+//
+// '<package>/load' is load() without the instance made here on import, for
+// bundlers that ${threaded ? 'copy neither the .wasm nor the thread worker' : 'do not copy the .wasm'} by themselves:
+// see ${loadFile}.
+import { load } from ${JSON.stringify(`./${loadFile}`)}
+
+export { load }
+export default await load()
+`
+}
+
 function browserLoader(binary) {
   return `${esmHeader('loads the wasm32-wasi build of this addon in browsers and bundlers')}//
-//   import addon from '<package>'          // instantiated once, on import
-//   import { load } from '<package>'       // load({ wasm, wasi, context }): another instance
+//   import { load } from '<package>/load'
+//   const addon = await load({ wasm, wasi, context })
+//
+// \`wasm\`: where the .wasm is, if not next to this file - with a bundler
+// that leaves \`new URL('./x.wasm', import.meta.url)\` as it is (esbuild,
+// Rollup without a plugin for it), the URL it gives '<package>/wasm' as an
+// asset (or copy the .wasm next to the bundle).
 import { instantiateNapiModule } from '@emnapi/core'
 import { getDefaultContext } from '@emnapi/runtime'
 
@@ -247,7 +289,7 @@ import { getDefaultContext } from '@emnapi/runtime'
 // module that does not touch files (pass \`wasi\` for more).
 ${createBrowserWasi}
 
-// (The pattern bundlers know: they copy the .wasm and rewrite the URL.)
+// (The pattern Vite and webpack know: they copy the .wasm and rewrite the URL.)
 const wasmUrl = new URL(${JSON.stringify(`./${binary}`)}, import.meta.url)
 ${fetchBytes}
 export async function load(options = {}) {
@@ -257,8 +299,6 @@ export async function load(options = {}) {
   })
   return napiModule.exports
 }
-
-export default await load()
 `
 }
 
@@ -270,8 +310,16 @@ function threadedBrowserLoader(binary, workerFile, options) {
 // require-corp). Load it in a worker rather than on the page's main thread,
 // which may not block.
 //
-//   import addon from '<package>'          // instantiated once, on import
-//   import { load } from '<package>'       // load({ wasm, wasi, context, memory, reuseWorker, onCreateWorker })
+//   import { load } from '<package>/load'
+//   const addon = await load({ wasm, worker, wasi, context, memory, reuseWorker, onCreateWorker })
+//
+// \`wasm\` and \`worker\`: where the .wasm and the thread worker are, if not
+// next to this file - with a bundler that leaves \`new URL('./x.wasm',
+// import.meta.url)\` and \`new Worker(new URL(...))\` as they are (esbuild,
+// Rollup without plugins for them): the URL it gives '<package>/wasm' as an
+// asset, and the URL of '<package>/worker' bundled as an entry point of its
+// own (a module worker). \`onCreateWorker\` replaces \`worker\` with a function
+// that returns a new Worker.
 import { instantiateNapiModule } from '@emnapi/core'
 import { getDefaultContext } from '@emnapi/runtime'
 
@@ -283,7 +331,7 @@ ${wasmMemoryImport}
 // module that does not touch files (pass \`wasi\` for more).
 ${createBrowserWasi}
 
-// (The pattern bundlers know: they copy the .wasm and rewrite the URL.)
+// (The pattern Vite and webpack know: they copy the .wasm and rewrite the URL.)
 const wasmUrl = new URL(${JSON.stringify(`./${binary}`)}, import.meta.url)
 ${fetchBytes}
 export async function load(options = {}) {
@@ -297,7 +345,11 @@ export async function load(options = {}) {
     // default); more are started when needed.
     reuseWorker: options.reuseWorker ?? { size: 4, strict: false },
     // Each thread the addon spawns is a module worker running ${workerFile}.
-    onCreateWorker: options.onCreateWorker ?? (() => new Worker(new URL(${JSON.stringify(`./${workerFile}`)}, import.meta.url), { type: 'module' })),
+    onCreateWorker:
+      options.onCreateWorker ??
+      (options.worker != null
+        ? () => new Worker(options.worker, { type: 'module' })
+        : () => new Worker(new URL(${JSON.stringify(`./${workerFile}`)}, import.meta.url), { type: 'module' })),
     overwriteImports(imports) {
       imports.env.memory = memory
     },
@@ -309,8 +361,6 @@ function createMemory(bytes) {
   ${memorySource(options, '(bytes && wasmMemoryImport(bytes))', '  ')}
   return memory
 }
-
-export default await load()
 `
 }
 
