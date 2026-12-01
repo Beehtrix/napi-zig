@@ -4,6 +4,7 @@ const local = {
   ava: './ava.mjs',
   sinon: './sinon.mjs',
   rxjs: './rxjs.mjs',
+  'web-streams-polyfill': './web-streams-polyfill.mjs',
 }
 
 export async function resolve(specifier, context, nextResolve) {
