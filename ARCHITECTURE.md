@@ -364,8 +364,8 @@ pub fn declarations(gpa, comptime Root: type, source: ?*const SourceInfo) ![]u8
     engine captures then (structured, unformatted). Its `stack` is read
     only for a rejection that has no frames of its own. Capturing the
     frames is the cost (about 4.5 us per task on V8; creating the `Error`
-    natively or through `Error.captureStackTrace` measured the same), so a
-    root can turn it off. Under emnapi every error has frames (it makes
+    natively or through `Error.captureStackTrace` measured the same), so it
+    is off by default and a root turns it on. Under emnapi every error has frames (it makes
     them in JS), so there only napi-zig's own Zig-error rejections get the
     caller's.
 29. **Run-time closures are data owned by the env (1.10).** A Node-API

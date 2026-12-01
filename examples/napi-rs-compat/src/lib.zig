@@ -19,6 +19,9 @@ const Value = napi.Value;
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
+/// napi-rs's async errors carry the caller's stack; napi-zig's are opt-in.
+pub const napi_async_stack_traces = true;
+
 fn sleepMs(ms: i64) void {
     io.sleep(.fromMilliseconds(ms), .awake) catch {};
 }

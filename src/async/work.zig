@@ -370,8 +370,8 @@ pub const Task = struct {
     /// whose stack trace the engine captures now and formats only if it is
     /// read, which `withCallerStack` does only for a rejection. Capturing
     /// costs a few microseconds per task on V8 (about 4.5 us in a loop of
-    /// trivial tasks, against 14 us for the task itself), so a root file can
-    /// turn it off: `pub const napi_async_stack_traces = false;`.
+    /// trivial tasks, against 14 us for the task itself), so it is off unless
+    /// a root file turns it on: `pub const napi_async_stack_traces = true;`.
     fn captureCallerStack(task: *Task, env: Env) Error!void {
         var err: c.napi_value = null;
         try env.check(c.napi_create_error(env.raw, null, try env.createString(""), &err));

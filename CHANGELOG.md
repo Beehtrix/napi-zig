@@ -28,9 +28,10 @@ what the version number covers.
   `napi.Async` task records the JS frames of the call that starts it, and
   an error made as it settles (a Zig error; natively also an exception
   thrown while converting the result) gets them, so the rejection says
-  where the call came from. Errors thrown by JS keep their own stack. On
-  by default (about 4.5 us per task on V8 in a loop of trivial tasks);
-  `pub const napi_async_stack_traces = false;` in the root turns it off.
+  where the call came from. Errors thrown by JS keep their own stack. Off
+  by default (the capture costs about 4.5 us per task on V8 in a loop of
+  trivial tasks); `pub const napi_async_stack_traces = true;` in the root
+  turns it on.
 - **Classes and properties defined at run time** (experimental):
   `napi.defineClass(env, name, constructor, properties)` and
   `napi.defineProperties(object, properties)` take `napi.Property` lists

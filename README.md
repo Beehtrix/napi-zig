@@ -552,9 +552,10 @@ pub fn shout(text: []const u8, times: u32) napi.Async([]const u8) {
 Hàm `work` chạy trên thread pool của libuv. Arena của lần gọi được chuyển cho
 task và sống tới khi Promise hoàn tất, nên chuỗi/slice đối số dùng được trực
 tiếp trong worker, và kết quả có thể cấp phát từ `alloc`. Lỗi trả về sẽ reject Promise.
-Từ 1.10 lỗi đó mang stack của nơi gọi `shout` (napi-zig ghi lại stack khi
-task bắt đầu, chỉ định dạng khi reject; tốn vài micro giây mỗi task trên V8,
-tắt bằng `pub const napi_async_stack_traces = false;` trong file gốc). Lỗi do
+Từ 1.10, nếu bật `pub const napi_async_stack_traces = true;` trong file
+gốc, lỗi đó mang stack của nơi gọi `shout` (napi-zig ghi lại stack khi task
+bắt đầu, chỉ định dạng khi reject; tốn vài micro giây mỗi task trên V8 nên
+mặc định tắt). Lỗi do
 JS ném (giá trị của `napi.Outcome`, `signal.reason`) giữ nguyên stack của nó.
 
 ```zig
@@ -939,8 +940,8 @@ và bản trình duyệt của gói wasm. Lịch sử thay đổi:
 
 Đã xong trong 1.10: union có tag tuỳ chọn và field phẳng (`napi_union`);
 `napi_members` cho object thường (đổi tên, writable/enumerable/configurable);
-lỗi của `napi.Async` mang stack của nơi gọi (tắt được bằng
-`napi_async_stack_traces = false`); class và thuộc tính định nghĩa lúc chạy
+lỗi của `napi.Async` mang stack của nơi gọi (bật bằng
+`napi_async_stack_traces = true`, mặc định tắt); class và thuộc tính định nghĩa lúc chạy
 từ hàm gắn dữ liệu (`napi.defineClass`, `napi.defineProperties`,
 `napi.bind`); hook `napi_init` để thêm export; `napi.ReadableStreamReader`,
 namespace, `napi_constructor = false` và kết quả `ThreadsafeFunction` lên
@@ -1082,8 +1083,8 @@ reflects over the root file's `pub` declarations at comptime:
   with `napi.Property` lists whose functions can be bound to data
   (`napi.bind`, released with the env) - closures, the Zig way (1.10),
 - a rejected `napi.Async` promise carries the stack of the call that
-  started the task (1.10; `napi_async_stack_traces = false` saves the
-  capture), and `pub fn napi_init(env, exports)` adds exports a
+  started the task (1.10; opt in with `napi_async_stack_traces = true`,
+  off by default), and `pub fn napi_init(env, exports)` adds exports a
   declaration cannot name (1.10),
 - `napi.Typed(T, "ts type")` gives any value - above all a raw
   `napi.Value` - a TypeScript type of your choosing.

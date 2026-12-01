@@ -23,7 +23,7 @@ else
 
 pub const napi_wasm_pool_size: usize = if (@hasDecl(addon, "napi_wasm_pool_size")) addon.napi_wasm_pool_size else 4;
 
-pub const napi_async_stack_traces: bool = if (@hasDecl(addon, "napi_async_stack_traces")) addon.napi_async_stack_traces else true;
+pub const napi_async_stack_traces: bool = if (@hasDecl(addon, "napi_async_stack_traces")) addon.napi_async_stack_traces else false;
 
 pub const std_options: std.Options = if (@hasDecl(addon, "std_options")) addon.std_options else .{};
 

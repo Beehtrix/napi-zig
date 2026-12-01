@@ -12,6 +12,10 @@ const napi = @import("napi");
 /// its live allocations so that the tests can check that nothing leaks.
 pub const napi_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &CountingAllocator.vtable };
 
+/// Rejected tasks carry the stack of the call that started them (off by
+/// default; the tests check it).
+pub const napi_async_stack_traces = true;
+
 const CountingAllocator = struct {
     /// What napi-zig would use otherwise.
     const backing: std.mem.Allocator = if (!builtin.cpu.arch.isWasm())
