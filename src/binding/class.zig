@@ -372,10 +372,17 @@ pub fn Class(comptime T: type) type {
             // A generator class may extend (through plain classes) only a
             // generator class of its own flavour: its prototype would get
             // both protocols otherwise.
-            if (generator.flavorOf(T)) |flavor| if (generator.generatorBase(T)) |G| {
-                if (generator.flavorOf(G).? != flavor) @compileError("napi: " ++ @typeName(T) ++ " is a generator class (napi_iterator = ." ++ @tagName(flavor) ++
-                    ") but extends " ++ @typeName(G) ++ ", a generator class of another flavour (." ++ @tagName(generator.flavorOf(G).?) ++ ")");
-            };
+            if (generator.generatorBase(T)) |G| {
+                if (generator.flavorOf(T)) |flavor| {
+                    if (generator.flavorOf(G).? != flavor) @compileError("napi: " ++ @typeName(T) ++ " is a generator class (napi_iterator = ." ++ @tagName(flavor) ++
+                        ") but extends " ++ @typeName(G) ++ ", a generator class of another flavour (." ++ @tagName(generator.flavorOf(G).?) ++ ")");
+                } else for ([_][]const u8{ "next", "throw" }) |name| {
+                    // A method of that name would replace the inherited
+                    // protocol member (and break the `.d.ts`).
+                    if (@hasDecl(T, name) and memberKind(T, name) == .method) @compileError("napi: " ++ @typeName(T) ++ "." ++ name ++ " would replace the iterator's " ++ name ++
+                        "() inherited from the generator class " ++ @typeName(G) ++ "; to iterate differently, make " ++ @typeName(T) ++ " a generator class (napi_iterator) with hooks of its own");
+                }
+            }
         }
 
         const has_async = generator.chainHasAsync(T);

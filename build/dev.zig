@@ -312,6 +312,11 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .expected = "napi: generator_extends_item.Gen.next must yield u32 as generator_extends_item.Base, the generator class it extends",
         },
         .{
+            .file = "generator_extends_method.zig",
+            .expected = "napi: generator_extends_method.Plain.next would replace the iterator's next() inherited from the generator class generator_extends_method.Base; " ++
+                "to iterate differently, make generator_extends_method.Plain a generator class (napi_iterator) with hooks of its own",
+        },
+        .{
             .file = "unexported_class.zig",
             .expected = "napi: function 'make': return type 'unexported_class.Hidden': 'unexported_class.Hidden' is a struct with methods, " ++
                 "so it would be a class, but it is not a pub declaration of the addon root file." ++ hint,
