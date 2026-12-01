@@ -32,6 +32,10 @@ addon.holdStreamReader(new ReadableStream<string>())
 export const late: addon.LateUse = addon.useHeldLate()
 export const lateCall: string | null | undefined = late.call
 export const heldBack: unknown = addon.takeHeld()
+const waitMode: addon.WaitMode = 'poll'
+addon.waitOnCall(waitMode, () => new Promise<number>(() => {}))
+export const lateWait: string | null = addon.lateWaitResult()
+export const latePoll: Promise<string> = addon.pollLateCall()
 export const envHit: [string, number] = addon.envHit()
 addon.envReset('label')
 export const envTaken: number | null = addon.envTake()

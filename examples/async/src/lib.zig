@@ -442,6 +442,107 @@ pub fn useHeldLate() !LateUse {
     return result;
 }
 
+// --- a wait on a call whose env goes away (#44) ---------------------------------
+
+/// A call into a worker that another thread waits for, while the worker
+/// exits (process-wide).
+var late_wait: struct {
+    mutex: std.Io.Mutex = .init,
+    /// The waiting thread, joined once it has a result.
+    thread: ?std.Thread = null,
+    /// How its wait ended: "returned", "threw" or the error's name.
+    result: ?[]const u8 = null,
+    /// A call `pollLateCall` polls.
+    pending: ?Ask.Pending = null,
+} = .{};
+
+/// How `waitOnCall` waits for the answer.
+pub const WaitMode = enum {
+    /// `callWait` on a thread of its own.
+    call_wait,
+    /// `start` here, `Pending.wait` on a thread of its own.
+    wait,
+    /// `start` here, polled by the task `pollLateCall` makes.
+    poll,
+};
+
+fn lateOutcome(outcome: anytype) []const u8 {
+    const o = outcome catch |err| return @errorName(err);
+    return switch (o) {
+        .returned => "returned",
+        .threw => |thrown| blk: {
+            thrown.deinit();
+            break :blk "threw";
+        },
+    };
+}
+
+fn lateWaitThread(ask: ?Ask, pending: ?Ask.Pending) void {
+    const result = if (pending) |p| lateOutcome(p.wait(napi.allocator)) else blk: {
+        defer ask.?.release();
+        break :blk lateOutcome(ask.?.callWait(napi.allocator, .{1}));
+    };
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    late_wait.result = result;
+}
+
+/// Calls `ask(1)` and waits for the answer on another thread (or in a
+/// task: `.poll`), however long it takes - e.g. for a promise that never
+/// settles, in a worker that exits meanwhile.
+pub fn waitOnCall(mode: WaitMode, ask: Ask) !void {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    if (mode == .call_wait) {
+        errdefer ask.release();
+        late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ ask, null });
+        return;
+    }
+    defer ask.release();
+    const pending = try ask.start(.{1});
+    if (mode == .poll) {
+        late_wait.pending = pending;
+        return;
+    }
+    errdefer pending.deinit();
+    late_wait.thread = try std.Thread.spawn(napi.thread_config, lateWaitThread, .{ null, pending });
+}
+
+/// How the wait `waitOnCall` started on a thread ended, or null while it
+/// still waits.
+pub fn lateWaitResult() ?[]const u8 {
+    late_wait.mutex.lockUncancelable(io);
+    const result = late_wait.result orelse {
+        late_wait.mutex.unlock(io);
+        return null;
+    };
+    late_wait.result = null;
+    const thread = late_wait.thread;
+    late_wait.thread = null;
+    late_wait.mutex.unlock(io);
+    if (thread) |t| t.join();
+    return result;
+}
+
+fn pollLateWork(alloc: std.mem.Allocator, waker: napi.Waker) !napi.Poll([]const u8) {
+    late_wait.mutex.lockUncancelable(io);
+    defer late_wait.mutex.unlock(io);
+    const pending = late_wait.pending orelse return error.NothingPending;
+    return switch (pending.poll(alloc, waker)) {
+        .pending => .pending,
+        .ready => |outcome| blk: {
+            late_wait.pending = null;
+            break :blk .{ .ready = lateOutcome(outcome) };
+        },
+    };
+}
+
+/// Waits - in this env, holding no thread - for the call that
+/// `waitOnCall('poll', ...)` started; resolves with how its wait ended.
+pub fn pollLateCall() napi.Async([]const u8) {
+    return .spawn(pollLateWork, .{});
+}
+
 // --- a value of the addon's own per env (napi.InstanceData) -------------------
 
 var per_env_deinits = std.atomic.Value(u32).init(0);

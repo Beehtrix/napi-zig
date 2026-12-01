@@ -2,7 +2,7 @@ import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
-import { addon, addonPath, runtime, wasm, wasmLoaderPath } from '../load.mjs'
+import { addon, addonPath, eventually, runtime, wasm, wasmLoaderPath } from '../load.mjs'
 
 // A wasm module loaded in a worker is an instance of its own, with its own
 // memory: nothing the worker holds can reach this thread's instance.
@@ -25,7 +25,10 @@ function assertNoLeak(before) {
 /// env is torn down: the end of a teardown releases the per-env values
 /// (napi.InstanceData), after late calls were stopped. (Node.js and Bun
 /// have done so when `exit` is emitted; Deno may finish a little later.)
-async function inWorker(code, { terminate = false } = {}) {
+///
+/// `onMessage(message, worker)`, if given, runs on that first message (then
+/// the worker should exit by itself).
+async function inWorker(code, { terminate = false, onMessage } = {}) {
   const deinits = addon.envStateDeinits()
   const message = await new Promise((resolve, reject) => {
     const worker = new Worker(
@@ -38,6 +41,7 @@ async function inWorker(code, { terminate = false } = {}) {
     let message
     worker.once('message', (m) => {
       message = m
+      onMessage?.(m, worker)
       if (terminate) worker.terminate().catch(reject)
     })
     worker.once('error', reject)
@@ -121,6 +125,95 @@ describe('handles that outlive their env (#35)', () => {
     assert.throws(() => addon.takeHeld(), /belongs to another JavaScript environment/)
     assertNoLeak(before)
   })
+})
+
+describe('a wait on a call whose env goes away (#44)', () => {
+  // The callback runs in a worker and returns a promise that never
+  // settles; the worker exits (or is terminated) while another thread -
+  // or a task of this env - waits for that promise. The wait ends with
+  // Closing, and the call's reply is freed.
+  // (`settle`: the promise is resolved as the worker exits, so its
+  // reaction races with the teardown. `queued`: the worker goes before
+  // the callback runs - it exits at once, or is terminated while busy.)
+  const worker = (mode, { settle, queued, terminate }) => queued
+    ? `addon.waitOnCall(${JSON.stringify(mode)}, () => 1)
+      parentPort.postMessage('queued')
+      ${terminate ? 'for (;;) {}' : 'process.exit(0)'}`
+    : `let resolve
+      addon.waitOnCall(${JSON.stringify(mode)}, () => {
+        parentPort.postMessage('called')
+        return new Promise((r) => { resolve = r })
+      })
+      parentPort.once('message', () => {
+        ${settle ? 'resolve(1)' : ''}
+        process.exit(0)
+      })`
+
+  async function waitOnGoneWorker(mode, terminate, { settle = false, queued = false } = {}) {
+    let polled
+    await inWorker(worker(mode, { settle, queued, terminate }), {
+      terminate,
+      onMessage: (_, worker) => {
+        // (Started before the worker goes, so that it parks first.)
+        if (mode === 'poll') polled = addon.pollLateCall()
+        if (!terminate && !queued) worker.postMessage('exit')
+      },
+    })
+    if (mode === 'poll') {
+      let timer
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the task polling the call was never woken')), 10_000)
+      })
+      try {
+        return await Promise.race([polled, timeout])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    let result = null
+    await eventually(() => (result = addon.lateWaitResult()) !== null, 'the waiting thread to wake', 10_000)
+    return result
+  }
+
+  for (const mode of ['call_wait', 'wait', 'poll']) {
+    for (const terminate of [false, true]) {
+      test(`${mode}: the worker ${terminate ? 'is terminated' : 'exits'}`, { skip: sharedMemory }, async () => {
+        // (The first task that polls makes this env's pool of wakers,
+        // which it keeps.)
+        assert.equal(await waitOnGoneWorker(mode, terminate), 'Closing')
+        const before = addon.liveAllocations()
+        for (let round = 0; round < 3; round++) assert.equal(await waitOnGoneWorker(mode, terminate), 'Closing')
+        assertNoLeak(before)
+      })
+    }
+
+    test(`${mode}: a settle racing with the teardown is taken once`, { skip: sharedMemory }, async () => {
+      await waitOnGoneWorker(mode, false, { settle: true })
+      const before = addon.liveAllocations()
+      for (let round = 0; round < 5; round++) {
+        assert.match(await waitOnGoneWorker(mode, false, { settle: true }), /^(returned|Closing)$/)
+      }
+      assertNoLeak(before)
+    })
+
+    for (const terminate of [false, true]) {
+      // (Deno does not tear down the env of a worker terminated in the
+      // middle of running JS: nothing tells a waiting thread then.)
+      const busy = terminate && runtime === 'deno' ? 'Deno keeps the env of a worker terminated while busy' : false
+      test(`${mode}: a call still queued when its worker ${terminate ? 'is terminated' : 'exits'}`, { skip: sharedMemory || busy }, async () => {
+        assert.equal(await waitOnGoneWorker(mode, terminate, { queued: true }), 'Closing')
+        const before = addon.liveAllocations()
+        for (let round = 0; round < 3; round++) assert.equal(await waitOnGoneWorker(mode, terminate, { queued: true }), 'Closing')
+        // Deno does not finalize a thread-safe function at env teardown,
+        // nor (always) run the calls still queued: their arguments may
+        // stay (one block a call), though the waiting side is told.
+        if (runtime === 'deno') {
+          const grown = addon.liveAllocations() - before
+          assert.ok(grown >= 0 && grown <= 3, `live allocations grew by ${grown}`)
+        } else assertNoLeak(before)
+      })
+    }
+  }
 })
 
 describe('napi.InstanceData(T)', () => {

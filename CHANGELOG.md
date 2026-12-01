@@ -5,6 +5,22 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
+## [Unreleased]
+
+### Fixed
+
+- **A wait on a thread-safe call whose env goes away ends** (#44).
+  `callWait`, and `start` followed by `Pending.wait` / `timedWait` /
+  `poll`, waited forever when the callback's env (a worker that exits or
+  is terminated) was torn down while a promise the callback returned
+  was still pending, and the reply leaked. The env's teardown now
+  settles every result it has yet to settle with `error.Closing` and the
+  reply is freed once, also when the promise settles as the teardown
+  runs. The same goes for a call still queued at teardown under a host
+  that never runs it (Deno), and a call whose callback could not run
+  because its worker was being terminated ends with `error.Closing`
+  rather than `error.Unexpected`.
+
 ## [1.14.0]
 
 ### Added
