@@ -5,7 +5,7 @@ All notable changes to napi-zig are recorded here. The format follows
 follows [Semantic Versioning](https://semver.org/). `docs/API.md` defines
 what the version number covers.
 
-## [Unreleased]
+## [1.10.0]
 
 ### Fixed
 
@@ -18,8 +18,6 @@ what the version number covers.
   timeouts under Bun with the threaded WebAssembly build). The two
   underlying objects now hold each other, and the next step starts before
   the last one's side is let go.
-
-## [1.10.0]
 
 ### Added
 
