@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
-import { packageFiles, platformPackageName } from './artifacts.mjs'
+import { packageFiles, platformPackageName, staleTargets } from './artifacts.mjs'
 import { run } from './exec.mjs'
 
 /**
@@ -41,6 +41,9 @@ export function publishPlan(project) {
 
   const problems = []
   const dirs = []
+  for (const id of staleTargets(project)) {
+    problems.push(`npm/${id}: ${id} is not in "napi.targets" (remove it with "napi-zig artifacts --clean", or add it)`)
+  }
   for (const id of readdirSync(npmDir).sort()) {
     const dir = join(npmDir, id)
     const manifestPath = join(dir, 'package.json')

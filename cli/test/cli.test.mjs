@@ -592,3 +592,117 @@ console.log(JSON.stringify({ sum: addon.sum(2, 3), wasm: ${loaded('wasm32-wasi')
     assert.match(none.stderr, /no binary found .* nor a WebAssembly build/)
   })
 })
+
+// Packaging and publishing of a project whose binaries are stand-ins: no
+// zig, and a fake npm whose registry is a file.
+describe('artifacts and publish (fake binaries, fake registry)', () => {
+  let dir
+  let project
+  let registry
+  let log
+  let fakeNpm
+  const targets = ['linux-x64-gnu', 'linux-arm-gnueabihf', 'win32-ia32', 'freebsd-x64']
+
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), 'napi-zig-release-'))
+    project = join(dir, 'demo')
+    mkdirSync(join(project, 'out'), { recursive: true })
+    writeFileSync(join(project, 'package.json'), JSON.stringify({
+      name: '@acme/demo',
+      version: '1.2.3',
+      main: 'index.js',
+      license: 'MIT',
+      publishConfig: { registry: 'https://registry.example.test/' },
+      napi: { name: 'demo', targets },
+    }, null, 2))
+    writeFileSync(join(project, 'index.js'), '')
+    for (const id of targets) writeFileSync(join(project, 'out', `demo.${id}.node`), id)
+
+    // The registry: one "name@version" per line. `npm view` answers the
+    // version, or E404 as npm does for a package it does not know; `npm
+    // publish` adds the package in its directory, and fails once
+    // FAKE_NPM_PUBLISHES packages are out (a rate limit, say).
+    registry = join(dir, 'registry.txt')
+    log = join(dir, 'npm-calls.jsonl')
+    fakeNpm = join(dir, 'fake-npm.cjs')
+    writeFileSync(fakeNpm, `#!/usr/bin/env node
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cwd: process.cwd(), args }) + '\\n')
+const published = fs.existsSync(${JSON.stringify(registry)}) ? fs.readFileSync(${JSON.stringify(registry)}, 'utf8').split('\\n').filter(Boolean) : []
+if (args[0] === 'view') {
+  if (process.env.FAKE_NPM_VIEW_FAILS) { console.error('npm error code ETIMEDOUT'); process.exit(1) }
+  if (published.includes(args[1])) { console.log(JSON.stringify(args[1].slice(args[1].lastIndexOf('@') + 1))); process.exit(0) }
+  console.error('npm error code E404'); console.error('npm error 404 Not Found - GET ' + args[1]); process.exit(1)
+}
+if (args[0] === 'publish') {
+  const limit = process.env.FAKE_NPM_PUBLISHES
+  if (limit !== undefined && published.length >= Number(limit)) { console.error('npm error code E429'); process.exit(1) }
+  const { name, version } = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+  if (published.includes(name + '@' + version)) { console.error('npm error code E403 cannot publish over'); process.exit(1) }
+  fs.appendFileSync(${JSON.stringify(registry)}, name + '@' + version + '\\n')
+  process.exit(0)
+}
+process.exit(2)
+`)
+    chmodSync(fakeNpm, 0o755)
+  })
+  after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [])
+  const publishedNames = () => (existsSync(registry) ? readFileSync(registry, 'utf8').trim().split('\n').filter(Boolean) : [])
+
+  test('artifacts takes the binaries from --out-dir', () => {
+    const plain = napiZig(['artifacts'], project)
+    assert.equal(plain.status, 0, plain.output)
+    for (const id of targets) assert.match(plain.stderr, new RegExp(`demo\\.${id}\\.node has not been built yet`))
+
+    const result = napiZig(['artifacts', '--out-dir', 'out'], project)
+    assert.equal(result.status, 0, result.output)
+    assert.doesNotMatch(result.stderr, /has not been built yet/)
+    for (const id of targets) assert.equal(readFileSync(join(project, 'npm', id, `demo.${id}.node`), 'utf8'), id)
+    const manifest = (id) => JSON.parse(readFileSync(join(project, 'npm', id, 'package.json'), 'utf8'))
+    const fields = (id) => [manifest(id).os, manifest(id).cpu, manifest(id).libc]
+    assert.deepEqual(fields('linux-arm-gnueabihf'), [['linux'], ['arm'], ['glibc']])
+    assert.deepEqual(fields('win32-ia32'), [['win32'], ['ia32'], undefined])
+    assert.deepEqual(fields('freebsd-x64'), [['freebsd'], ['x64'], undefined])
+    assert.deepEqual(manifest('freebsd-x64').publishConfig, { registry: 'https://registry.example.test/' })
+    // (An absolute --out-dir too.)
+    const absolute = napiZig(['artifacts', '--out-dir', join(project, 'out'), '--target', 'win32-ia32'], project)
+    assert.equal(absolute.status, 0, absolute.output)
+    assert.doesNotMatch(absolute.stderr, /has not been built yet/)
+  })
+
+  test('artifacts reports packages of targets no longer listed; --clean removes them', () => {
+    const packagePath = join(project, 'package.json')
+    const pkg = JSON.parse(readFileSync(packagePath, 'utf8'))
+    // freebsd-x64 is dropped from the list after it was packaged.
+    pkg.napi.targets = targets.filter((id) => id !== 'freebsd-x64')
+    writeFileSync(packagePath, JSON.stringify(pkg, null, 2))
+
+    const warned = napiZig(['artifacts', '--out-dir', 'out'], project)
+    assert.equal(warned.status, 0, warned.output)
+    assert.match(warned.stderr, /npm\/freebsd-x64 is not in "napi.targets" and would be published; remove it with "napi-zig artifacts --clean"/)
+    assert.ok(existsSync(join(project, 'npm', 'freebsd-x64')), 'only reported')
+    // publish refuses it.
+    const refused = napiZig(['publish', '--dry-run'], project, { NAPI_ZIG_NPM: fakeNpm })
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /npm\/freebsd-x64: freebsd-x64 is not in "napi.targets"/)
+    assert.deepEqual(calls(), [], 'npm was not run')
+    // A target asked for on the command line is not stale.
+    const asked = napiZig(['artifacts', '--out-dir', 'out', '--target', 'freebsd-x64'], project)
+    assert.equal(asked.status, 0, asked.output)
+    assert.doesNotMatch(asked.stderr, /is not in "napi.targets"/)
+
+    const cleaned = napiZig(['artifacts', '--out-dir', 'out', '--clean'], project)
+    assert.equal(cleaned.status, 0, cleaned.output)
+    assert.match(cleaned.stdout, /removed npm\/freebsd-x64/)
+    assert.ok(!existsSync(join(project, 'npm', 'freebsd-x64')))
+    assert.deepEqual(readdirSync(join(project, 'npm')).sort(), [...pkg.napi.targets].sort())
+    const cleanedPkg = JSON.parse(readFileSync(packagePath, 'utf8'))
+    assert.deepEqual(Object.keys(cleanedPkg.optionalDependencies).sort(), pkg.napi.targets.map((id) => `@acme/demo-${id}`).sort())
+    // Unknown target ids fail before anything is written.
+    assert.equal(napiZig(['artifacts', '--target', 'plan9-x64'], project).status, 1)
+    assert.ok(!existsSync(join(project, 'npm', 'plan9-x64')))
+  })
+})

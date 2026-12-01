@@ -6,7 +6,7 @@ Node.js addons written in Zig. No dependencies; it drives `zig build`.
 ```
 napi-zig new <name> [--napi-path <dir>]   scaffold a project (with a CI workflow)
 napi-zig build [--target <id>]... [--all] build <name>.<target>.node + index.d.ts
-napi-zig artifacts                        create npm/<target>/ packages
+napi-zig artifacts [--out-dir <dir>] [--clean]  create npm/<target>/ packages
 napi-zig publish [--dry-run]              npm publish the platform packages, then the main one
 napi-zig targets                          list supported targets
 ```
@@ -43,7 +43,11 @@ Project configuration lives in `package.json`:
 
 `artifacts` writes one package per target under `npm/<target>/`, listed as
 `optionalDependencies` of the main package, and the generated `index.js`
-loads the one that fits the machine. The WebAssembly targets are packaged
+loads the one that fits the machine. It takes the binaries from where
+`build` put them: next to `package.json`, or the `--out-dir` given to both.
+A package under `npm/` for a target no longer in `napi.targets` is
+reported (and `publish` refuses it); `artifacts --clean` removes it and its
+`optionalDependencies` entry. The WebAssembly targets are packaged
 too: `npm/wasm32-wasi/` holds `<name>.wasm32-wasi.wasm` and the loader
 `<name>.wasm32-wasi.cjs` (its `main`), depends on `@emnapi/core` and
 `@emnapi/runtime`, and installs on every platform; `wasm32-wasi-threads`

@@ -849,6 +849,7 @@ hoặc `node.dll`/`libnode.dll` - như delay-load hook của node-gyp - nên ch�
 ```sh
 napi-zig build --all        # build mọi target trong package.json "napi.targets"
 napi-zig artifacts          # tạo npm/<target>/package.json (os/cpu/libc) + optionalDependencies
+                            # (--out-dir: nơi build --out-dir ghi binary; --clean: xoá gói của target đã bỏ)
 napi-zig publish --dry-run  # kiểm tra; bỏ --dry-run để publish thật
 ```
 

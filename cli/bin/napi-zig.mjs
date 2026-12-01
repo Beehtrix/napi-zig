@@ -31,11 +31,14 @@ Usage:
       file. wasm32-wasi and wasm32-wasi-threads write <name>.<target>.wasm
       plus the <name>.<target>.cjs that loads it through emnapi.
 
-  napi-zig artifacts [--target <id>]...
+  napi-zig artifacts [--target <id>]... [--out-dir <dir>] [--clean]
       Create npm/<target>/ packages for the built binaries and list them as
       optionalDependencies in package.json. A wasm target's package carries
       the .wasm and its loader and depends on emnapi; the generated index.js
       falls back to it where no native binary fits.
+        --out-dir <dir> where the binaries are (as given to build --out-dir)
+        --clean         remove npm/<target>/ packages of targets no longer in
+                        "napi.targets" (without it they are only reported)
 
   napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
       Verify the npm/<target>/ packages, then "npm publish" each of them and
@@ -66,6 +69,7 @@ function main() {
       access: { type: 'string' },
       provenance: { type: 'boolean' },
       'out-dir': { type: 'string' },
+      clean: { type: 'boolean' },
       cwd: { type: 'string' },
       'napi-path': { type: 'string' },
       'napi-url': { type: 'string' },
@@ -103,7 +107,7 @@ function main() {
       })
       break
     case 'artifacts':
-      artifacts({ cwd: values.cwd, targets: values.target })
+      artifacts({ cwd: values.cwd, targets: values.target, outDir: values['out-dir'], clean: values.clean })
       break
     case 'publish':
       publish({

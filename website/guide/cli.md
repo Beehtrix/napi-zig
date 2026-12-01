@@ -51,7 +51,7 @@ dependency, so `npx napi-zig ...` uses that version.
 ```
 napi-zig new <name> [--napi-path <dir>] [--napi-url <url>]
 napi-zig build [--target <id>]... [--all] [--debug] [--optimize <m>] [--glibc <ver>] [--dynamic-host] [-- <zig build args>]
-napi-zig artifacts [--target <id>]...
+napi-zig artifacts [--target <id>]... [--out-dir <dir>] [--clean]
 napi-zig publish [--dry-run] [--tag <tag>] [--otp <code>] [--provenance] [--access <a>]
 napi-zig targets
 ```
@@ -60,7 +60,7 @@ napi-zig targets
 | --- | --- |
 | `new` | scaffolds a project: `src/lib.zig`, `build.zig`, the `index.js` loader, `browser.mjs`, tests, a GitHub Actions workflow |
 | `build` | runs `zig build` and writes `<name>.<target>.node` (+ `index.d.ts`) next to `package.json`; defaults to the host platform, optimized (`fast`) |
-| `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies` |
+| `artifacts` | creates `npm/<target>/` packages (with `os`, `cpu`, `libc`) and lists them in `optionalDependencies`; takes the binaries from `--out-dir` if `build` wrote them there; reports packages of targets no longer in `napi.targets`, and `--clean` removes them |
 | `publish` | verifies the packages, then `npm publish`es each platform package and finally the main one; `--dry-run` uploads nothing |
 | `targets` | lists the target ids |
 

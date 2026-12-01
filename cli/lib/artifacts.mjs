@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { loadProject } from './project.mjs'
 import { binaryName, findTarget } from './targets.mjs'
@@ -37,12 +37,20 @@ export function packageFiles(project, target) {
  *   npm/wasm32-wasi/<name>.wasm32-wasi.wasm
  *   npm/wasm32-wasi/<name>.wasm32-wasi.cjs
  *   npm/wasm32-wasi/<name>.wasm32-wasi.browser.mjs
+ *
+ * The binaries are taken from `outDir` (default: next to package.json),
+ * where `napi-zig build --out-dir` wrote them. A package under npm/ for a
+ * target that is neither in "napi.targets" (if set) nor asked for is
+ * stale: it is reported, and with `clean` removed, with its
+ * optionalDependencies entry.
  */
 export function artifacts(options) {
   const project = loadProject(resolve(options.cwd ?? '.'))
   const { pkg, addonName } = project
   const targets = options.targets?.length ? options.targets : project.targets
   if (!targets.length) throw new Error('no targets: pass --target or set "napi.targets" in package.json')
+  for (const id of targets) findTarget(id) // fails before anything is written
+  const outDir = resolve(project.dir, options.outDir ?? '.')
 
   const created = []
   const missing = []
@@ -68,7 +76,7 @@ export function artifacts(options) {
     }
     writeFileSync(join(dir, 'package.json'), JSON.stringify(platformPackage, null, 2) + '\n')
 
-    const source = join(project.dir, binary)
+    const source = join(outDir, binary)
     if (existsSync(source)) copyFileSync(source, join(dir, binary))
     else missing.push(binary)
     // (Generated afresh: they only depend on the project.)
@@ -78,17 +86,44 @@ export function artifacts(options) {
     created.push(dir)
   }
 
+  const stale = staleTargets(project, targets)
   pkg.optionalDependencies = {
     ...pkg.optionalDependencies,
     ...Object.fromEntries(targets.map((id) => [platformPackageName(pkg, id), pkg.version])),
+  }
+  if (options.clean) {
+    for (const id of stale) {
+      rmSync(join(project.dir, 'npm', id), { recursive: true, force: true })
+      delete pkg.optionalDependencies[platformPackageName(pkg, id)]
+    }
   }
   writeFileSync(project.packagePath, JSON.stringify(pkg, null, 2) + '\n')
   const browser = updateBrowserEntry(project)
   if (browser) console.log(`napi-zig: browser.mjs now loads ${browser}`)
 
   for (const dir of created) console.log(`napi-zig: prepared ${dir}`)
-  for (const binary of missing) console.warn(`napi-zig: warning: ${binary} has not been built yet`)
-  return { created, missing }
+  for (const id of stale) {
+    if (options.clean) console.log(`napi-zig: removed npm/${id} (not in "napi.targets")`)
+    else console.warn(`napi-zig: warning: npm/${id} is not in "napi.targets" and would be published; remove it with "napi-zig artifacts --clean"`)
+  }
+  for (const binary of missing) console.warn(`napi-zig: warning: ${binary} has not been built yet (looked in ${outDir})`)
+  return { created, missing, stale, removed: options.clean ? stale : [] }
+}
+
+/**
+ * The directories under npm/ that hold a package for a target that is
+ * neither in "napi.targets" nor in `targets` (left over from an earlier
+ * target list). Directories without a package.json are not ours to judge.
+ */
+export function staleTargets(project, targets = []) {
+  const npmDir = join(project.dir, 'npm')
+  // (Without "napi.targets" there is no list to compare with.)
+  if (!project.targets.length || !existsSync(npmDir)) return []
+  const wanted = new Set([...project.targets, ...targets])
+  return readdirSync(npmDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !wanted.has(entry.name) && existsSync(join(npmDir, entry.name, 'package.json')))
+    .map((entry) => entry.name)
+    .sort()
 }
 
 /**

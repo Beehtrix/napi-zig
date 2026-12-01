@@ -27,6 +27,16 @@ what the version number covers.
 
 ### Fixed
 
+- **`napi-zig artifacts` ignored `--out-dir` and kept stale packages**
+  (#27). It looked for the binaries next to `package.json` only, so after
+  `napi-zig build --out-dir dist` every one was reported as not built; it
+  now takes `--out-dir` (relative to the project, or absolute) as `build`
+  does. A package under `npm/` for a target that is no longer in
+  `napi.targets` (nor passed with `--target`) used to stay there and be
+  published with the rest: `artifacts` now warns about it, `artifacts
+  --clean` removes it together with its `optionalDependencies` entry, and
+  `publish` refuses to run while one is there. Unknown `--target` ids
+  fail before anything is written.
 - **Timing-dependent async tests** (#28). Tests in `examples/async` that
   slept a few milliseconds and hoped the thread pool had got somewhere
   (`async_generator`, `threadsafe_return`, `cancel`) now wait for the
