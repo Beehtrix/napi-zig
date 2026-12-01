@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
-import { addon } from '../load.mjs'
+import { addon, wasm } from '../load.mjs'
 
 describe('constants', () => {
   test('are exported with their Zig names', () => {
@@ -64,8 +64,11 @@ describe('numbers and booleans', () => {
     }
     assert.throws(() => addon.negateI128(2n ** 127n), RangeError)
     assert.throws(() => addon.halveU128(-1n), RangeError)
-    // Node-API's own message for the failed call (1.12.1: was "Node-API call failed").
-    assert.throws(() => addon.bigTimesTwo(1), { name: 'TypeError', message: /^A bigint was expected/ })
+    // Node-API's own message for the failed call (1.12.1: was "Node-API call
+    // failed"). emnapi answers napi_number_expected here, and WebAssembly
+    // reports the status with Node.js's text for it.
+    const notBigint = wasm ? /^A number was expected \(napi_number_expected\)$/ : /^A bigint was expected$/
+    assert.throws(() => addon.bigTimesTwo(1), { name: 'TypeError', message: notBigint })
   })
 })
 
@@ -272,8 +275,9 @@ describe('raw values and callbacks', () => {
 
   test('failed Node-API calls report the host\'s message', () => {
     assert.equal(addon.arrayLength([1, 2, 3]), 3)
-    assert.throws(() => addon.arrayLength({}), { name: 'TypeError', message: /^An array was expected/ })
-    assert.throws(() => addon.arrayLength(5), { name: 'TypeError', message: /^An array was expected/ })
+    const notArray = wasm ? /^An array was expected \(napi_array_expected\)$/ : /^An array was expected$/
+    assert.throws(() => addon.arrayLength({}), { name: 'TypeError', message: notArray })
+    assert.throws(() => addon.arrayLength(5), { name: 'TypeError', message: notArray })
   })
 
   test('exceptions thrown by callbacks propagate unchanged', () => {
