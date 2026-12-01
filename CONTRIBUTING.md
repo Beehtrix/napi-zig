@@ -149,8 +149,10 @@ Add a `CHANGELOG.md` entry under the next version.
 ## Releasing (maintainers)
 
 1. Bump `.version` in `build.zig.zon` and `version` in `cli/package.json`,
-   and move the `CHANGELOG.md` entries under the new version; merge that to
-   `main`.
+   the `version` constant in `website/.vitepress/config.mts` and the
+   `zig fetch ...#vX.Y.Z` lines of the two `website/**/getting-started.md`
+   pages, and move the `CHANGELOG.md` entries under the new version; merge
+   that to `main`.
 2. Actions → **Release** → *Run workflow*, with the tag (e.g. `v1.12.1`). It
    runs the tests, checks the versions match, creates and pushes the tag, and
    publishes `@hunghg255/napi-zig-cli` through npm Trusted Publishing (no

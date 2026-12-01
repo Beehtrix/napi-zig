@@ -7,6 +7,15 @@ what the version number covers.
 
 ## [1.12.1]
 
+### Added
+
+- **Documentation site** (`website/`, VitePress, deployed to
+  https://hunghg255.github.io/napi-zig/ by `.github/workflows/docs.yml`):
+  a getting-started guide, a guide per topic, a migration guide from
+  napi-rs, and pages generated from `docs/API.md`, `CHANGELOG.md`,
+  `CONTRIBUTING.md` and `bench/README.md`; home and getting started also
+  in Vietnamese.
+
 ### Fixed
 
 - **Class accessors could crash on Node.js with a foreign receiver.** V8
