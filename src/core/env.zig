@@ -358,6 +358,10 @@ pub const InstanceData = struct {
     /// A buffer `Env.createString` transcodes large strings into, kept
     /// for the next one: null while it is in use.
     transcode_buffer: ?[]align(2) u8 = null,
+    /// The last conversion error whose message got a path (weak; see
+    /// `convert.atPath`, 1.13): an outer value then extends that path
+    /// instead of starting one.
+    path_error: c.napi_ref = null,
 
     /// `name`: what the class is called in JS (its export name).
     pub const Constructor = struct { id: *const anyopaque, ref: c.napi_ref, name: []const u8 = "" };
@@ -384,6 +388,7 @@ pub const InstanceData = struct {
         data.task_hubs.deinit(.{ .raw = raw_env });
         if (data.spare_call_arena) |state| state.promote(config.allocator).deinit();
         if (data.transcode_buffer) |buffer| config.allocator.free(buffer);
+        if (data.path_error != null) _ = c.napi_delete_reference(raw_env, data.path_error);
         config.allocator.destroy(data);
     }
 };

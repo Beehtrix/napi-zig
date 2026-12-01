@@ -1,7 +1,7 @@
 // Type-level test: this file must compile against the generated index.d.ts.
 // `test/types.test.mjs` runs the TypeScript compiler over it.
 import * as addon from 'basic'
-import type { Account, Color, Command, Event, Point, Rect, Shape } from 'basic'
+import type { Account, Color, Command, Drawing, Event, Point, Rect, Shape } from 'basic'
 
 export const version: string = addon.VERSION
 export const total: number = addon.sum(1, 2)
@@ -19,6 +19,15 @@ export const area: number = addon.rectArea({ ...rect, fillColor: 'green' })
 export const color: Color = addon.nextColor('red')
 export const shape: Shape = addon.unitSquare()
 export const shapeArea: number = addon.shapeArea({ type: 'circle', value: 2 }) + addon.shapeArea({ type: 'empty' })
+// Nested input (1.13: errors name the failing path).
+export const drawingSize: number = addon.drawingSize({
+  lines: [{ at: { x: 0, y: 0 }, to: { x: 1, y: 1 } }],
+  layers: { base: [{ x: 1, y: 2 }] },
+  weights: new Map([['a', [1, 2]]]),
+  span: [1, { x: 0, y: 0 }],
+} satisfies Drawing)
+// @ts-expect-error a line's points are objects
+addon.drawingSize({ lines: [{ at: 1, to: 2 }] })
 export const event: Event = addon.echoEvent({ kind: 'click', x: 1, y: 2 })
 if (event.kind === 'key') {
   const code: string = event.code
