@@ -1,0 +1,12 @@
+# Keeps the GitHub Actions the workflows use up to date. (The Bun and Deno
+# versions in ci.yml are inputs, which Dependabot does not track: they are
+# bumped by hand, see "Runtime versions" in CONTRIBUTING.md.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

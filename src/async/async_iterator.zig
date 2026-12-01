@@ -19,8 +19,19 @@
 //! (concurrent `next()` calls queue up). `next` has the same shapes as for
 //! `napi.Iterator` (`?Item` or `!?Item`, optional allocator - here an arena
 //! that lives until the item has been converted). Leaving a `for await`
-//! loop early calls `return()`, which ends the iteration; `deinit` runs on
-//! the JS thread once the JS object is collected and no step is in flight.
+//! loop early calls `return()`, which ends the iteration.
+//!
+//! ## When `deinit` runs
+//!
+//! On the JS thread, once the iteration is over - `return()`, the end
+//! (`next` returned null), an error, or a `throw()` that ends it - and no
+//! step is in flight: right away, or when the step in flight finishes
+//! (from 1.15; before, only once the JS object was collected, which a
+//! conservative collector such as Bun's may put off indefinitely). Items
+//! already read ahead are still handed out after the end; `return()`
+//! drops them. Later `next()` / `return()` calls answer `{ done: true }`
+//! without touching the value. An iterator dropped before its end runs
+//! `deinit` once it is collected (and no step is in flight).
 //!
 //! ## Read-ahead and backpressure
 //!
@@ -77,10 +88,16 @@ pub fn AsyncIterator(comptime Iter: type) type {
         pub const Item = E.Item;
         pub const napi_ts = .{ .async_iterator = Item };
 
-        const type_tag: c.napi_type_tag = .{
-            .lower = 0x6e6170692d616974, // "napi-ait"
-            .upper = std.hash.Wyhash.hash(3, @typeName(Iter)),
-        };
+        const type_tag: c.napi_type_tag = config.typeTag(0x6e6170692d616974, @typeName(Iter)); // "napi-ait"
+
+        /// Runs `Iter.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(Iter, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const box = try E.createOwned(env, self.state, self.read_ahead);
@@ -317,6 +334,9 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
             returned_pending: std.atomic.Value(bool) = .init(false),
             /// The JS object is gone: only waiting requests remain.
             collected: bool = false,
+            /// `T.deinit` has run (an owned value, once the iteration is
+            /// over and no step uses it; 1.15).
+            retired: bool = false,
             /// Released while a wake was still on its way to the JS
             /// thread; the wake frees the memory.
             dead: bool = false,
@@ -407,8 +427,8 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
             if (borrowed) {
                 _ = c.napi_delete_reference(env.raw, box.instance);
                 box.owner.destroy(box.owner.context, env);
-            } else if (@hasDecl(T, "deinit")) {
-                box.state.deinit();
+            } else {
+                retire(box);
             }
             // A waker may be called until `deinit` returns, so a wake
             // posted just before may still be on its way.
@@ -417,6 +437,26 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
                 return;
             }
             config.allocator.destroy(box);
+        }
+
+        /// Runs an owned value's `deinit` (once). The box - and with it the
+        /// waker's hub - stays until the JS object is collected, so a wake
+        /// that comes after is harmless.
+        fn retire(box: *Box) void {
+            if (borrowed or box.retired) return;
+            box.retired = true;
+            if (@hasDecl(T, "deinit")) box.state.deinit();
+        }
+
+        /// Once the iteration is over and no step uses the value, an owned
+        /// value is released at once rather than when the JS object is
+        /// collected (which a conservative collector may put off for
+        /// long, holding whatever the value holds: threads blocked on a
+        /// channel, files, sockets). Items already read ahead stay for
+        /// `next()`. A class instance's value (borrowed) is the
+        /// instance's own: it goes with the instance.
+        fn settleEnd(box: *Box) void {
+            if (box.finished and !box.in_flight) retire(box);
         }
 
         /// A step starts: it holds the box (and a borrowed value's
@@ -575,6 +615,7 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
             } else {
                 pump(env, box) catch |err| failWaiters(env, box, err);
             }
+            settleEnd(box);
         }
 
         /// Runs the parked (or just returned) step again; it is still in
@@ -662,6 +703,8 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
 
         fn failWaiters(env: Env, box: *Box, err: anyerror) void {
             box.finished = true;
+            // (Every caller has ended the step in flight, if any.)
+            defer settleEnd(box);
             box.answers_request = false;
             const reason = env.takeException() orelse (env.createZigError(err) catch null);
             while (box.requests.items.len > 0) {
@@ -685,6 +728,8 @@ pub fn Engine(comptime T: type, comptime mode: Mode, comptime what: []const u8) 
                 // (A step in flight still answers the oldest request.)
                 endWaiters(env, box);
             }
+            // (Or, with a step in flight, once that step is over.)
+            settleEnd(box);
         }
 
         /// `next(value)`, `return(value)` or `throw(value)` from JS: a

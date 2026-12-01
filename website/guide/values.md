@@ -57,6 +57,11 @@ addon.cursorNext(cursor)            // null
 addon.cursorNext(addon.tallyNew())  // TypeError: expected an External(Cursor)
 ```
 
+The tag also carries the addon (from 1.13, a hash of the name given to
+`addAddon`), so another napi-zig addon's `ExternalObject<'Cursor'>` is
+refused too, even though its type has the same name. Two addons built from
+the same source under different names refuse each other's handles.
+
 Use an External when JS should hold native state but never look inside it;
 use a [class](/guide/classes) when JS should call methods on it.
 `External(T).init(value)` makes one without a heap allocation of your own;
@@ -91,6 +96,13 @@ thread) and `deinitOnJsThread(env)`. A `Captured` must be handed to JS or
 released; otherwise the value is held until the env shuts down. It is what
 `napi.Outcome(T).threw` carries, so exceptions cross threads unchanged
 ([details](/guide/threads#waiting-for-the-result)).
+
+A `Captured` belongs to the env (thread) it was captured in. Released
+after that env is gone - a worker that exited while a native thread still
+held its value - `deinit()` only frees napi-zig's memory, since the value
+went with the env (from 1.14; before, it reached memory the
+host had freed, #35). Handed back to JS in another env, it throws an
+`Error` rather than use a reference that means nothing there.
 
 ## `napi.WeakRef`
 

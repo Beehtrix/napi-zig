@@ -27,6 +27,10 @@ pub const ErrorKind = @import("core/env.zig").ErrorKind;
 pub const Value = @import("core/value.zig").Value;
 pub const Ref = @import("core/value.zig").Ref;
 pub const This = @import("core/value.zig").This;
+/// A value of the addon's own per env (main thread, each worker), released
+/// at env teardown; use it instead of `napi_set_instance_data`, which
+/// napi-zig owns (Unreleased; experimental).
+pub const InstanceData = @import("core/instance_data.zig").InstanceData;
 
 pub const Buffer = @import("types/buffer.zig").Buffer;
 pub const ArrayBuffer = @import("types/buffer.zig").ArrayBuffer;
@@ -57,6 +61,12 @@ pub const ReadError = @import("async/stream_reader.zig").ReadError;
 pub const ReadableStream = @import("async/readable_stream.zig").ReadableStream;
 pub const Poll = @import("async/waker.zig").Poll;
 pub const Waker = @import("async/waker.zig").Waker;
+/// A one-shot event with a value: set from any thread, awaited by a step
+/// that takes a `Waker`, a task (`task()`) or a blocked thread (1.15).
+pub const Latch = @import("async/latch.zig").Latch;
+/// A bounded queue from any number of senders to one receiver, which an
+/// `AsyncIterator` or a step reads without a thread (1.15).
+pub const Channel = @import("async/channel.zig").Channel;
 pub const Symbol = @import("types/symbol.zig").Symbol;
 pub const WeakRef = @import("types/weak_ref.zig").WeakRef;
 pub const ExternalString = @import("types/external_string.zig").ExternalString;
@@ -136,9 +146,12 @@ test "c.zig only declares symbols that Node.js exports" {
 }
 
 test {
+    _ = @import("core/env.zig");
     _ = @import("core/naming.zig");
     _ = @import("typegen/typegen.zig");
     _ = @import("async/threadsafe_function.zig");
     _ = @import("async/waker.zig");
+    _ = @import("async/channel.zig");
     _ = @import("binding/function.zig");
+    _ = @import("convert/utf8.zig");
 }

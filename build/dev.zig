@@ -37,6 +37,16 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .{ .binding = .dynamic, .dir = "examples-dynamic" },
         .{ .binding = .import, .delay_load = true, .dir = "examples-delay-load" },
     };
+    // The basic example once more under another name (1.13): a second
+    // napi-zig addon with the very same types, whose handles the suite
+    // checks each build refuses (NAPI_ZIG_TWIN).
+    const twin = addAddonFrom(b, b, .{
+        .name = "basic_twin",
+        .root_source_file = b.path("examples/basic/src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .napi = undefined,
+    });
     for (node_examples) |name| {
         for (variants) |variant| {
             if (variant.delay_load and target.result.os.tag == .windows) continue;
@@ -53,8 +63,12 @@ pub fn addSteps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             example.installTo(b, if (variant.binding == .import) example_step else dynamic_step, .{ .custom = dir });
             const tests = nodeTests(b, b.fmt("examples/{s}/test", .{name}), example);
             (if (variant.binding == .import) node_step else node_dynamic_step).dependOn(&tests.step);
+            const is_basic = std.mem.eql(u8, name, "basic");
+            if (is_basic) tests.addPrefixedFileArg("--env=NAPI_ZIG_TWIN=", twin.node_file);
             inline for (.{ "bun", "deno" }) |runtime| {
-                @field(runtime_steps, runtime).dependOn(&runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example).step);
+                const runtime_tests = runtimeTests(b, runtime, b.fmt("examples/{s}/test", .{name}), example);
+                if (is_basic) runtime_tests.addPrefixedFileArg("--env=NAPI_ZIG_TWIN=", twin.node_file);
+                @field(runtime_steps, runtime).dependOn(&runtime_tests.step);
             }
         }
     }
@@ -290,8 +304,17 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
                 " (a type with its own fromNapi that never allocates can declare `pub const napi_no_arena = true;`)",
         },
         .{
-            .file = "generator_extends.zig",
-            .expected = "napi: generator_extends.Gen is a generator class (napi_iterator), which cannot extend another class",
+            .file = "generator_extends_flavour.zig",
+            .expected = "napi: generator_extends_flavour.Gen is a generator class (napi_iterator = .sync) but extends generator_extends_flavour.Base, a generator class of another flavour (.async)",
+        },
+        .{
+            .file = "generator_extends_item.zig",
+            .expected = "napi: generator_extends_item.Gen.next must yield u32 as generator_extends_item.Base, the generator class it extends",
+        },
+        .{
+            .file = "generator_extends_method.zig",
+            .expected = "napi: generator_extends_method.Plain.next would replace the iterator's next() inherited from the generator class generator_extends_method.Base; " ++
+                "to iterate differently, make generator_extends_method.Plain a generator class (napi_iterator) with hooks of its own",
         },
         .{
             .file = "unexported_class.zig",
@@ -310,6 +333,23 @@ fn addUnitTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         });
         bad.lib.expect_errors = .{ .contains = case.expected };
         unit_step.dependOn(&bad.lib.step);
+    }
+    // A root file without `napi.module(@This())` compiles, but would load
+    // as "Module did not self-register": the `.d.ts` step stops the build
+    // with the fix instead (#24).
+    {
+        const unregistered = addAddonFrom(b, b, .{
+            .name = "missing_module",
+            .root_source_file = b.path("tests/build_errors/missing_module.zig"),
+            .target = target,
+            .optimize = optimize,
+            .napi = undefined,
+        });
+        const typegen_run = unregistered.dts_step.?;
+        typegen_run.expectExitCode(1);
+        typegen_run.addCheck(.{ .expect_stderr_match = "missing_module.zig does not register the addon: add" });
+        typegen_run.addCheck(.{ .expect_stderr_match = "napi.module(@This());" });
+        unit_step.dependOn(&typegen_run.step);
     }
     // Declarations are generated for the addon's target, not for the build
     // machine: a Windows-only root whose signatures differ between 32 and
@@ -472,6 +512,18 @@ fn addWasm(b: *std.Build, runtime_steps: RuntimeSteps) *std.Build.Step {
     browser_run.has_side_effects = true;
     const browser_step = b.step("test-browser", "Run the WebAssembly examples in headless Chromium, Firefox and WebKit (needs playwright)");
     browser_step.dependOn(&browser_run.step);
+
+    // Both modules as npm packages, in apps built with Vite (also its dev
+    // server), webpack, Rollup and esbuild, in the browsers Playwright has.
+    // Not part of `test`: it needs `npm ci` in tests/bundlers and Playwright
+    // (skipped without them unless NAPI_ZIG_REQUIRE_RUNTIME is set).
+    const bundlers_run = b.addSystemCommand(&.{"node"});
+    bundlers_run.addFileArg(b.path("tests/bundlers/run.mjs"));
+    bundlers_run.addFileArg(wasm.node_file);
+    bundlers_run.addFileArg(threads.node_file);
+    bundlers_run.has_side_effects = true;
+    const bundlers_step = b.step("test-bundlers", "Run the WebAssembly packages through Vite, webpack, Rollup and esbuild in headless browsers (needs npm ci in tests/bundlers, playwright)");
+    bundlers_step.dependOn(&bundlers_run.step);
     return wasm_test_step;
 }
 
@@ -493,15 +545,38 @@ fn addBench(b: *std.Build, target: std.Build.ResolvedTarget) void {
     bench_c.linker_allow_shlib_undefined = true;
     if (target.result.os.tag == .windows) bench_c_module.addObjectFile(addon_api.nodeImportLibrary(b, b, target));
 
-    const bench_run = b.addSystemCommand(&.{"node"});
-    bench_run.addFileArg(b.path("bench/run.mjs"));
-    bench_run.addArg("--zig");
-    bench_run.addFileArg(bench_zig.node_file);
-    bench_run.addArg("--c");
-    bench_run.addFileArg(b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node"));
-    bench_run.addArg("--rs-dir");
-    bench_run.addDirectoryArg(b.path("bench/rs"));
-    bench_run.has_side_effects = true;
-    const bench_step = b.step("bench", "Run the benchmarks (build bench/rs with cargo first to include napi-rs)");
-    bench_step.dependOn(&bench_run.step);
+    const bench_c_node = b.addWriteFiles().addCopyFile(bench_c.getEmittedBin(), "bench_c.node");
+
+    // `zig build bench -- --json results.json --filter Async` passes the
+    // arguments after `--` to the runner.
+    const runners = [_]struct { step: []const u8, description: []const u8, runtime: ?[]const u8 }{
+        .{ .step = "bench", .description = "Run the benchmarks under Node.js (build bench/rs with cargo first to include napi-rs)", .runtime = null },
+        .{ .step = "bench-bun", .description = "Run the benchmarks under Bun (skips if bun is not installed)", .runtime = "bun" },
+    };
+    for (runners) |runner| {
+        const run = b.addSystemCommand(&.{"node"});
+        run.addFileArg(b.path("bench/run.mjs"));
+        run.addArg("--zig");
+        run.addFileArg(bench_zig.node_file);
+        run.addArg("--c");
+        run.addFileArg(bench_c_node);
+        run.addArg("--rs-dir");
+        run.addDirectoryArg(b.path("bench/rs"));
+        run.addArgs(&.{ "--zig-version", @import("builtin").zig_version_string });
+        if (runner.runtime) |runtime| run.addArgs(&.{ "--runtime", runtime });
+        run.addPassthruArgs();
+        run.has_side_effects = true;
+        b.step(runner.step, runner.description).dependOn(&run.step);
+    }
+
+    // The memory one call takes to convert a large array (#36).
+    const handles = b.addSystemCommand(&.{"node"});
+    handles.addFileArg(b.path("bench/handles.mjs"));
+    handles.addArg("--zig");
+    handles.addFileArg(bench_zig.node_file);
+    handles.addArg("--c");
+    handles.addFileArg(bench_c_node);
+    handles.addPassthruArgs();
+    handles.has_side_effects = true;
+    b.step("bench-handles", "Measure the peak memory of converting arrays of up to 4M elements (handle scopes)").dependOn(&handles.step);
 }

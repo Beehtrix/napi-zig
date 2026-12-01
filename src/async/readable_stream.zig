@@ -31,8 +31,10 @@
 //! `for await`) ends the iteration as `return()` does: a step that has not
 //! started yet does not run, a parked one (`napi.Poll`) is not run again,
 //! and what a step in flight still produces is dropped. Once the stream has
-//! closed, errored or been cancelled it lets go of the iterator, and
-//! `deinit` runs when that is collected (no step in flight). While a pull
+//! closed, errored or been cancelled the iteration is over: `deinit` runs
+//! at once, or when the step in flight finishes (from 1.15; before, once
+//! the iterator was collected), and the stream lets go of the iterator.
+//! A stream dropped before then runs it once collected. While a pull
 //! waits for a step - running or parked - the stream is held by it (whoever
 //! waits on the stream may be reachable only through it), so cancel a
 //! stream whose producer may wait for long rather than drop it.
@@ -60,6 +62,15 @@ pub fn ReadableStream(comptime Iter: type) type {
         const Self = @This();
         pub const Item = Iterator.Item;
         pub const napi_ts = .{ .readable_stream = Item };
+
+        /// Runs `Iter.deinit` for a value that never reached JS (an aborted
+        /// `Async` result, 1.13).
+        pub fn napiAbandon(self: Self, _: Env) void {
+            if (@hasDecl(Iter, "deinit")) {
+                var state = self.state;
+                state.deinit();
+            }
+        }
 
         pub fn toNapi(self: Self, env: Env) Error!c.napi_value {
             const iterator: Iterator = .{ .state = self.state };

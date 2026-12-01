@@ -246,7 +246,6 @@ pub fn baseOf(comptime T: type) ?type {
     if (!@hasDecl(T, "napi_extends")) return null;
     const B: type = T.napi_extends;
     if (!isClass(B)) @compileError("napi: " ++ @typeName(T) ++ ".napi_extends must name a class struct");
-    if (generator.flavorOf(B) != null) @compileError("napi: " ++ @typeName(T) ++ " extends " ++ @typeName(B) ++ ", a generator class (napi_iterator), which cannot be extended with napi_extends");
     _ = baseFieldName(T, B);
     return B;
 }
@@ -315,7 +314,26 @@ pub const ClassInfo = struct {
     /// Where the struct sits relative to the box header. (Zig is free to
     /// order the two fields either way, so this may be negative.)
     value_delta: isize,
+    /// Where the iteration state of each generator class this class
+    /// extends sits in this class's box, relative to the header (1.15).
+    /// (A generator class finds its own state in its own box layout.)
+    generators: []const GeneratorSlot = &.{},
+    /// Drops a hold on a box whose chain has an async generator class:
+    /// the JS object and each engine of such a class hold it (1.15).
+    release: ?*const fn (env: Env, header: *Header) void = null,
 };
+
+pub const GeneratorSlot = struct {
+    info: *const ClassInfo,
+    delta: isize,
+};
+
+/// The `destroy` of the `Owner` an async generator's engine gets: the
+/// context is the instance's header.
+pub fn releaseBox(context: *anyopaque, env: Env) void {
+    const header: *Header = @ptrCast(@alignCast(context));
+    header.info.release.?(env, header);
+}
 
 /// What kind of class member a callback's receiver (`this`) belongs to.
 /// V8 under Node.js and Electron checks the receiver of a *method* (one
@@ -334,16 +352,14 @@ pub const Receiver = enum { method, accessor };
 pub var check_receivers: std.atomic.Value(bool) = .init(true);
 
 /// What `napi_wrap` actually stores: a header followed by the struct.
-const Header = struct {
+pub const Header = struct {
     info: *const ClassInfo,
 };
 
-/// One tag for every object wrapped by this build of napi-zig; the class is
-/// then identified through the header. (A foreign object never has the tag.)
-const box_tag: c.napi_type_tag = .{
-    .lower = 0x6e6170692d7a6967, // "napi-zig"
-    .upper = std.hash.Wyhash.hash(1, @typeName(Header) ++ @typeName(ClassInfo)),
-};
+/// One tag for every object wrapped by this addon; the class is then
+/// identified through the header. (A foreign object never has the tag:
+/// another napi-zig addon's has another `config.image_id` mixed in, 1.13.)
+const box_tag: c.napi_type_tag = config.typeTag(0x6e6170692d7a6967, @typeName(Header) ++ @typeName(ClassInfo)); // "napi-zig"
 
 pub fn Class(comptime T: type) type {
     if (!isClass(T)) @compileError("napi: '" ++ @typeName(T) ++ "' is not a class (it needs fields and at least one pub fn)");
@@ -352,18 +368,64 @@ pub fn Class(comptime T: type) type {
         pub const js_name = convert.shortName(T);
         pub const Base: ?type = baseOf(T);
 
+        comptime {
+            // A generator class may extend (through plain classes) only a
+            // generator class of its own flavour: its prototype would get
+            // both protocols otherwise.
+            if (generator.generatorBase(T)) |G| {
+                if (generator.flavorOf(T)) |flavor| {
+                    if (generator.flavorOf(G).? != flavor) @compileError("napi: " ++ @typeName(T) ++ " is a generator class (napi_iterator = ." ++ @tagName(flavor) ++
+                        ") but extends " ++ @typeName(G) ++ ", a generator class of another flavour (." ++ @tagName(generator.flavorOf(G).?) ++ ")");
+                } else for ([_][]const u8{ "next", "throw" }) |name| {
+                    // A method of that name would replace the inherited
+                    // protocol member (and break the `.d.ts`).
+                    if (@hasDecl(T, name) and memberKind(T, name) == .method) @compileError("napi: " ++ @typeName(T) ++ "." ++ name ++ " would replace the iterator's " ++ name ++
+                        "() inherited from the generator class " ++ @typeName(G) ++ "; to iterate differently, make " ++ @typeName(T) ++ " a generator class (napi_iterator) with hooks of its own");
+                }
+            }
+        }
+
+        const has_async = generator.chainHasAsync(T);
+
         const Box = struct {
             header: Header,
             value: T,
-            /// A generator class's iteration state (1.12).
-            gen: generator.State(T) = if (generator.State(T) == void) {} else .{},
+            /// The iteration states of the generator classes in the chain
+            /// (1.12, 1.15).
+            gen: generator.States(T) = .{},
+            /// The JS object (once collected) and each async generator
+            /// engine that still uses the value (1.15).
+            holds: if (has_async) u32 else void = if (has_async) 0 else {},
         };
+
+        /// Where the generator classes this class extends keep their
+        /// states in its box.
+        const generator_slots = blk: {
+            var list: [chainLength(T)]GeneratorSlot = undefined;
+            var n: usize = 0;
+            var offset: isize = @as(isize, @offsetOf(Box, "gen")) - @as(isize, @offsetOf(Box, "header"));
+            var O: type = T;
+            while (baseOf(O)) |B| : (O = B) {
+                offset += @offsetOf(generator.States(O), "base");
+                if (generator.flavorOf(B) == null) continue;
+                list[n] = .{ .info = &Class(B).info, .delta = offset + @offsetOf(generator.States(B), "own") };
+                n += 1;
+            }
+            const final = list[0..n].*;
+            break :blk final;
+        };
+
+        fn chainLength(comptime O: type) usize {
+            return if (baseOf(O)) |B| 1 + chainLength(B) else 0;
+        }
 
         pub const info: ClassInfo = .{
             .name = js_name,
             .parent = if (Base) |B| &Class(B).info else null,
             .parent_offset = if (Base) |B| @offsetOf(T, baseFieldName(T, B)) else 0,
             .value_delta = @as(isize, @offsetOf(Box, "value")) - @as(isize, @offsetOf(Box, "header")),
+            .generators = &generator_slots,
+            .release = if (has_async) &releaseHold else null,
         };
 
         /// Identifies this class in the per-env constructor table.
@@ -537,7 +599,10 @@ pub fn Class(comptime T: type) type {
                 &ctor,
             ));
             if (Base) |B| try inherit(env, ctor, try if (Root) |R| Class(B).defineIn(env, R) else Class(B).define(env));
-            try generator.linkPrototype(T, env, ctor);
+            // A prototype has one parent: a derived class's is its base's
+            // prototype (1.15), so only a generator class that extends
+            // nothing inherits `%IteratorPrototype%` directly.
+            if (Base == null) try generator.linkPrototype(T, env, ctor);
 
             var ref: c.napi_ref = null;
             try env.check(c.napi_create_reference(env.raw, ctor, 1, &ref));
@@ -566,17 +631,32 @@ pub fn Class(comptime T: type) type {
         /// a class derived from it).
         pub fn unwrap(env: Env, value: c.napi_value) Error!*T {
             // A non-object makes the check fail, which also means "not ours".
+            return (try unwrapLocated(env, value)).ptr;
+        }
+
+        /// An instance's struct (as this class) and the header of its box.
+        pub const Located = struct { ptr: *T, header: *Header };
+
+        /// The struct of this class in the box of `header`, if the box
+        /// holds an instance of this class or of one derived from it.
+        fn locate(header: *Header) ?*T {
+            var current: ?*const ClassInfo = header.info;
+            var address = @intFromPtr(header) +% @as(usize, @bitCast(header.info.value_delta));
+            while (current) |class_info| : (current = class_info.parent) {
+                if (class_info == &info) return @ptrFromInt(address);
+                address += class_info.parent_offset;
+            }
+            return null;
+        }
+
+        fn unwrapLocated(env: Env, value: c.napi_value) Error!Located {
+            // A non-object makes the check fail, which also means "not ours".
             var tagged = false;
             if (c.napi_check_object_type_tag(env.raw, value, &box_tag, &tagged) == .ok and tagged) {
                 var raw: ?*anyopaque = null;
                 try env.check(c.napi_unwrap(env.raw, value, &raw));
                 const header: *Header = @ptrCast(@alignCast(raw.?));
-                var current: ?*const ClassInfo = header.info;
-                var address = @intFromPtr(header) +% @as(usize, @bitCast(header.info.value_delta));
-                while (current) |class_info| : (current = class_info.parent) {
-                    if (class_info == &info) return @ptrFromInt(address);
-                    address += class_info.parent_offset;
-                }
+                if (locate(header)) |ptr| return .{ .ptr = ptr, .header = header };
             }
             return env.throw(.type_error, "expected an instance of {s}", .{displayName(env)});
         }
@@ -591,17 +671,17 @@ pub fn Class(comptime T: type) type {
         /// emnapi) make no promise for methods either; see `Receiver` and
         /// `check_receivers`.
         pub fn unwrapThis(comptime receiver: Receiver, env: Env, this: c.napi_value) Error!*T {
-            if (receiver == .accessor or check_receivers.load(.monotonic)) return unwrap(env, this);
+            return (try unwrapThisLocated(receiver, env, this)).ptr;
+        }
+
+        /// `unwrapThis`, with the header of the instance's box.
+        pub fn unwrapThisLocated(comptime receiver: Receiver, env: Env, this: c.napi_value) Error!Located {
+            if (receiver == .accessor or check_receivers.load(.monotonic)) return unwrapLocated(env, this);
             var raw: ?*anyopaque = null;
             if (c.napi_unwrap(env.raw, this, &raw) == .ok) {
                 if (raw) |pointer| {
                     const header: *Header = @ptrCast(@alignCast(pointer));
-                    var current: ?*const ClassInfo = header.info;
-                    var address = @intFromPtr(header) +% @as(usize, @bitCast(header.info.value_delta));
-                    while (current) |class_info| : (current = class_info.parent) {
-                        if (class_info == &info) return @ptrFromInt(address);
-                        address += class_info.parent_offset;
-                    }
+                    if (locate(header)) |ptr| return .{ .ptr = ptr, .header = header };
                 }
             }
             return env.throw(.type_error, "expected an instance of {s}", .{displayName(env)});
@@ -657,16 +737,50 @@ pub fn Class(comptime T: type) type {
             config.allocator.destroy(box);
         }
 
-        /// The iteration state of a generator class's instance (1.12).
-        pub fn generatorState(ptr: *T) *generator.State(T) {
-            const box: *Box = @alignCast(@fieldParentPtr("value", ptr));
-            return &box.gen;
+        /// The iteration state of this generator class in the box of
+        /// `header`, an instance of this class or of one derived from it
+        /// (1.12; found through the class info since 1.15: a derived
+        /// class's box has another layout).
+        pub fn generatorState(header: *Header) *generator.State(T) {
+            comptime std.debug.assert(generator.flavorOf(T) != null);
+            if (header.info == &info) {
+                const box: *Box = @alignCast(@fieldParentPtr("header", header));
+                return &box.gen.own;
+            }
+            for (header.info.generators) |slot| {
+                if (slot.info == &info) return @ptrFromInt(@intFromPtr(header) +% @as(usize, @bitCast(slot.delta)));
+            }
+            unreachable; // (every class derived from this one has a slot for it)
         }
 
-        /// Releases an instance whose JS object is gone (an async
-        /// generator's engine calls this once its last step is over).
-        pub fn destroyValue(env: Env, ptr: *T) void {
-            destroy(env, @alignCast(@fieldParentPtr("value", ptr)));
+        /// Drops a hold on the box (`ClassInfo.release`): the last one, of
+        /// the collected JS object or of an async generator's engine whose
+        /// last step is over, releases the value.
+        fn releaseHold(env: Env, header: *Header) void {
+            const box: *Box = @alignCast(@fieldParentPtr("header", header));
+            box.holds -= 1;
+            if (box.holds == 0) destroy(env, box);
+        }
+
+        /// Detaches the engines of the async generator classes in `O`'s
+        /// part of the chain; each one holds the box until its last step
+        /// is over.
+        fn detachEngines(env: Env, box: *Box, comptime O: type, states: *generator.States(O)) void {
+            if (comptime generator.flavorOf(O) == .async) {
+                if (states.own.engine) |engine| {
+                    box.holds += 1;
+                    generator.AsyncEngine(O).detach(env, engine);
+                }
+            }
+            if (comptime baseOf(O)) |B| detachEngines(env, box, B, &states.base);
+        }
+
+        /// Releases a value that was never wrapped (an `Async` result
+        /// whose task was aborted, 1.13): its `deinit`, as a collection
+        /// would.
+        pub fn discardValue(env: Env, value: T) void {
+            var copy = value;
+            deinitValue(T, env, &copy);
         }
 
         /// Runs the most derived `deinit` there is: a class without one
@@ -691,9 +805,12 @@ pub fn Class(comptime T: type) type {
                 }
             }.remove);
             if (self_ref) |ref| _ = c.napi_delete_reference(raw_env, ref);
-            if (comptime generator.flavorOf(T) == .async) {
-                // A step may still use the value: the engine releases it.
-                if (box.gen.engine) |engine| return generator.AsyncEngine(T).detach(env, engine);
+            if (has_async) {
+                // A step may still use the value: the last engine to be
+                // done with it releases it.
+                box.holds = 1;
+                detachEngines(env, box, T, &box.gen);
+                return releaseHold(env, header);
             }
             destroy(env, box);
         }

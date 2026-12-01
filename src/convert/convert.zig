@@ -337,6 +337,126 @@ fn mismatch(env: Env, value: c.napi_value, comptime wanted: []const u8) error{Pe
     return env.throw(.type_error, "expected " ++ wanted ++ ", got {s}", .{typeName(actual)});
 }
 
+/// Where in a value a nested conversion failed (1.13).
+pub const PathStep = union(enum) {
+    /// An element of an array or tuple: `[1]`.
+    index: usize,
+    /// A property: `x`, or `["not an identifier"]`.
+    field: []const u8,
+    /// The value of a `Map` entry, named by its key when that is a string
+    /// or a number (`["a"]`, `[1]`), else by its position (`[entry 2]`).
+    map_value: struct { key: c.napi_value, entry: usize },
+    /// The key of a `Map` entry: `[entry 2].key`.
+    map_key: usize,
+};
+
+/// The slow path of a nested conversion that failed: the error a
+/// conversion threw (a `TypeError` or `RangeError`) gets the path of the
+/// failing value prepended to its message, one step per level as the
+/// failure unwinds - `items[1].x: expected number, got string` (1.13).
+/// Nothing on the way down: a successful conversion pays for no path.
+/// Other errors (a JS `Error`, a Zig error) are passed on as they are.
+pub fn atPath(env: Env, err: Error, step: PathStep) Error {
+    @branchHint(.cold);
+    if (err == error.PendingException) addPath(env, step);
+    return err;
+}
+
+fn addPath(env: Env, step: PathStep) void {
+    const exception = env.takeException() orelse return;
+    prefixPath(env, exception, step) catch {
+        _ = env.takeException();
+    };
+    _ = c.napi_throw(env.raw, exception);
+}
+
+fn prefixPath(env: Env, exception: c.napi_value, step: PathStep) Error!void {
+    var is_error = false;
+    try env.check(c.napi_is_error(env.raw, exception, &is_error));
+    if (!is_error) return;
+    var name_value: c.napi_value = null;
+    try env.check(c.napi_get_named_property(env.raw, exception, "name", &name_value));
+    var name_buf: [16]u8 = undefined;
+    var name_len: usize = 0;
+    if (c.napi_get_value_string_utf8(env.raw, name_value, &name_buf, name_buf.len, &name_len) != .ok) return;
+    const name = name_buf[0..name_len];
+    if (!std.mem.eql(u8, name, "TypeError") and !std.mem.eql(u8, name, "RangeError")) return;
+
+    var message_value: c.napi_value = null;
+    try env.check(c.napi_get_named_property(env.raw, exception, "message", &message_value));
+    var message_buf: [1024]u8 = undefined;
+    var message_len: usize = 0;
+    if (c.napi_get_value_string_utf8(env.raw, message_value, &message_buf, message_buf.len, &message_len) != .ok) return;
+    if (message_len + 1 >= message_buf.len) return; // (possibly cut short: leave it)
+    const message = message_buf[0..message_len];
+
+    // Does the message already start with a path (from an inner level)?
+    const data = try env.instanceData();
+    var continued = false;
+    if (data.path_error != null) {
+        var last: c.napi_value = null;
+        if (c.napi_get_reference_value(env.raw, data.path_error, &last) == .ok and last != null) {
+            try env.check(c.napi_strict_equals(env.raw, last, exception, &continued));
+        }
+    }
+
+    var out_buf: [1280]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    writeStep(env, &out, step) catch return;
+    const joiner: []const u8 = if (!continued) ": " else if (message.len > 0 and message[0] == '[') "" else ".";
+    out.writeAll(joiner) catch return;
+    out.writeAll(message) catch return;
+    var updated: c.napi_value = null;
+    try env.check(c.napi_create_string_utf8(env.raw, out.buffered().ptr, out.buffered().len, &updated));
+    try env.check(c.napi_set_named_property(env.raw, exception, "message", updated));
+
+    if (!continued) {
+        var ref: c.napi_ref = null;
+        try env.check(c.napi_create_reference(env.raw, exception, 0, &ref));
+        if (data.path_error != null) _ = c.napi_delete_reference(env.raw, data.path_error);
+        data.path_error = ref;
+    }
+}
+
+fn writeStep(env: Env, out: *std.Io.Writer, step: PathStep) !void {
+    switch (step) {
+        .index => |i| try out.print("[{d}]", .{i}),
+        .field => |key| try writeKey(out, key),
+        .map_key => |entry| try out.print("[entry {d}].key", .{entry}),
+        .map_value => |entry| {
+            const t = env.typeOf(entry.key) catch return out.print("[entry {d}]", .{entry.entry});
+            var key_buf: [256]u8 = undefined;
+            var key_len: usize = 0;
+            if (t == .number) {
+                var number: f64 = 0;
+                if (c.napi_get_value_double(env.raw, entry.key, &number) == .ok) return out.print("[{d}]", .{number});
+            } else if (t == .string and c.napi_get_value_string_utf8(env.raw, entry.key, &key_buf, key_buf.len, &key_len) == .ok and key_len + 1 < key_buf.len) {
+                return writeQuoted(out, key_buf[0..key_len]);
+            }
+            try out.print("[entry {d}]", .{entry.entry});
+        },
+    }
+}
+
+/// A property name as it would be written after a `.`, or in brackets.
+fn writeKey(out: *std.Io.Writer, key: []const u8) !void {
+    const identifier = key.len > 0 and !std.ascii.isDigit(key[0]) and for (key) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '$') break false;
+    } else true;
+    if (identifier) return out.writeAll(key);
+    return writeQuoted(out, key);
+}
+
+fn writeQuoted(out: *std.Io.Writer, key: []const u8) !void {
+    try out.writeAll("[\"");
+    for (key) |ch| switch (ch) {
+        '"', '\\' => try out.print("\\{c}", .{ch}),
+        '\n' => try out.writeAll("\\n"),
+        else => try out.writeByte(ch),
+    };
+    try out.writeAll("\"]");
+}
+
 fn expect(env: Env, value: c.napi_value, comptime wanted: c.napi_valuetype) Error!void {
     const actual = try env.typeOf(value);
     if (actual != wanted) {
@@ -361,14 +481,16 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             return result;
         },
         .int => return intFromJs(T, env, value),
-        .float => |info| {
+        .float => {
             var result: f64 = 0;
             if (c.napi_get_value_double(env.raw, value, &result) != .ok) return mismatch(env, value, "number");
             const narrowed: T = @floatCast(result);
-            // Narrowing a finite double past the type's range gives Infinity.
-            // NaN and the infinities already are what they say, and pass.
-            if (info.bits < 64 and std.math.isFinite(result) and !std.math.isFinite(narrowed)) {
-                return env.throw(.range_error, "{d} does not fit in " ++ @typeName(T), .{result});
+            // A finite number too large for a narrower float would become
+            // an infinity; NaN and the infinities themselves pass (#20).
+            if (comptime @typeInfo(T).float.bits < 64) {
+                if (std.math.isInf(narrowed) and std.math.isFinite(result)) {
+                    return env.throw(.range_error, "{e} does not fit in " ++ @typeName(T), .{result});
+                }
             }
             return narrowed;
         },
@@ -394,11 +516,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
                 try arena.allocSentinel(p.child, len, s)
             else
                 try arena.alloc(p.child, len);
-            for (out, 0..) |*slot, i| {
-                var element: c.napi_value = null;
-                try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
-                slot.* = try fromJs(p.child, env, element, arena);
-            }
+            try elementsFromJs(p.child, env, value, out, arena);
             return out;
         },
         .array => |a| {
@@ -407,11 +525,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             try env.check(c.napi_get_array_length(env.raw, value, &len));
             if (len != a.len) return env.throw(.type_error, "expected an array of length {d}, got length {d}", .{ a.len, len });
             var out: T = undefined;
-            for (&out, 0..) |*slot, i| {
-                var element: c.napi_value = null;
-                try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
-                slot.* = try fromJs(a.child, env, element, arena);
-            }
+            try elementsFromJs(a.child, env, value, &out, arena);
             return out;
         },
         .@"enum" => |e| {
@@ -443,7 +557,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
                 if ((env.typeOf(tag_value) catch .object) == .undefined) {
                     return env.throw(.type_error, "missing property '" ++ layout.tag ++ "' (" ++ shortName(T) ++ ")", .{});
                 }
-                return mismatch(env, tag_value, "string");
+                return atPath(env, mismatch(env, tag_value, "string"), .{ .field = layout.tag });
             }
             const str = buf[0..len];
             inline for (u.field_names, u.field_types) |name, F| {
@@ -454,7 +568,7 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
                     }
                     var payload: c.napi_value = null;
                     try env.check(c.napi_get_named_property(env.raw, value, "value", &payload));
-                    return @unionInit(T, name, try fromJs(F, env, payload, arena));
+                    return @unionInit(T, name, fromJs(F, env, payload, arena) catch |err| return atPath(env, err, .{ .field = "value" }));
                 }
             }
             return env.throw(.type_error, "invalid " ++ layout.tag ++ " '{s}' for union " ++ shortName(T), .{str});
@@ -464,11 +578,14 @@ pub fn fromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocator)
             .class => return (try class.Class(T).unwrap(env, value)).*,
             .tuple => {
                 if (!try isArray(env, value)) return env.throw(.type_error, "expected an array of length {d}", .{s.field_types.len});
+                var len: u32 = 0;
+                try env.check(c.napi_get_array_length(env.raw, value, &len));
+                if (len != s.field_types.len) return env.throw(.type_error, "expected an array of length {d}, got length {d}", .{ s.field_types.len, len });
                 var out: T = undefined;
                 inline for (s.field_types, 0..) |F, i| {
                     var element: c.napi_value = null;
                     try env.check(c.napi_get_element(env.raw, value, i, &element));
-                    out[i] = try fromJs(F, env, element, arena);
+                    out[i] = fromJs(F, env, element, arena) catch |err| return atPath(env, err, .{ .index = i });
                 }
                 return out;
             },
@@ -498,9 +615,9 @@ fn objectFromJsAs(comptime T: type, comptime label: []const u8, env: Env, value:
             @field(out, name) = if ((try env.typeOf(prop)) == .undefined)
                 comptime attrs.defaultValue(F).?
             else
-                try fromJs(F, env, prop, arena);
+                fromJs(F, env, prop, arena) catch |err| return atPath(env, err, .{ .field = js_name });
         } else if (@typeInfo(F) == .optional) {
-            @field(out, name) = try fromJs(F, env, prop, arena);
+            @field(out, name) = fromJs(F, env, prop, arena) catch |err| return atPath(env, err, .{ .field = js_name });
         } else {
             // Required field: convert directly, and only on failure check
             // whether the property was missing altogether.
@@ -509,7 +626,7 @@ fn objectFromJsAs(comptime T: type, comptime label: []const u8, env: Env, value:
                     _ = env.takeException();
                     return env.throw(.type_error, "missing property '" ++ js_name ++ "' (" ++ label ++ ")", .{});
                 }
-                return err;
+                return atPath(env, err, .{ .field = js_name });
             };
         }
     }
@@ -536,6 +653,78 @@ fn setObjectFields(env: Env, object: c.napi_value, value: anytype) Error!void {
     }
     try env.check(c.napi_define_properties(env.raw, object, descs.len, &descs));
 }
+
+/// How many elements of a large array are converted inside one handle
+/// scope (#36). Every element takes a handle or two - and the engine keeps
+/// what they refer to, such as a boxed number - until its scope closes;
+/// without scopes of their own, converting a million elements kept a
+/// million handles until the call returned.
+pub const handle_scope_chunk = 1024;
+
+/// Whether a Zig value converted from JS holds no JS handles, so that the
+/// handles made while converting it may go once it is converted. Types
+/// with their own conversion are not looked into.
+fn holdsNoHandles(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => true,
+        .optional => |o| holdsNoHandles(o.child),
+        .array => |a| holdsNoHandles(a.child),
+        .pointer => |p| p.size == .slice and holdsNoHandles(p.child),
+        .@"union" => |u| blk: {
+            if (hasHook(T, "fromNapi") or u.tag_type == null) break :blk false;
+            for (u.field_types) |F| if (!holdsNoHandles(F)) break :blk false;
+            break :blk true;
+        },
+        .@"struct" => |s| switch (structKind(T)) {
+            .hooked, .class => false,
+            .tuple, .object => blk: {
+                for (s.field_types) |F| if (!holdsNoHandles(F)) break :blk false;
+                break :blk true;
+            },
+        },
+        else => false,
+    };
+}
+
+/// Converts the elements of the JS array `value` into `out`. A long array
+/// of values that hold no handles is converted a chunk at a time, each in
+/// a handle scope of its own (#36); short arrays, the common case, pay
+/// nothing for it.
+fn elementsFromJs(comptime Child: type, env: Env, value: c.napi_value, out: []Child, arena: Allocator) Error!void {
+    // (One loop for both, so that the conversion of the element type is
+    // not compiled twice.)
+    const chunked = (comptime holdsNoHandles(Child)) and out.len > handle_scope_chunk;
+    const step = if (chunked) handle_scope_chunk else out.len;
+    var start: usize = 0;
+    while (true) {
+        const end = @min(out.len, start + step);
+        const scope: ?HandleScope = if (chunked) try HandleScope.open(env) else null;
+        defer if (scope) |s| s.close(env);
+        for (out[start..end], start..) |*slot, i| {
+            var element: c.napi_value = null;
+            try env.check(c.napi_get_element(env.raw, value, @intCast(i), &element));
+            slot.* = fromJs(Child, env, element, arena) catch |err| return atPath(env, err, .{ .index = i });
+        }
+        if (end == out.len) return;
+        start = end;
+    }
+}
+
+/// A handle scope around part of a conversion. Closing it leaves a pending
+/// exception pending: the engine keeps that outside of any scope.
+const HandleScope = struct {
+    raw: c.napi_handle_scope,
+
+    fn open(env: Env) Error!HandleScope {
+        var raw: c.napi_handle_scope = null;
+        try env.check(c.napi_open_handle_scope(env.raw, &raw));
+        return .{ .raw = raw };
+    }
+
+    fn close(scope: HandleScope, env: Env) void {
+        _ = c.napi_close_handle_scope(env.raw, scope.raw);
+    }
+};
 
 fn isArray(env: Env, value: c.napi_value) Error!bool {
     var result = false;
@@ -593,13 +782,24 @@ fn intFromJs(comptime T: type, env: Env, value: c.napi_value) Error!T {
     return env.throw(.type_error, "expected number, got {s}", .{typeName(t)});
 }
 
+/// A JS number as an integer: a `TypeError` when it is not an integer
+/// (a fraction, NaN, an infinity), a `RangeError` when it is one but out
+/// of range - beyond `T`, or beyond the safe integers, where the number
+/// may not be the integer that was meant (#19).
 fn intFromDouble(comptime T: type, env: Env, double: f64) Error!T {
-    if (!(double == @trunc(double)) or @abs(double) > max_safe_integer) {
+    if (!(double == @trunc(double)) or std.math.isInf(double)) {
         return env.throw(.type_error, "expected an integer, got {d}", .{double});
     }
-    const min: f64 = @floatFromInt(std.math.minInt(T));
+    const min: f64 = @floatFromInt(@max(std.math.minInt(T), -max_safe_integer));
     const max: f64 = @floatFromInt(@min(std.math.maxInt(T), max_safe_integer));
     if (double < min or double > max) {
+        @branchHint(.cold);
+        // (Both bounds are exact: powers of two, or zero.)
+        const fits = double >= @as(f64, @floatFromInt(std.math.minInt(T))) and
+            double < @as(f64, @floatFromInt(@as(comptime_int, std.math.maxInt(T)) + 1));
+        // (Only an integer wider than 53 bits fits then, and those also
+        // take a bigint, which is exact.)
+        if (fits) return env.throw(.range_error, "{d} is not a safe integer; pass a bigint", .{double});
         return env.throw(.range_error, "{d} does not fit in " ++ @typeName(T), .{double});
     }
     return @intFromFloat(double);
@@ -618,15 +818,59 @@ fn stringFromJs(comptime T: type, env: Env, value: c.napi_value, arena: Allocato
     var stack: [256]u8 = undefined;
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env.raw, value, &stack, stack.len, &len) != .ok) return mismatch(env, value, "string");
-    if (len + 4 < stack.len) {
+    const buf = if (len + 4 < stack.len) short: {
         const copy = try arena.allocSentinel(u8, len, 0);
         @memcpy(copy, stack[0..len]);
-        return copy;
+        break :short copy;
+    } else long: {
+        try env.check(c.napi_get_value_string_utf8(env.raw, value, null, 0, &len));
+        const copy = try arena.allocSentinel(u8, len, 0);
+        try env.check(c.napi_get_value_string_utf8(env.raw, value, copy.ptr, len + 1, null));
+        break :long copy;
+    };
+    // A 0-terminated string ends at its first NUL for whoever reads it as
+    // one: refuse a string that has one inside rather than cut it (#21).
+    if (comptime p.sentinel() != null) {
+        if (std.mem.indexOfScalar(u8, buf, 0) != null) return env.throw(.type_error, "string contains a NUL character", .{});
     }
-    try env.check(c.napi_get_value_string_utf8(env.raw, value, null, 0, &len));
-    const buf = try arena.allocSentinel(u8, len, 0);
-    try env.check(c.napi_get_value_string_utf8(env.raw, value, buf.ptr, len + 1, null));
     return buf;
+}
+
+// ---------------------------------------------------------------------------
+// Values that never reach JS
+// ---------------------------------------------------------------------------
+
+/// Releases what a Zig value owns when it will never be converted to JS
+/// (1.13): an `Async` result whose task was aborted after the work ran.
+/// Values with a `napiAbandon` hook (`External`, `OwnedBuffer`,
+/// `ExternalString`, iterators and streams, references) give back their
+/// resource; a class instance returned by value runs its `deinit`;
+/// optionals, arrays, slices, plain structs, tuples and unions are
+/// walked. Everything else (numbers, strings in the arena) owns nothing.
+pub fn discard(env: Env, value: anytype) void {
+    const T = @TypeOf(value);
+    if (comptime hasHook(T, "napiAbandon")) return value.napiAbandon(env);
+    switch (@typeInfo(T)) {
+        .optional => if (value) |v| discard(env, v),
+        .error_union => if (value) |v| discard(env, v) else |_| {},
+        .array => |a| if (comptime !isPlainData(a.child)) {
+            for (value) |v| discard(env, v);
+        },
+        .pointer => |p| if (p.size == .slice and comptime !isPlainData(p.child)) {
+            for (value) |v| discard(env, v);
+        },
+        .@"struct" => |s| switch (comptime structKind(T)) {
+            .hooked => {},
+            .class => class.Class(T).discardValue(env, value),
+            .tuple, .object => inline for (s.field_names, s.field_attrs) |name, attrs| {
+                if (!attrs.@"comptime") discard(env, @field(value, name));
+            },
+        },
+        .@"union" => |u| if (u.tag_type != null) switch (value) {
+            inline else => |payload| discard(env, payload),
+        },
+        else => {},
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,11 +977,23 @@ pub fn toJs(env: Env, value: anytype) Error!c.napi_value {
 
 fn sliceToJs(env: Env, slice: anytype) Error!c.napi_value {
     const result = try env.createArray(slice.len);
-    for (slice, 0..) |item, i| {
-        const element = try toJs(env, item);
-        try env.check(c.napi_set_element(env.raw, result, @intCast(i), element));
+    // Each element's handle is only needed until it is stored in the
+    // array: a long slice is converted in chunks, each in a handle scope
+    // of its own (#36). (One loop for both, so that the conversion of the
+    // element type is not compiled twice.)
+    const chunked = slice.len > handle_scope_chunk;
+    var start: usize = 0;
+    while (true) {
+        const end = @min(slice.len, start + handle_scope_chunk);
+        const scope: ?HandleScope = if (chunked) try HandleScope.open(env) else null;
+        defer if (scope) |s| s.close(env);
+        for (slice[start..end], start..) |item, i| {
+            const element = try toJs(env, item);
+            try env.check(c.napi_set_element(env.raw, result, @intCast(i), element));
+        }
+        if (end == slice.len) return result;
+        start = end;
     }
-    return result;
 }
 
 /// The last component of a fully qualified type name (`lib.Counter` -> `Counter`).

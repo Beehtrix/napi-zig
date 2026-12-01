@@ -642,3 +642,209 @@ pub const Letters = struct {
         return try alloc.dupe(u8, self.text[self.at - 1 .. self.at]);
     }
 };
+
+// --- generator classes and napi_extends (1.15) ------------------------------
+
+var live_tapes = std.atomic.Value(i32).init(0);
+
+/// A plain class that generator classes extend.
+pub const Tape = struct {
+    _label: []u8,
+    /// Items read through this tape, by any class derived from it.
+    reads: u32 = 0,
+
+    pub fn init(title: []const u8) !Tape {
+        const copy = try napi.allocator.dupe(u8, title);
+        _ = live_tapes.fetchAdd(1, .monotonic);
+        return .{ ._label = copy };
+    }
+
+    pub fn deinit(self: *Tape) void {
+        napi.allocator.free(self._label);
+        _ = live_tapes.fetchSub(1, .monotonic);
+    }
+
+    pub fn label(self: *const Tape) []const u8 {
+        return self._label;
+    }
+
+    pub fn liveCount() i32 {
+        return live_tapes.load(.monotonic);
+    }
+};
+
+/// A generator class that extends a plain class: `Countdown extends Tape`,
+/// and its instances are iterators. Its prototype inherits `Tape`'s, so
+/// it has `next`, `return`, `throw` and `[Symbol.iterator]` of its own but
+/// not the iterator helpers of `Iterator.prototype`.
+pub const Countdown = struct {
+    pub const napi_extends = Tape;
+    pub const napi_iterator = .sync;
+
+    tape: Tape,
+    left: u32,
+
+    pub fn init(title: []const u8, from: u32) !Countdown {
+        return .{ .tape = try Tape.init(title), .left = from };
+    }
+
+    pub fn deinit(self: *Countdown) void {
+        self.tape.deinit();
+    }
+
+    pub fn next(self: *Countdown) ?u32 {
+        if (self.left == 0) return null;
+        self.tape.reads += 1;
+        defer self.left -= 1;
+        return self.left;
+    }
+
+    /// `return()`: the final value is what was left.
+    pub fn ret(self: *Countdown) ?u32 {
+        return self.left;
+    }
+};
+
+/// A plain class that extends a generator class: it inherits the protocol
+/// (`Fib`'s hooks run on its embedded `Fib`) and adds a method. Without a
+/// `deinit` of its own, `Fib`'s runs.
+pub const ScaledFib = struct {
+    pub const napi_extends = Fib;
+
+    fib: Fib,
+    factor: u32,
+
+    pub fn init(factor: u32, limit: ?u32) ScaledFib {
+        return .{ .fib = Fib.init(limit), .factor = factor };
+    }
+
+    /// The last number, scaled.
+    pub fn scaled(self: *const ScaledFib) u64 {
+        return self.fib.current * self.factor;
+    }
+};
+
+/// A generator class that extends another: its hooks replace `Fib`'s (the
+/// item type stays the same), and it has an iteration state of its own,
+/// apart from `Fib`'s (which `Fib.prototype.next.call(even)` uses).
+pub const EvenFib = struct {
+    pub const napi_extends = Fib;
+    pub const napi_iterator = .sync;
+
+    fib: Fib,
+    skipped: u32 = 0,
+
+    pub fn init(limit: ?u32) EvenFib {
+        return .{ .fib = Fib.init(limit) };
+    }
+
+    pub fn next(self: *EvenFib) !?u64 {
+        while (try self.fib.next(null)) |n| {
+            if (n % 2 == 0) return n;
+            self.skipped += 1;
+        }
+        return null;
+    }
+
+    /// `throw(error)`: ends the iteration, the error is thrown back.
+    pub fn throw(self: *EvenFib, thrown: napi.Captured) napi.Outcome(?u64) {
+        self.skipped = 0;
+        return .{ .threw = thrown };
+    }
+};
+
+/// Three levels: a plain class that extends `ScaledFib` (plain), which
+/// extends `Fib` (a generator class), whose state is found two bases down.
+pub const TaggedFib = struct {
+    pub const napi_extends = ScaledFib;
+
+    tag: u32,
+    scaled_fib: ScaledFib,
+
+    pub fn init(tag: u32) TaggedFib {
+        return .{ .tag = tag, .scaled_fib = ScaledFib.init(10, null) };
+    }
+};
+
+/// An async generator class that extends a plain class: its hooks run on
+/// the thread pool.
+pub const Ticker = struct {
+    pub const napi_extends = Tape;
+    pub const napi_iterator = .async;
+
+    tape: Tape,
+    _left: u32,
+    /// Steps that ran (they run off the JS thread).
+    _steps: std.atomic.Value(u32) = .init(0),
+
+    pub fn init(title: []const u8, count: u32) !Ticker {
+        return .{ .tape = try Tape.init(title), ._left = count };
+    }
+
+    pub fn deinit(self: *Ticker) void {
+        self.tape.deinit();
+    }
+
+    /// The next number; `next(n)` first skips `n` numbers.
+    pub fn next(self: *Ticker, skip: ?u32) ?u32 {
+        _ = self._steps.fetchAdd(1, .monotonic);
+        self._left -|= skip orelse 0;
+        if (self._left == 0) return null;
+        defer self._left -= 1;
+        return self._left;
+    }
+
+    /// `return()`: the final value is what was left.
+    pub fn ret(self: *Ticker) ?u32 {
+        _ = self._steps.fetchAdd(1, .monotonic);
+        return self._left;
+    }
+
+    pub fn steps(self: *const Ticker) u32 {
+        return self._steps.load(.monotonic);
+    }
+};
+
+/// A plain class that extends an async generator class.
+pub const NamedTicker = struct {
+    pub const napi_extends = Ticker;
+
+    ticker: Ticker,
+
+    pub fn init(title: []const u8, count: u32) !NamedTicker {
+        return .{ .ticker = try Ticker.init(title, count) };
+    }
+
+    pub fn name(self: *const NamedTicker, alloc: std.mem.Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "ticker {s}", .{self.ticker.tape.label()});
+    }
+};
+
+/// An async generator class that extends another through a plain class
+/// (`NamedTicker`): its hooks replace `Ticker`'s, and its `throw` hook
+/// survives the first error.
+pub const DoubleTicker = struct {
+    pub const napi_extends = NamedTicker;
+    pub const napi_iterator = .async;
+
+    named: NamedTicker,
+    _survived: bool = false,
+
+    pub fn init(title: []const u8, count: u32) !DoubleTicker {
+        return .{ .named = try NamedTicker.init(title, count) };
+    }
+
+    pub fn next(self: *DoubleTicker) ?u32 {
+        const value = self.named.ticker.next(null) orelse return null;
+        return value * 2;
+    }
+
+    /// `throw(error)`: the first one is survived (the step yields 0), the
+    /// next ends the iteration.
+    pub fn throw(self: *DoubleTicker, thrown: napi.Captured) napi.Outcome(?u32) {
+        if (self._survived) return .{ .threw = thrown };
+        thrown.deinit();
+        self._survived = true;
+        return .{ .returned = 0 };
+    }
+};
